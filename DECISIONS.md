@@ -15,6 +15,13 @@ When a decision changes, add a new entry and mark the old one "Replaced by" with
 
 -->
 
+## 2026-12-22: The config can be Kugi or TOML
+
+- **Why:** the owner wants both. They share the same settings, and if both files exist, `stasis.kugi` wins and a warning says `stasis.toml` is ignored
+- **Instead of:** Kugi only, as the spec says. This replaces the spec there
+- **Cost:** one more crate, `toml`. Kugi comes from `~/Projects/kugi` until it's published, so Stasis only builds where that folder exists
+- **Decided by:** owner
+
 ## 2026-12-22: Step times count from the last input
 
 - **Why:** `lock { at 5m }` means what it says, and an override can't shift every later step
