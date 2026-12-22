@@ -1,0 +1,8 @@
+[package]
+name = "stasis"
+version = "2.0.0-dev"
+edition = "2024"
+rust-version = "1.89"
+description = "An idle manager for Wayland"
+# No licence has been chosen yet.
+publish = false
