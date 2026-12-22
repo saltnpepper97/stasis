@@ -1,0 +1,9 @@
+# Changelog
+
+What changed for people who use this project. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org).
+
+<!-- Group lines under Added, Changed, Deprecated, Removed, Fixed or Security. Leave out groups with nothing in them.
+Good: "The screen now locks before the computer sleeps."
+Bad:  "Refactored SleepManager::prepare()." -->
+
+## [Unreleased]

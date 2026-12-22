@@ -1,0 +1,102 @@
+# Design
+
+Each section is **open** or **settled**. Only the owner settles one, but the agent writes it down.
+
+There are two ways to fill this in, and you can mix them:
+
+- **Up front:** the owner writes what they know, an agent proposes the rest marked **(proposed)**, and the owner settles it.
+- **As you build:** the agent shows something, the owner reacts, and the agent records the choice here right away with a short why.
+
+If a section is blank, ask. Don't invent a look. Delete sections that don't apply, such as colours in a command-line tool.
+
+<!-- A settled section looks like this:
+
+## Spacing and shape (settled)
+
+- **Spacing steps:** 4, 8, 12, 16, 24
+- **Why:** 10 felt cramped in the sidebar
+-->
+
+## Still open
+
+<!-- Questions, things being tried, and anything an agent picked that the owner hasn't decided. Remove a line once it's settled below. -->
+
+- 
+
+## Feel (open)
+
+- **Who uses it, and where:**
+- **Three words for how it should feel:**
+- **Looks like:** <!-- apps, sites or screenshots, and what exactly to take from each -->
+- **Must not look like:**
+
+## Layout (open)
+
+- **Main screens:** <!-- one line each: what it's for, and the one thing people do there -->
+- **Navigation:**
+- **Smallest and largest window or screen:**
+- **Density:** <!-- roomy, normal or compact -->
+
+## Colours (open)
+
+| Role | Light | Dark |
+| --- | --- | --- |
+| Background | | |
+| Raised surface | | |
+| Text | | |
+| Quiet text | | |
+| Accent | | |
+| Success | | |
+| Warning | | |
+| Error | | |
+
+The accent marks the main action. It isn't decoration.
+
+## Type (open)
+
+- **Font for the interface:**
+- **Font for code or numbers:**
+- **Sizes:** <!-- three to five, and what each is for -->
+
+## Spacing and shape (open)
+
+- **Spacing steps:** <!-- for example 4, 8, 12, 16, 24, 32 -->
+- **Corner radius:**
+- **Borders and shadows:**
+
+## Parts (open)
+
+<!-- Buttons, fields, lists, dialogs and so on. One line each on how it looks and when to use it. Reuse a part before making a new one. -->
+
+| Part | Looks like | Used for |
+| --- | --- | --- |
+| | | |
+
+## States (open)
+
+Every screen needs all of these, not only the full one:
+
+- **Empty:**
+- **Loading:**
+- **Error:** <!-- says what happened and what to do next -->
+- **Offline or no permission:**
+
+## Motion (open)
+
+- **Where and how fast:**
+- Respect the system's reduced-motion setting.
+
+## Words (open)
+
+- **Tone:**
+- Buttons say what they do: "Delete file", not "OK".
+
+## Before showing a screen to the owner
+
+- [ ] Follows every settled section, and new choices are listed under "Still open"
+- [ ] Empty, loading and error states work
+- [ ] Works with the keyboard alone, and focus is visible
+- [ ] Text contrast is at least 4.5:1
+- [ ] Long text, missing data and the smallest window don't break it
+- [ ] Light and dark both checked, if both exist
+- [ ] Screenshot attached
