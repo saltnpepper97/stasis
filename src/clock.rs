@@ -44,7 +44,7 @@ impl Clock {
             .rev()
             .map(|step| Action::Resume(step.name.clone()))
             .collect();
-        self.last_input = now;
+        self.last_input = self.last_input.max(now);
         self.ran = 0;
         resumed
     }
@@ -66,7 +66,7 @@ impl Clock {
     pub fn next_due(&self) -> Option<Instant> {
         self.steps
             .get(self.ran)
-            .map(|step| self.last_input + step.at)
+            .and_then(|step| self.last_input.checked_add(step.at))
     }
 }
 
@@ -168,6 +168,48 @@ mod tests {
 
         clock.input(start + secs(50));
         assert_eq!(clock.next_due(), Some(start + secs(60)));
+    }
+
+    #[test]
+    fn a_time_too_long_to_represent_never_comes() {
+        let start = Instant::now();
+        let step = Step {
+            name: "lock".into(),
+            at: Duration::MAX,
+        };
+        let mut clock = Clock::new(vec![step], start);
+
+        assert_eq!(clock.next_due(), None);
+        assert_eq!(clock.advance(start + secs(1000)), []);
+    }
+
+    #[test]
+    fn late_news_of_older_input_changes_nothing() {
+        let start = Instant::now();
+        let mut clock = clock(&[("dim", 10)], start);
+
+        clock.input(start + secs(9));
+        clock.input(start);
+        assert_eq!(clock.next_due(), Some(start + secs(19)));
+    }
+
+    #[test]
+    fn an_earlier_time_does_not_run_steps_again() {
+        let start = Instant::now();
+        let mut clock = clock(&[("dim", 10), ("lock", 20)], start);
+
+        clock.advance(start + secs(20));
+        assert_eq!(clock.advance(start + secs(5)), []);
+        assert_eq!(clock.advance(start + secs(30)), []);
+    }
+
+    #[test]
+    fn input_beats_a_step_that_was_due_but_had_not_run() {
+        let start = Instant::now();
+        let mut clock = clock(&[("dim", 10)], start);
+
+        assert_eq!(clock.input(start + secs(11)), []);
+        assert_eq!(clock.advance(start + secs(12)), []);
     }
 
     #[test]
