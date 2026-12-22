@@ -15,6 +15,34 @@ When a decision changes, add a new entry and mark the old one "Replaced by" with
 
 -->
 
+## 2026-12-22: Step times count from the last input
+
+- **Why:** `lock { at 5m }` means what it says, and an override can't shift every later step
+- **Instead of:** counting from the previous step, as 1.7 does
+- **Cost:** people moving from 1.7 have to convert their times
+- **Decided by:** owner
+
+## 2026-12-22: Names match with wildcards only
+
+- **Why:** `*` and `?` cover the usual cases, and dropping `regex` saves space
+- **Instead of:** regular expressions, as in 1.7
+- **Cost:** complex 1.7 patterns have to be rewritten
+- **Decided by:** owner
+
+## 2026-12-22: No tray icon in 2.0
+
+- **Why:** it added about 1.2 MB, and bars can show the status instead
+- **Instead of:** a basic icon without a menu, which can come back if people ask
+- **Cost:** people without a bar get no icon
+- **Decided by:** owner
+
+## 2026-12-22: A list in a profile replaces the main list
+
+- **Why:** Kugi's `+` works between files, not between a file and its own profiles
+- **Instead of:** adding to the main list
+- **Cost:** entries worth keeping have to be repeated in the profile
+- **Decided by:** owner
+
 ## 2026-12-22: Start Stasis 2 in a fresh repo
 
 - **Why:** it's a rewrite, and the owner wants a clean start
