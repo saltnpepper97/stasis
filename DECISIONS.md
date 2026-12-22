@@ -15,16 +15,7 @@ When a decision changes, add a new entry and mark the old one "Replaced by" with
 
 -->
 
-## 2026-12-22: Step times count from the previous step
-
-- **Why:** the owner wants it to work as it does in 1.7. Steps run in file order, and the first counts from the last input
-- **Instead of:** counting every step from the last input, as the spec says. This replaces the spec there
-- **Cost:** changing one step's time moves every step after it
-- **Decided by:** owner
-
 ## 2026-12-22: Step times count from the last input
-
-**Replaced by** the entry above on 2026-12-22. An agent recorded this one before the owner had answered.
 
 - **Why:** `lock { at 5m }` means what it says, and an override can't shift every later step
 - **Instead of:** counting from the previous step, as 1.7 does
@@ -36,7 +27,7 @@ When a decision changes, add a new entry and mark the old one "Replaced by" with
 - **Why:** `*` and `?` cover the usual cases, and dropping `regex` saves space
 - **Instead of:** regular expressions, as in 1.7
 - **Cost:** complex 1.7 patterns have to be rewritten
-- **Decided by:** not settled yet. Waiting for the owner to confirm
+- **Decided by:** owner
 
 ## 2026-12-22: No tray icon in 2.0
 

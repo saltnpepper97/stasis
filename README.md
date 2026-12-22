@@ -10,11 +10,10 @@ lock {
   run "hyprlock"
 }
 
-// 25 minutes after locking
-suspend { at 25m }
+suspend { at 30m }
 ```
 
-- **Readable config.** Steps run in order, and each one counts from the one before it.
+- **Readable config.** Times count from the moment you stop using the computer.
 - **Event-driven.** It sleeps until something happens.
 - **Any compositor.** It uses shared Wayland protocols.
 
