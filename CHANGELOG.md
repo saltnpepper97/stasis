@@ -7,3 +7,7 @@ Good: "The screen now locks before the computer sleeps."
 Bad:  "Refactored SleepManager::prepare()." -->
 
 ## [Unreleased]
+
+### Added
+
+- Runs your commands from `stasis.kugi` after you stop using the computer, and their `resume` commands when you come back.

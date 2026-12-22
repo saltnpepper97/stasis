@@ -1,0 +1,19 @@
+:: version 1
+
+// Times count from the moment you stop using the computer.
+
+step "dim" {
+  at 4m
+  run "brightnessctl -s set 20%"
+  resume "brightnessctl -r"
+}
+
+lock {
+  at 5m
+  run "hyprlock"
+}
+
+suspend {
+  at 30m
+  run "systemctl suspend"
+}
