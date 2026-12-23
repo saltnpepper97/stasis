@@ -1,6 +1,7 @@
 //! Runs the user's commands without ever making Stasis wait for them.
 
 use std::future::pending;
+use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::process::Command;
@@ -85,6 +86,8 @@ async fn run(job: Job) -> bool {
         .arg(&job.command)
         // Its own group, so Ctrl+C on Stasis doesn't also stop a locker.
         .process_group(0)
+        // Outside the terminal's own group, reading from it would hang.
+        .stdin(Stdio::null())
         .status()
         .await;
     match status {
@@ -179,5 +182,13 @@ mod tests {
             let end = timeout(Duration::from_secs(3), runner.lock_exited()).await;
             assert_eq!(end, Ok(succeeded));
         }
+    }
+
+    #[tokio::test]
+    async fn a_command_cannot_wait_for_the_terminal() {
+        let log = log("stdin");
+        runner(LIMIT).start(jobs(&[&format!("readlink /proc/self/fd/0 >> {log}")]));
+
+        assert_eq!(lines(&log, 1).await, ["/dev/null"]);
     }
 }
