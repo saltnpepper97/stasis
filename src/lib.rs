@@ -1,4 +1,5 @@
-pub mod clock;
 pub mod commands;
 pub mod config;
-pub mod wayland;
+pub mod manager;
+pub mod sources;
+pub mod step;

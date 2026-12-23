@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-use stasis::clock::StepName;
 use stasis::config::{self, Config, StepConfig};
+use stasis::step::StepName;
 
 fn load(name: &str, text: &str) -> Result<Config, String> {
     let path = format!("{}/{name}.kugi", env!("CARGO_TARGET_TMPDIR"));

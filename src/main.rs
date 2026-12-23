@@ -1,13 +1,13 @@
 use std::error::Error;
 use std::future::pending;
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use stasis::clock::{Action, Clock, Step, StepName};
 use stasis::commands::{Job, Runner};
 use stasis::config::{self, Config};
-use stasis::wayland::{IdleWatch, Signal};
+use stasis::manager::{Action, Event, Manager};
+use stasis::sources::wayland::IdleWatch;
+use stasis::step::{Step, StepName};
 
 /// Long enough not to fire between keystrokes.
 const IDLE_SIGNAL: Duration = Duration::from_secs(5);
@@ -24,7 +24,7 @@ async fn main() -> ExitCode {
 }
 
 async fn start() -> Result<(), Box<dyn Error>> {
-    let path = config_path()?;
+    let path = config::path()?;
     if !path.exists() {
         return Err(format!(
             "there is no config at {}. Copy examples/stasis.kugi there to start",
@@ -33,19 +33,7 @@ async fn start() -> Result<(), Box<dyn Error>> {
         .into());
     }
     let config = config::load(path.to_str().ok_or("the config path isn't valid UTF-8")?)?;
-    // A step sooner than the usual signal needs the signal sooner too.
-    let signal_after = config
-        .steps
-        .iter()
-        .map(|step| step.at)
-        .fold(IDLE_SIGNAL, Duration::min);
-    let idle = IdleWatch::connect(signal_after)?;
-    eprintln!("stasis: ready, {} steps", config.steps.len());
-    run(&config, idle).await
-}
-
-async fn run(config: &Config, mut idle: IdleWatch) -> Result<(), Box<dyn Error>> {
-    let mut clock = Clock::new(
+    let manager = Manager::new(
         config
             .steps
             .iter()
@@ -55,20 +43,69 @@ async fn run(config: &Config, mut idle: IdleWatch) -> Result<(), Box<dyn Error>>
             })
             .collect(),
     );
+    // A step sooner than the usual signal needs the signal sooner too.
+    let signal_after = manager
+        .shortest_wait()
+        .map_or(IDLE_SIGNAL, |wait| wait.min(IDLE_SIGNAL));
+    let idle = IdleWatch::connect(signal_after)?;
+    eprintln!("stasis: ready, {} steps", config.steps.len());
+    run(&config, manager, idle).await
+}
+
+async fn run(
+    config: &Config,
+    mut manager: Manager,
+    mut idle: IdleWatch,
+) -> Result<(), Box<dyn Error>> {
     let mut runner = Runner::default();
     loop {
-        let actions = tokio::select! {
-            signal = idle.next() => match signal? {
-                Signal::Idle { last_input } => {
-                    clock.idle(last_input);
-                    Vec::new()
-                }
-                Signal::Active => clock.active(),
-            },
-            () = until(clock.next_due()) => clock.advance(Instant::now()),
+        let event = tokio::select! {
+            event = idle.next() => Some(event?),
+            succeeded = runner.lock_exited() => Some(Event::LockCommandExited { succeeded }),
+            () = until(manager.next_wake()) => None,
         };
-        runner.start(actions.iter().filter_map(|a| job(config, a)).collect());
+        let now = Instant::now();
+        let actions = match event {
+            Some(event) => manager.handle(event, now),
+            None => manager.wake(now),
+        };
+        carry_out(config, &mut runner, actions);
     }
+}
+
+fn carry_out(config: &Config, runner: &mut Runner, actions: Vec<Action>) {
+    let step = |name: &StepName| config.steps.iter().find(|step| step.name == *name);
+    let mut jobs = Vec::new();
+    for action in actions {
+        match action {
+            Action::Run(name) => {
+                let Some(step) = step(&name) else { continue };
+                let job = Job {
+                    label: name.to_string(),
+                    command: step.run.clone(),
+                };
+                if name == StepName::Lock {
+                    runner.lock(job);
+                } else {
+                    jobs.push(job);
+                }
+            }
+            Action::Resume(name) => {
+                if let Some(command) = step(&name).and_then(|step| step.resume.clone()) {
+                    jobs.push(Job {
+                        label: format!("{name} resume"),
+                        command,
+                    });
+                }
+            }
+            Action::ExplainUnconfirmedLock => eprintln!(
+                "lock: the command finished within 2 seconds and nothing confirmed the lock, so \
+                 the screen counts as unlocked. If you didn't unlock it yourself, use a command \
+                 that runs until you do, without \"&\" or a daemon option"
+            ),
+        }
+    }
+    runner.start(jobs);
 }
 
 async fn until(due: Option<Instant>) {
@@ -76,30 +113,4 @@ async fn until(due: Option<Instant>) {
         Some(due) => tokio::time::sleep_until(due.into()).await,
         None => pending().await,
     }
-}
-
-/// The command for an action, if the config has one.
-fn job(config: &Config, action: &Action) -> Option<Job> {
-    let find = |name: &StepName| config.steps.iter().find(|step| step.name == *name);
-    match action {
-        Action::Run(name) => Some(Job {
-            label: name.to_string(),
-            command: find(name)?.run.clone(),
-            alone: *name == StepName::Lock,
-        }),
-        Action::Resume(name) => Some(Job {
-            label: format!("{name} resume"),
-            command: find(name)?.resume.clone()?,
-            alone: false,
-        }),
-    }
-}
-
-fn config_path() -> Result<PathBuf, &'static str> {
-    let folder = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|folder| !folder.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|home| home.join(".config")))
-        .ok_or("couldn't find your home folder")?;
-    Ok(folder.join("stasis/stasis.kugi"))
 }

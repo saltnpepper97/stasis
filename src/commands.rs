@@ -1,5 +1,7 @@
 //! Runs the user's commands without ever making Stasis wait for them.
 
+use std::future::pending;
+use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::process::Command;
@@ -15,15 +17,15 @@ pub struct Job {
     /// What to call it in the log.
     pub label: String,
     pub command: String,
-    /// Starts at once, and nothing waits for it. For lockers, which run until
-    /// you unlock.
-    pub alone: bool,
 }
 
 pub struct Runner {
+    /// How long a command may hold up the next one.
     limit: Duration,
     /// Ends when every command given so far has had its turn.
     queue: Option<JoinHandle<()>>,
+    /// Says whether the lock command succeeded, once it ends.
+    lock: Option<JoinHandle<bool>>,
 }
 
 impl Default for Runner {
@@ -31,6 +33,7 @@ impl Default for Runner {
         Self {
             limit: LIMIT,
             queue: None,
+            lock: None,
         }
     }
 }
@@ -40,11 +43,7 @@ impl Runner {
     /// the one before it has finished or used up its time. A command that runs
     /// out of time carries on, but nothing waits for it any more.
     pub fn start(&mut self, jobs: Vec<Job>) {
-        let (alone, queued): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|job| job.alone);
-        for job in alone {
-            tokio::spawn(run(job));
-        }
-        if queued.is_empty() {
+        if jobs.is_empty() {
             return;
         }
         let limit = self.limit;
@@ -54,27 +53,49 @@ impl Runner {
                 // Only a panic makes this fail, and later commands still matter.
                 let _ = earlier.await;
             }
-            for job in queued {
+            for job in jobs {
                 let _ = timeout(limit, tokio::spawn(run(job))).await;
             }
         }));
     }
+
+    /// Starts the lock command at once. It never waits for other commands, nor
+    /// they for it.
+    pub fn lock(&mut self, job: Job) {
+        self.lock = Some(tokio::spawn(run(job)));
+    }
+
+    /// Waits for the lock command to end and says whether it succeeded. Never
+    /// returns without one. Safe to cancel.
+    pub async fn lock_exited(&mut self) -> bool {
+        let Some(command) = &mut self.lock else {
+            return pending().await;
+        };
+        // Only a panic makes this fail, and then nothing locked the screen.
+        let succeeded = command.await.unwrap_or(false);
+        self.lock = None;
+        succeeded
+    }
 }
 
-async fn run(job: Job) {
+/// Runs a command to its end, logs a failure and says whether it succeeded.
+async fn run(job: Job) -> bool {
     eprintln!("{}: running", job.label);
     let status = Command::new("sh")
         .arg("-c")
         .arg(&job.command)
         // Its own group, so Ctrl+C on Stasis doesn't also stop a locker.
         .process_group(0)
+        // Outside the terminal's own group, reading from it would hang.
+        .stdin(Stdio::null())
         .status()
         .await;
     match status {
-        Ok(status) if status.success() => {}
+        Ok(status) if status.success() => return true,
         Ok(status) => eprintln!("{}: the command failed ({status})", job.label),
         Err(error) => eprintln!("{}: couldn't start the command: {error}", job.label),
     }
+    false
 }
 
 #[cfg(test)]
@@ -87,7 +108,6 @@ mod tests {
         let job = |command: &&str| Job {
             label: "test".into(),
             command: command.to_string(),
-            alone: false,
         };
         commands.iter().map(job).collect()
     }
@@ -114,7 +134,10 @@ mod tests {
     }
 
     fn runner(limit: Duration) -> Runner {
-        Runner { limit, queue: None }
+        Runner {
+            limit,
+            ..Runner::default()
+        }
     }
 
     #[tokio::test]
@@ -151,13 +174,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_command_that_runs_alone_does_not_wait() {
-        let log = log("alone");
+    async fn the_lock_command_waits_for_nothing_and_reports_its_end() {
         let mut runner = runner(LIMIT);
-        let mut all = jobs(&["sleep 5", &format!("echo locked >> {log}")]);
-        all[1].alone = true;
-        runner.start(all);
+        runner.start(jobs(&["sleep 5"]));
+        for (command, succeeded) in [("true", true), ("exit 3", false)] {
+            runner.lock(jobs(&[command]).remove(0));
+            let end = timeout(Duration::from_secs(3), runner.lock_exited()).await;
+            assert_eq!(end, Ok(succeeded));
+        }
+        let again = timeout(Duration::from_millis(50), runner.lock_exited()).await;
+        assert!(again.is_err(), "one end was reported twice");
+    }
 
-        assert_eq!(lines(&log, 1).await, ["locked"]);
+    #[tokio::test]
+    async fn a_command_cannot_wait_for_the_terminal() {
+        let log = log("stdin");
+        runner(LIMIT).start(jobs(&[&format!("readlink /proc/self/fd/0 >> {log}")]));
+
+        assert_eq!(lines(&log, 1).await, ["/dev/null"]);
     }
 }

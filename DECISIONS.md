@@ -15,6 +15,20 @@ When a decision changes, add a new entry and mark the old one "Replaced by" with
 
 -->
 
+## 2026-12-23: `screen-off` runs again on the lock screen, even if it comes before `lock`
+
+- **Why:** some people turn the screen off before locking (1.7 issues #16 and #74). The spec restarts only the steps after `lock`, so one touch would leave their lock screen lit for good
+- **Instead of:** the spec's rule for every step. Other steps before `lock` still don't run again
+- **Cost:** one more special case. A screen turned off by a named step doesn't get it
+- **Decided by:** owner
+
+## 2026-12-23: One manager decides, sources report and the runner waits
+
+- **Why:** 1.7 stored conclusions next to facts and let services decide things, so the two drifted apart: wrong lock state, countdowns that never restarted, holds that never ended. Now `manager` gets events and the time, and returns actions. It keeps facts and works out the rest
+- **Instead of:** rules spread over async tasks, which can't be tested without waiting
+- **Cost:** every new source has to describe what it sees as an event, even when acting on it directly would be shorter
+- **Decided by:** owner
+
 ## 2026-12-23: A step's time must be more than zero
 
 - **Why:** in 1.7, `timeout 0` meant "run once when the plan starts". The spec's `run-on` says that more clearly, and a zero idle time would run the command on every input
