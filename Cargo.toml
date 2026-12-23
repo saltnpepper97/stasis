@@ -6,3 +6,11 @@ rust-version = "1.89"
 description = "An idle manager for Wayland"
 # No licence has been chosen yet.
 publish = false
+
+[dependencies]
+# Local until Kugi is published.
+kugi = { path = "../kugi", features = ["serde"] }
+serde = { version = "1.0.230", features = ["derive"] }
+tokio = { version = "1.55.0", features = ["macros", "net", "process", "rt", "time"] }
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }

@@ -1,0 +1,74 @@
+use std::time::Duration;
+
+use stasis::clock::StepName;
+use stasis::config::{self, Config, StepConfig};
+
+fn load(name: &str, text: &str) -> Result<Config, String> {
+    let path = format!("{}/{name}.kugi", env!("CARGO_TARGET_TMPDIR"));
+    std::fs::write(&path, format!(":: version 1\n{text}")).unwrap();
+    config::load(&path).map_err(|error| error.to_string())
+}
+
+#[test]
+fn steps_are_read_in_file_order() {
+    let config = load(
+        "order",
+        r#"
+suspend { at 30m, run "zzz" }
+step "dim" { at 4m, run "dim", resume "undim" }
+lock { at 5m, run "hyprlock" }
+"#,
+    )
+    .unwrap();
+
+    let step = |name, minutes: u64, run: &str, resume: Option<&str>| StepConfig {
+        name,
+        at: Duration::from_secs(minutes * 60),
+        run: run.into(),
+        resume: resume.map(Into::into),
+    };
+    assert_eq!(
+        config.steps,
+        [
+            step(StepName::Suspend, 30, "zzz", None),
+            step(StepName::Custom("dim".into()), 4, "dim", Some("undim")),
+            step(StepName::Lock, 5, "hyprlock", None),
+        ]
+    );
+}
+
+#[test]
+fn a_built_in_step_keeps_its_place_between_named_ones() {
+    let config = load(
+        "between",
+        r#"
+step "a" { at 5m, run "a" }
+suspend { at 5m, run "zzz" }
+step "b" { at 5m, run "b" }
+"#,
+    )
+    .unwrap();
+
+    let names: Vec<_> = config.steps.iter().map(|s| s.name.to_string()).collect();
+    assert_eq!(names, ["step \"a\"", "suspend", "step \"b\""]);
+}
+
+#[test]
+fn mistakes_name_the_setting_and_the_line() {
+    for (name, text, expected) in [
+        ("typo", "lock { at 5m, rum \"x\" }", "rum"),
+        ("no-run", "lock { at 5m }", "run"),
+        ("quoted-time", "lock { at \"5m\", run \"x\" }", "lock.at"),
+        ("zero", "lock { at 0s, run \"x\" }", "more than zero"),
+    ] {
+        let error = load(name, text).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        assert!(error.contains(&format!("{name}.kugi:2")), "{error}");
+    }
+}
+
+#[test]
+fn the_example_loads() {
+    let example = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/stasis.kugi");
+    assert_eq!(config::load(example).unwrap().steps.len(), 3);
+}
