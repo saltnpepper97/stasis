@@ -15,6 +15,13 @@ When a decision changes, add a new entry and mark the old one "Replaced by" with
 
 -->
 
+## 2026-12-23: A command holds up the next one for 5 seconds at most
+
+- **Why:** 1.7 waited for every command, so order was right but one stuck command froze everything. One ordered queue with a limit, counted from each command's start, keeps the order without the freeze
+- **Instead of:** the spec's 2 seconds, which would undo a slow fade before it finished
+- **Cost:** a stuck command can delay the next by up to 5 seconds, and a fade longer than that can still finish late
+- **Decided by:** owner
+
 ## 2026-12-22: The config can be Kugi or TOML
 
 - **Why:** the owner wants both. They share the same settings, and if both files exist, `stasis.kugi` wins and a warning says `stasis.toml` is ignored
