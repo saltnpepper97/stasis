@@ -49,6 +49,8 @@ async fn listen(events: &UnboundedSender<Event>) -> zbus::Result<()> {
         });
         loop {
             tokio::select! {
+                // What logind said last comes before the news that it is gone.
+                biased;
                 signal = next(&mut session.signals) => {
                     if let Some(event) = event(&signal?) {
                         let _ = events.send(event);

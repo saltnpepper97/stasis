@@ -459,6 +459,21 @@ mod tests {
     }
 
     #[test]
+    fn locking_by_hand_after_a_step_ran_skips_none_after_lock() {
+        let mut desk = spec_desk();
+        desk.wait_until(250).hint(true).done();
+        assert_eq!(desk.wait_until(310).done(), [(310, Run(ScreenOff))]);
+    }
+
+    #[test]
+    fn losing_a_logind_that_never_said_locked_changes_nothing() {
+        let mut desk = spec_desk();
+        desk.wait_until(250).done();
+        desk.send(Event::LogindLost);
+        assert_eq!(desk.wait_until(300).done(), [(300, Run(Lock))]);
+    }
+
+    #[test]
     fn without_a_lock_step_a_lock_by_hand_changes_no_times() {
         let mut desk = Desk::new(&[(dim(), 60), (ScreenOff, 120), (Suspend, 300)]);
         desk.wait_until(90).hint(true);
