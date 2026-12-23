@@ -54,9 +54,6 @@ impl Clock {
             .iter()
             .chain(&self.lock_screen_plan)
             .map(|due| due.after)
-            // A step at the same time as `lock` has no gap to be exact about,
-            // and asking for zero would signal between keystrokes.
-            .filter(|after| !after.is_zero())
             .min()
     }
 
@@ -80,7 +77,8 @@ impl Clock {
     }
 
     /// The screen turned out not to be locked. That doesn't mean the user is
-    /// back, so without input the countdown carries on.
+    /// back, so the usual countdown carries on. The one for the lock screen
+    /// can't, so it gives way to a full countdown.
     pub fn lock_failed(&mut self, now: Instant) -> Vec<StepName> {
         if self.on_lock_screen {
             self.restart(now)
@@ -89,16 +87,45 @@ impl Clock {
         }
     }
 
+    /// The screen was just locked by something else. Steps that already ran
+    /// stay as they are until there is input. Without a `lock` step nothing
+    /// changes, as there is no gap to count.
+    pub fn locked(&mut self, now: Instant) {
+        if self.lock_step().is_none() {
+            return;
+        }
+        self.not_before = Some(now);
+        self.on_lock_screen = true;
+        self.done = 0;
+    }
+
+    /// Runs `lock` ahead of its time, if there is one.
+    pub fn lock_now(&mut self, now: Instant) -> Option<StepName> {
+        let lock = self.lock_step()?;
+        self.locked(now);
+        Some(self.run(lock))
+    }
+
+    fn lock_step(&self) -> Option<usize> {
+        self.steps.iter().position(|s| s.name == StepName::Lock)
+    }
+
     /// Returns every step that is due and hasn't run yet.
     pub fn advance(&mut self, now: Instant) -> Vec<StepName> {
         let mut run = Vec::new();
         while self.next_due().is_some_and(|due| due <= now) {
             let step = self.plan()[self.done].step;
             self.done += 1;
-            self.ran.push(step);
-            run.push(self.steps[step].name.clone());
+            run.push(self.run(step));
         }
         run
+    }
+
+    /// Notes that a step ran, so it can be resumed once.
+    fn run(&mut self, step: usize) -> StepName {
+        self.ran.retain(|&ran| ran != step);
+        self.ran.push(step);
+        self.steps[step].name.clone()
     }
 
     /// When to call `advance` next. `None` means there is nothing to wait for.
@@ -140,23 +167,23 @@ fn usual_plan(steps: &[Step]) -> Vec<Due> {
 }
 
 /// The steps that run again after input on the lock screen. Those after
-/// `lock` keep their gap to it. `screen-off` runs again even if it comes
-/// before `lock`, or the lock screen would stay lit.
+/// `lock` keep their gap to it. Those at the same time have no gap, so they
+/// wait their full time, or they would run between two key presses.
+/// `screen-off` runs again even if it comes before `lock`, or the lock screen
+/// would stay lit.
 fn lock_screen_plan(steps: &[Step]) -> Vec<Due> {
-    let Some(lock) = steps.iter().position(|step| step.name == StepName::Lock) else {
-        return Vec::new();
+    let Some(lock) = steps.iter().find(|step| step.name == StepName::Lock) else {
+        // Something else locks the screen, so there is no gap to keep.
+        return usual_plan(steps);
     };
-    let mut plan: Vec<_> = usual_plan(steps)
-        .into_iter()
-        .filter_map(|due| {
-            if due.step > lock {
-                let after = due.after - steps[lock].at;
-                Some(Due { after, ..due })
-            } else {
-                (steps[due.step].name == StepName::ScreenOff).then_some(due)
-            }
-        })
-        .collect();
+    let mut plan = usual_plan(steps);
+    plan.retain_mut(|due| {
+        let step = &steps[due.step];
+        if step.at > lock.at {
+            due.after = step.at - lock.at;
+        }
+        step.name != StepName::Lock && (step.at >= lock.at || step.name == StepName::ScreenOff)
+    });
     plan.sort_by_key(|due| due.after);
     plan
 }

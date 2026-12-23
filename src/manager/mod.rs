@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use crate::step::{Step, StepName};
 
 use clock::Clock;
-use lock::{End, Lock};
+use lock::{Change, Lock};
 
 /// Something that happened. Events say what is true, never what to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +21,13 @@ pub enum Event {
     Active,
     /// The lock command ended.
     LockCommandExited { succeeded: bool },
+    /// What logind's `LockedHint` says about the screen.
+    LockedHint { locked: bool },
+    /// logind can't be heard any more, so its last `LockedHint` means nothing.
+    LogindLost,
+    /// Someone asked for the screen to be locked, as `loginctl lock-session`
+    /// does.
+    LockRequested,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,27 +66,56 @@ impl Manager {
             }
             Event::Active => resume(self.clock.active(self.lock.is_locked())),
             Event::LockCommandExited { succeeded } => {
-                match self.lock.command_exited(succeeded, now) {
-                    Some(End::Unlocked) => resume(self.clock.restart(now)),
-                    Some(End::Failed) => resume(self.clock.lock_failed(now)),
-                    None => Vec::new(),
+                let change = self.lock.command_exited(succeeded, now);
+                self.lock_changed(change, now)
+            }
+            Event::LockedHint { locked } => {
+                let change = self.lock.hinted(locked);
+                self.lock_changed(change, now)
+            }
+            Event::LogindLost => {
+                let change = self.lock.hint_lost();
+                self.lock_changed(change, now)
+            }
+            Event::LockRequested => {
+                // `lock` may itself ask logind to lock, which ends up here.
+                if self.lock.is_locked() {
+                    return Vec::new();
                 }
+                let lock = self.clock.lock_now(now);
+                lock.map(|step| self.run(step, now)).into_iter().collect()
             }
         }
+    }
+
+    fn lock_changed(&mut self, change: Option<Change>, now: Instant) -> Vec<Action> {
+        match change {
+            Some(Change::Locked) => {
+                self.clock.locked(now);
+                Vec::new()
+            }
+            Some(Change::Unlocked) => resume(self.clock.restart(now)),
+            Some(Change::Failed) => resume(self.clock.lock_failed(now)),
+            None => Vec::new(),
+        }
+    }
+
+    fn run(&mut self, step: StepName, now: Instant) -> Action {
+        if step == StepName::Lock {
+            self.lock.command_started(now);
+        }
+        Action::Run(step)
     }
 
     /// Does what is due. Call it when `next_wake` comes.
     pub fn wake(&mut self, now: Instant) -> Vec<Action> {
         let mut actions = Vec::new();
-        if self.lock.give_up(now) {
+        if let Some(change) = self.lock.give_up(now) {
             actions.push(Action::ExplainUnconfirmedLock);
-            actions.extend(resume(self.clock.lock_failed(now)));
+            actions.extend(self.lock_changed(Some(change), now));
         }
         for step in self.clock.advance(now) {
-            if step == StepName::Lock {
-                self.lock.command_started(now);
-            }
-            actions.push(Action::Run(step));
+            actions.push(self.run(step, now));
         }
         actions
     }
@@ -168,6 +204,11 @@ mod tests {
 
         fn lock_exits(&mut self, succeeded: bool) -> &mut Self {
             self.send(Event::LockCommandExited { succeeded });
+            self
+        }
+
+        fn hint(&mut self, locked: bool) -> &mut Self {
+            self.send(Event::LockedHint { locked });
             self
         }
 
@@ -343,6 +384,174 @@ mod tests {
             desk.wait_until(600).done(),
             [(350, Run(Suspend)), (500, Run(ScreenOff))]
         );
+    }
+
+    // 1.7 issues #94 and #113: the command only asks a shell to lock, and the
+    // hint arrives after it has exited.
+    #[test]
+    fn a_late_hint_confirms_the_lock_until_logind_says_otherwise() {
+        let mut desk = spec_desk();
+        desk.wait_until(300).lock_exits(true);
+        desk.wait_until(301).hint(true).done();
+        assert_eq!(desk.wait_until(400).done(), [(360, Run(ScreenOff))]);
+
+        assert_eq!(
+            desk.hint(false).done(),
+            [
+                (400, Resume(ScreenOff)),
+                (400, Resume(Lock)),
+                (400, Resume(dim()))
+            ]
+        );
+        assert_eq!(desk.wait_until(700).done().last(), Some(&(700, Run(Lock))));
+    }
+
+    #[test]
+    fn a_locker_that_exits_is_not_an_unlock_while_logind_says_locked() {
+        let mut desk = spec_desk();
+        desk.wait_until(301).hint(true).wait_until(310).done();
+
+        assert_eq!(desk.lock_exits(true).done(), []);
+        assert_eq!(desk.wait_until(400).done(), [(360, Run(ScreenOff))]);
+    }
+
+    #[test]
+    fn a_locker_that_exits_after_the_hint_unlocks_only_once() {
+        let mut desk = spec_desk();
+        desk.wait_until(301).hint(true).wait_until(310).done();
+
+        desk.hint(false).wait_until(311).done();
+        assert_eq!(desk.lock_exits(true).done(), []);
+        assert_eq!(desk.wait_until(600).done(), [(550, Run(dim()))]);
+    }
+
+    #[test]
+    fn a_hint_that_never_said_locked_means_nothing() {
+        let mut desk = spec_desk();
+        desk.wait_until(310).done();
+        assert_eq!(desk.hint(false).done(), []);
+        assert_eq!(desk.wait_until(360).done(), [(360, Run(ScreenOff))]);
+    }
+
+    #[test]
+    fn locking_by_hand_runs_the_steps_after_lock() {
+        let mut desk = spec_desk();
+        desk.wait_until(100).input().hint(true);
+        assert_eq!(
+            desk.wait_until(1600).done(),
+            [(160, Run(ScreenOff)), (1600, Run(Suspend))]
+        );
+        // The lock step never ran, so there is nothing of it to resume.
+        assert_eq!(
+            desk.hint(false).done(),
+            [(1600, Resume(Suspend)), (1600, Resume(ScreenOff))]
+        );
+    }
+
+    #[test]
+    fn locking_by_hand_while_idle_counts_from_the_lock() {
+        let mut desk = spec_desk();
+        desk.wait_until(100).hint(true);
+        assert_eq!(
+            desk.wait_until(1600).done(),
+            [(160, Run(ScreenOff)), (1600, Run(Suspend))]
+        );
+    }
+
+    #[test]
+    fn locking_by_hand_after_a_step_ran_skips_none_after_lock() {
+        let mut desk = spec_desk();
+        desk.wait_until(250).hint(true).done();
+        assert_eq!(desk.wait_until(310).done(), [(310, Run(ScreenOff))]);
+    }
+
+    #[test]
+    fn losing_a_logind_that_never_said_locked_changes_nothing() {
+        let mut desk = spec_desk();
+        desk.wait_until(250).done();
+        desk.send(Event::LogindLost);
+        assert_eq!(desk.wait_until(300).done(), [(300, Run(Lock))]);
+    }
+
+    #[test]
+    fn without_a_lock_step_a_lock_by_hand_changes_no_times() {
+        let mut desk = Desk::new(&[(dim(), 60), (ScreenOff, 120), (Suspend, 300)]);
+        desk.wait_until(90).hint(true);
+        assert_eq!(
+            desk.wait_until(300).done(),
+            [(60, Run(dim())), (120, Run(ScreenOff)), (300, Run(Suspend))]
+        );
+    }
+
+    #[test]
+    fn losing_logind_while_locked_does_not_stop_the_next_lock() {
+        let mut desk = spec_desk();
+        desk.wait_until(100).hint(true).wait_until(200).done();
+
+        desk.send(Event::LogindLost);
+        assert_eq!(desk.done(), [(200, Resume(ScreenOff))]);
+        assert_eq!(desk.wait_until(500).done().last(), Some(&(500, Run(Lock))));
+    }
+
+    #[test]
+    fn losing_logind_leaves_a_running_locker_in_charge() {
+        let mut desk = spec_desk();
+        desk.wait_until(301).hint(true).wait_until(310).done();
+
+        desk.send(Event::LogindLost);
+        assert_eq!(desk.done(), []);
+        assert_eq!(
+            desk.lock_exits(true).done(),
+            [(310, Resume(Lock)), (310, Resume(dim()))]
+        );
+    }
+
+    #[test]
+    fn a_lock_by_hand_resumes_each_step_once() {
+        let mut desk = Desk::new(&[(ScreenOff, 60), (Lock, 300)]);
+        desk.wait_until(100).hint(true).wait_until(200).done();
+        assert_eq!(desk.input().done(), [(200, Resume(ScreenOff))]);
+    }
+
+    #[test]
+    fn a_request_to_lock_starts_the_locker() {
+        let mut desk = spec_desk();
+        desk.wait_until(100).input().send(Event::LockRequested);
+        assert_eq!(
+            desk.wait_until(200).done(),
+            [(100, Run(Lock)), (160, Run(ScreenOff))]
+        );
+        assert_eq!(
+            desk.lock_exits(true).done(),
+            [(200, Resume(ScreenOff)), (200, Resume(Lock))]
+        );
+    }
+
+    // 1.7 issue #69: `run "loginctl lock-session"` would go round in circles.
+    #[test]
+    fn a_request_to_lock_changes_nothing_while_locked() {
+        let mut desk = spec_desk();
+        desk.wait_until(300).done();
+        desk.send(Event::LockRequested);
+        desk.hint(true).lock_exits(true);
+        desk.send(Event::LockRequested);
+        assert_eq!(desk.done(), []);
+    }
+
+    #[test]
+    fn a_request_to_lock_without_a_lock_step_does_nothing() {
+        let mut desk = Desk::new(&[(ScreenOff, 60)]);
+        desk.wait_until(10).send(Event::LockRequested);
+        assert_eq!(desk.wait_until(60).done(), [(60, Run(ScreenOff))]);
+    }
+
+    #[test]
+    fn a_step_at_the_same_time_as_lock_waits_its_full_time_again() {
+        for steps in [[(Lock, 300), (Suspend, 300)], [(Suspend, 300), (Lock, 300)]] {
+            let mut desk = Desk::new(&steps);
+            desk.wait_until(400).input().done();
+            assert_eq!(desk.wait_until(1000).done(), [(700, Run(Suspend))]);
+        }
     }
 
     #[test]

@@ -8,9 +8,19 @@ description = "An idle manager for Wayland"
 publish = false
 
 [dependencies]
+# The trait for reading zbus signals. zbus brings it in anyway.
+futures-core = { version = "0.3.34", default-features = false }
 # Local until Kugi is published.
 kugi = { path = "../kugi", features = ["serde"] }
 serde = { version = "1.0.230", features = ["derive"] }
-tokio = { version = "1.55.0", features = ["macros", "net", "process", "rt", "time"] }
+tokio = { version = "1.55.0", features = ["macros", "net", "process", "rt", "sync", "time"] }
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+zbus = { version = "6.8.0", default-features = false, features = ["tokio"] }
+
+# Stasis does very little work, so size matters more than speed.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
