@@ -310,6 +310,42 @@ mod tests {
     }
 
     #[test]
+    fn a_command_that_ran_for_more_than_two_seconds_was_the_locker() {
+        let mut desk = spec_desk();
+        desk.wait_until(302).done();
+        assert_eq!(desk.lock_exits(true).done(), []);
+
+        let mut desk = spec_desk();
+        desk.wait_until(303).done();
+        assert_eq!(
+            desk.lock_exits(true).done(),
+            [(303, Resume(Lock)), (303, Resume(dim()))]
+        );
+    }
+
+    #[test]
+    fn input_before_the_lock_command_failed_means_you_are_back() {
+        let mut desk = spec_desk();
+        desk.wait_until(301).input().wait_until(302).done();
+
+        assert_eq!(desk.lock_exits(false).done(), [(302, Resume(Lock))]);
+        assert_eq!(
+            desk.wait_until(602).done(),
+            [(542, Run(dim())), (602, Run(Lock))]
+        );
+    }
+
+    #[test]
+    fn lock_screen_steps_run_soonest_first() {
+        let mut desk = Desk::new(&[(ScreenOff, 180), (Lock, 300), (Suspend, 330)]);
+        desk.wait_until(320).input().done();
+        assert_eq!(
+            desk.wait_until(600).done(),
+            [(350, Run(Suspend)), (500, Run(ScreenOff))]
+        );
+    }
+
+    #[test]
     fn the_shortest_wait_includes_the_lock_screen() {
         let wait = |steps: &[(StepName, u64)]| {
             let wait = Desk::new(steps).manager.shortest_wait();

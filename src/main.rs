@@ -99,9 +99,9 @@ fn carry_out(config: &Config, runner: &mut Runner, actions: Vec<Action>) {
                 }
             }
             Action::ExplainUnconfirmedLock => eprintln!(
-                "lock: the command finished at once and nothing confirmed the lock, so the \
-                 screen counts as unlocked. Use a command that runs until you unlock, such as \
-                 \"hyprlock\", without \"&\" or a daemon option"
+                "lock: the command finished within 2 seconds and nothing confirmed the lock, so \
+                 the screen counts as unlocked. If you didn't unlock it yourself, use a command \
+                 that runs until you do, without \"&\" or a daemon option"
             ),
         }
     }

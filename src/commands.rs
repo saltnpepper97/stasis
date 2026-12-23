@@ -182,6 +182,8 @@ mod tests {
             let end = timeout(Duration::from_secs(3), runner.lock_exited()).await;
             assert_eq!(end, Ok(succeeded));
         }
+        let again = timeout(Duration::from_millis(50), runner.lock_exited()).await;
+        assert!(again.is_err(), "one end was reported twice");
     }
 
     #[tokio::test]
