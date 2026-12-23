@@ -492,6 +492,15 @@ mod tests {
     }
 
     #[test]
+    fn a_step_at_the_same_time_as_lock_waits_its_full_time_again() {
+        for steps in [[(Lock, 300), (Suspend, 300)], [(Suspend, 300), (Lock, 300)]] {
+            let mut desk = Desk::new(&steps);
+            desk.wait_until(400).input().done();
+            assert_eq!(desk.wait_until(1000).done(), [(700, Run(Suspend))]);
+        }
+    }
+
+    #[test]
     fn the_shortest_wait_includes_the_lock_screen() {
         let wait = |steps: &[(StepName, u64)]| {
             let wait = Desk::new(steps).manager.shortest_wait();

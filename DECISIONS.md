@@ -15,6 +15,13 @@ When a decision changes, add a new entry and mark the old one "Replaced by" with
 
 -->
 
+## 2026-12-23: A step at the same time as `lock` waits its full time again on the lock screen
+
+- **Why:** it has no gap to `lock`, so it would run seconds after every touch. With `suspend` at the same time, that means suspending while you reach for the keyboard
+- **Instead of:** the spec's "same gaps" taken literally
+- **Cost:** moving such a step one second later changes its wait on the lock screen from its full time to one second
+- **Decided by:** agent with the owner's yes
+
 ## 2026-12-23: `loginctl lock-session` runs the `lock` command
 
 - **Why:** 1.7 users asked for it (#85), and it lets shortcuts and other programs lock through logind. It does nothing while the screen is already locked, so a `lock` command that is itself `loginctl lock-session` can't go round in circles (#69)

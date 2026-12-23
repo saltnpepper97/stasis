@@ -54,9 +54,6 @@ impl Clock {
             .iter()
             .chain(&self.lock_screen_plan)
             .map(|due| due.after)
-            // A step at the same time as `lock` has no gap to be exact about,
-            // and asking for zero would signal between keystrokes.
-            .filter(|after| !after.is_zero())
             .min()
     }
 
@@ -161,24 +158,23 @@ fn usual_plan(steps: &[Step]) -> Vec<Due> {
 }
 
 /// The steps that run again after input on the lock screen. Those after
-/// `lock` keep their gap to it. `screen-off` runs again even if it comes
-/// before `lock`, or the lock screen would stay lit.
+/// `lock` keep their gap to it. Those at the same time have no gap, so they
+/// wait their full time, or they would run between two key presses.
+/// `screen-off` runs again even if it comes before `lock`, or the lock screen
+/// would stay lit.
 fn lock_screen_plan(steps: &[Step]) -> Vec<Due> {
-    let Some(lock) = steps.iter().position(|step| step.name == StepName::Lock) else {
+    let Some(lock) = steps.iter().find(|step| step.name == StepName::Lock) else {
         // Something else locks the screen, so there is no gap to keep.
         return usual_plan(steps);
     };
-    let mut plan: Vec<_> = usual_plan(steps)
-        .into_iter()
-        .filter_map(|due| {
-            if due.step > lock {
-                let after = due.after - steps[lock].at;
-                Some(Due { after, ..due })
-            } else {
-                (steps[due.step].name == StepName::ScreenOff).then_some(due)
-            }
-        })
-        .collect();
+    let mut plan = usual_plan(steps);
+    plan.retain_mut(|due| {
+        let step = &steps[due.step];
+        if step.at > lock.at {
+            due.after = step.at - lock.at;
+        }
+        step.name != StepName::Lock && (step.at >= lock.at || step.name == StepName::ScreenOff)
+    });
     plan.sort_by_key(|due| due.after);
     plan
 }
