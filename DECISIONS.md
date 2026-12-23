@@ -15,6 +15,20 @@ When a decision changes, add a new entry and mark the old one "Replaced by" with
 
 -->
 
+## 2026-12-23: `loginctl lock-session` runs the `lock` command
+
+- **Why:** 1.7 users asked for it (#85), and it lets shortcuts and other programs lock through logind. It does nothing while the screen is already locked, so a `lock` command that is itself `loginctl lock-session` can't go round in circles (#69)
+- **Instead of:** the spec, which doesn't mention it
+- **Cost:** someone whose shell already answers that request gets two lockers, unless `lock` only asks the shell
+- **Decided by:** owner
+
+## 2026-12-23: Talk to D-Bus with `zbus`, and build releases for size
+
+- **Why:** logind, UPower, app requests and notifications all use D-Bus. Only the `tokio` feature is on. `futures-core` is named too, for the trait that reads signals, but `zbus` brings it in anyway
+- **Instead of:** writing a D-Bus client or running `busctl`
+- **Cost:** 15 more crates and about 0.8 MB. Release builds use size settings to stay under the spec's 3 MB, so they take longer to build
+- **Decided by:** owner
+
 ## 2026-12-23: `screen-off` runs again on the lock screen, even if it comes before `lock`
 
 - **Why:** some people turn the screen off before locking (1.7 issues #16 and #74). The spec restarts only the steps after `lock`, so one touch would leave their lock screen lit for good

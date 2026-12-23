@@ -89,16 +89,37 @@ impl Clock {
         }
     }
 
+    /// The screen was just locked by something else. Steps that already ran
+    /// stay as they are until there is input.
+    pub fn locked(&mut self, now: Instant) {
+        self.not_before = Some(now);
+        self.on_lock_screen = true;
+        self.done = 0;
+    }
+
+    /// Runs `lock` ahead of its time, if there is one.
+    pub fn lock_now(&mut self, now: Instant) -> Option<StepName> {
+        let lock = self.steps.iter().position(|s| s.name == StepName::Lock)?;
+        self.locked(now);
+        Some(self.run(lock))
+    }
+
     /// Returns every step that is due and hasn't run yet.
     pub fn advance(&mut self, now: Instant) -> Vec<StepName> {
         let mut run = Vec::new();
         while self.next_due().is_some_and(|due| due <= now) {
             let step = self.plan()[self.done].step;
             self.done += 1;
-            self.ran.push(step);
-            run.push(self.steps[step].name.clone());
+            run.push(self.run(step));
         }
         run
+    }
+
+    /// Notes that a step ran, so it can be resumed once.
+    fn run(&mut self, step: usize) -> StepName {
+        self.ran.retain(|&ran| ran != step);
+        self.ran.push(step);
+        self.steps[step].name.clone()
     }
 
     /// When to call `advance` next. `None` means there is nothing to wait for.
@@ -144,7 +165,8 @@ fn usual_plan(steps: &[Step]) -> Vec<Due> {
 /// before `lock`, or the lock screen would stay lit.
 fn lock_screen_plan(steps: &[Step]) -> Vec<Due> {
     let Some(lock) = steps.iter().position(|step| step.name == StepName::Lock) else {
-        return Vec::new();
+        // Something else locks the screen, so there is no gap to keep.
+        return usual_plan(steps);
     };
     let mut plan: Vec<_> = usual_plan(steps)
         .into_iter()
