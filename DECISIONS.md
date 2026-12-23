@@ -15,6 +15,13 @@ When a decision changes, add a new entry and mark the old one "Replaced by" with
 
 -->
 
+## 2026-12-23: A step's time must be more than zero
+
+- **Why:** in 1.7, `timeout 0` meant "run once when the plan starts". The spec's `run-on` says that more clearly, and a zero idle time would run the command on every input
+- **Instead of:** keeping zero as a special case
+- **Cost:** `run-on` isn't built yet, so for now nothing replaces it
+- **Decided by:** owner
+
 ## 2026-12-23: A command holds up the next one for 5 seconds at most
 
 - **Why:** 1.7 waited for every command, so order was right but one stuck command froze everything. One ordered queue with a limit, counted from each command's start, keeps the order without the freeze

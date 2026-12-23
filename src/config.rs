@@ -2,7 +2,8 @@
 
 use std::time::Duration;
 
-use serde::Deserialize;
+use kugi::{Data, Item};
+use serde::{Deserialize, Deserializer, de::Error};
 
 use crate::clock::StepName;
 
@@ -32,6 +33,7 @@ struct File {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Block {
+    #[serde(deserialize_with = "some_time")]
     at: Duration,
     run: String,
     resume: Option<String>,
@@ -48,25 +50,49 @@ impl Block {
     }
 }
 
+/// Reads a time that has to be more than zero.
+fn some_time<'de, D: Deserializer<'de>>(value: D) -> Result<Duration, D::Error> {
+    let time = Duration::deserialize(value)?;
+    if time.is_zero() {
+        return Err(D::Error::custom("the time must be more than zero"));
+    }
+    Ok(time)
+}
+
 pub fn load(path: &str) -> Result<Config, kugi::LoadError> {
     let loaded = kugi::load_file(path)?;
     let mut file: File = loaded.deserialize()?;
+    // Steps at the same time run in file order. Kugi keeps named steps
+    // together, so the order comes from where each one was written.
     let mut steps = Vec::new();
-    // Steps at the same time run in file order, so follow the file here.
-    for (key, _) in loaded.config.settings.iter() {
-        match key {
-            "lock" => steps.extend(file.lock.take().map(|b| b.named(StepName::Lock))),
-            "screen-off" => {
-                steps.extend(file.screen_off.take().map(|b| b.named(StepName::ScreenOff)));
+    let mut files = Vec::new();
+    let mut add = |item: &Item, step: StepConfig| {
+        let from = item.origin.file;
+        let file = files.iter().position(|f| *f == from).unwrap_or_else(|| {
+            files.push(from);
+            files.len() - 1
+        });
+        steps.push(((file, item.origin.start), step));
+    };
+    for (key, item) in loaded.config.settings.iter() {
+        let built_in = match key {
+            "lock" => file.lock.take().map(|b| b.named(StepName::Lock)),
+            "screen-off" => file.screen_off.take().map(|b| b.named(StepName::ScreenOff)),
+            "suspend" => file.suspend.take().map(|b| b.named(StepName::Suspend)),
+            _ => None,
+        };
+        if let Some(step) = built_in {
+            add(item, step);
+        }
+        if let ("step", Data::Labeled(items)) = (key, &item.data) {
+            // Both lists hold the same steps in the same order.
+            for ((_, item), (name, block)) in items.iter().zip(file.step.drain(..)) {
+                add(item, block.named(StepName::Custom(name)));
             }
-            "suspend" => steps.extend(file.suspend.take().map(|b| b.named(StepName::Suspend))),
-            "step" => steps.extend(
-                file.step
-                    .drain(..)
-                    .map(|(name, b)| b.named(StepName::Custom(name))),
-            ),
-            _ => {}
         }
     }
-    Ok(Config { steps })
+    steps.sort_by_key(|(place, _)| *place);
+    Ok(Config {
+        steps: steps.into_iter().map(|(_, step)| step).collect(),
+    })
 }

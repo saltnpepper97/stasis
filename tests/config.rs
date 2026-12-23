@@ -38,11 +38,28 @@ lock { at 5m, run "hyprlock" }
 }
 
 #[test]
+fn a_built_in_step_keeps_its_place_between_named_ones() {
+    let config = load(
+        "between",
+        r#"
+step "a" { at 5m, run "a" }
+suspend { at 5m, run "zzz" }
+step "b" { at 5m, run "b" }
+"#,
+    )
+    .unwrap();
+
+    let names: Vec<_> = config.steps.iter().map(|s| s.name.to_string()).collect();
+    assert_eq!(names, ["step \"a\"", "suspend", "step \"b\""]);
+}
+
+#[test]
 fn mistakes_name_the_setting_and_the_line() {
     for (name, text, expected) in [
         ("typo", "lock { at 5m, rum \"x\" }", "rum"),
         ("no-run", "lock { at 5m }", "run"),
         ("quoted-time", "lock { at \"5m\", run \"x\" }", "lock.at"),
+        ("zero", "lock { at 0s, run \"x\" }", "more than zero"),
     ] {
         let error = load(name, text).unwrap_err();
         assert!(error.contains(expected), "{error}");
