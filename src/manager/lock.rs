@@ -88,6 +88,12 @@ impl Lock {
         }
     }
 
+    /// Goes back to what the command says.
+    pub fn hint_lost(&mut self) -> Option<Change> {
+        let had_hint = std::mem::take(&mut self.hint);
+        (had_hint && !self.is_locked()).then_some(Change::Unlocked)
+    }
+
     /// When to stop waiting for something to confirm the lock.
     pub fn deadline(&self) -> Option<Instant> {
         match self.command {

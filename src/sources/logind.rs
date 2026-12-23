@@ -1,11 +1,11 @@
 //! Listens to logind for the lock state of this session.
 
 use std::collections::HashMap;
-use std::future::{pending, poll_fn};
+use std::future::poll_fn;
 use std::pin::Pin;
 
 use futures_core::Stream;
-use tokio::task::JoinHandle;
+use tokio::sync::mpsc::UnboundedSender;
 use zbus::message::Type;
 use zbus::{Connection, MatchRule, Message, MessageStream, OwnedObjectPath, OwnedVariant};
 
@@ -15,79 +15,73 @@ const LOGIND: &str = "org.freedesktop.login1";
 const MANAGER: &str = "org.freedesktop.login1.Manager";
 const SESSION: &str = "org.freedesktop.login1.Session";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+const BUS: &str = "org.freedesktop.DBus";
 
-/// Stasis works without logind, only with less to go on. So a problem here is
-/// logged, and `next` then never returns.
-pub struct Logind {
-    stage: Stage,
-}
-
-enum Stage {
-    /// Connects on its own task, so a slow bus can't hold up anything else.
-    Connecting(JoinHandle<zbus::Result<Session>>),
-    Listening(Session),
-    Gone,
-}
-
-struct Session {
-    signals: MessageStream,
-    /// The screen was locked before Stasis started, and nobody knows yet.
-    already_locked: bool,
-}
-
-impl Logind {
-    pub fn connect() -> Self {
-        Self {
-            stage: Stage::Connecting(tokio::spawn(Session::open())),
-        }
+/// Sends events until logind or the bus is out of reach. Stasis works without
+/// them, only with less to go on, so that is logged and nothing more.
+pub async fn watch(events: UnboundedSender<Event>) {
+    if let Err(error) = listen(&events).await {
+        eprintln!(
+            "logind: not available, so only the lock command shows whether the screen is \
+             locked: {error}"
+        );
     }
+    // The receiver is only gone when Stasis stops.
+    let _ = events.send(Event::LogindLost);
+}
 
-    /// Waits for the next event. Safe to cancel: no event is lost.
-    pub async fn next(&mut self) -> Event {
+async fn listen(events: &UnboundedSender<Event>) -> zbus::Result<()> {
+    let bus = Connection::system().await?;
+    let owners = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .sender(BUS)
+        .interface(BUS)
+        .member("NameOwnerChanged")
+        .arg(0, LOGIND)
+        .build()?;
+    let mut owners = MessageStream::for_match_rule(owners, &bus, None).await?;
+
+    // Once for each logind, as an update may restart it.
+    loop {
+        let mut session = Session::open(&bus).await?;
+        let _ = events.send(Event::LockedHint {
+            locked: session.locked,
+        });
         loop {
-            match &mut self.stage {
-                Stage::Connecting(task) => {
-                    self.stage = match task.await {
-                        Ok(Ok(session)) => Stage::Listening(session),
-                        Ok(Err(error)) => gone(&error),
-                        Err(error) => gone(&error),
+            tokio::select! {
+                signal = next(&mut session.signals) => {
+                    if let Some(event) = event(&signal?) {
+                        let _ = events.send(event);
                     }
                 }
-                Stage::Listening(session) => {
-                    if std::mem::take(&mut session.already_locked) {
-                        return Event::LockedHint { locked: true };
-                    }
-                    let signals = &mut session.signals;
-                    match poll_fn(|cx| Pin::new(&mut *signals).poll_next(cx)).await {
-                        Some(Ok(signal)) => {
-                            if let Some(event) = event(&signal) {
-                                return event;
-                            }
-                        }
-                        Some(Err(error)) => eprintln!("logind: skipped a bad message: {error}"),
-                        None => self.stage = gone(&"the system bus closed the connection"),
+                change = next(&mut owners) => {
+                    let change = change?;
+                    let body = change.body();
+                    let (_, _, owner): (&str, &str, &str) = body.deserialize()?;
+                    if owner.is_empty() {
+                        let _ = events.send(Event::LogindLost);
+                    } else if owner != session.logind {
+                        break;
                     }
                 }
-                Stage::Gone => pending().await,
             }
         }
     }
 }
 
-fn gone(why: &dyn std::fmt::Display) -> Stage {
-    eprintln!(
-        "logind: not available, so only the lock command shows whether the screen is locked: {why}"
-    );
-    Stage::Gone
+struct Session {
+    signals: MessageStream,
+    /// The bus name of the logind that this session came from.
+    logind: String,
+    locked: bool,
 }
 
 impl Session {
-    async fn open() -> zbus::Result<Self> {
-        let bus = Connection::system().await?;
+    async fn open(bus: &Connection) -> zbus::Result<Self> {
         // "auto" is this session or, for a service outside any session, the
         // user's graphical one. Signals come from the real path, though.
         let auto = "/org/freedesktop/login1/session/auto";
-        let id: String = property(&bus, auto, "Id").await?.try_into()?;
+        let id: String = property(bus, auto, "Id").await?.try_into()?;
         let reply = bus
             .call_method(
                 Some(LOGIND),
@@ -98,20 +92,25 @@ impl Session {
             )
             .await?;
         let path: OwnedObjectPath = reply.body().deserialize()?;
+        let header = reply.header();
+        let logind = header.sender().ok_or(zbus::Error::MissingField)?;
 
+        // Any program can send a signal straight to this one. zbus drops those
+        // from other senders, but only when it knows the sender's unique name.
         let rule = MatchRule::builder()
             .msg_type(Type::Signal)
-            .sender(LOGIND)
+            .sender(logind.clone())
             .path(path.clone())
             .build()?;
         // Listening comes first, so a change in between isn't missed.
-        let signals = MessageStream::for_match_rule(rule, &bus, None).await?;
-        let already_locked = property(&bus, path.as_str(), "LockedHint")
+        let signals = MessageStream::for_match_rule(rule, bus, None).await?;
+        let locked = property(bus, path.as_str(), "LockedHint")
             .await?
             .try_into()?;
         Ok(Self {
             signals,
-            already_locked,
+            logind: logind.to_string(),
+            locked,
         })
     }
 }
@@ -129,6 +128,13 @@ async fn property(bus: &Connection, path: &str, name: &str) -> zbus::Result<Owne
     reply.body().deserialize()
 }
 
+/// The next signal, or an error once the connection is gone.
+async fn next(signals: &mut MessageStream) -> zbus::Result<Message> {
+    poll_fn(|cx| Pin::new(&mut *signals).poll_next(cx))
+        .await
+        .unwrap_or_else(|| Err(zbus::Error::Failure("the system bus went away".into())))
+}
+
 /// What a signal from the session means, if it matters here.
 fn event(signal: &Message) -> Option<Event> {
     let header = signal.header();
@@ -142,5 +148,35 @@ fn event(signal: &Message) -> Option<Event> {
             Some(Event::LockedHint { locked })
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zbus::Variant;
+
+    fn session_signal(name: &str) -> Message {
+        Message::signal("/session", SESSION, name)
+            .build(&())
+            .unwrap()
+    }
+
+    fn changed(property: &str, value: bool) -> Message {
+        let changed = HashMap::from([(property, Variant::from(value))]);
+        Message::signal("/session", PROPERTIES, "PropertiesChanged")
+            .build(&(SESSION, changed, Vec::<&str>::new()))
+            .unwrap()
+    }
+
+    #[test]
+    fn only_lock_signals_and_the_hint_matter() {
+        assert_eq!(event(&session_signal("Lock")), Some(Event::LockRequested));
+        assert_eq!(event(&session_signal("Unlock")), None);
+        for locked in [true, false] {
+            let hint = Some(Event::LockedHint { locked });
+            assert_eq!(event(&changed("LockedHint", locked)), hint);
+        }
+        assert_eq!(event(&changed("Active", true)), None);
     }
 }

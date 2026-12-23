@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 use stasis::commands::{Job, Runner};
 use stasis::config::{self, Config};
 use stasis::manager::{Action, Event, Manager};
-use stasis::sources::logind::Logind;
+use stasis::sources::logind;
 use stasis::sources::wayland::IdleWatch;
 use stasis::step::{Step, StepName};
+use tokio::sync::mpsc;
 
 /// Long enough not to fire between keystrokes.
 const IDLE_SIGNAL: Duration = Duration::from_secs(5);
@@ -58,12 +59,13 @@ async fn run(
     mut manager: Manager,
     mut idle: IdleWatch,
 ) -> Result<(), Box<dyn Error>> {
-    let mut logind = Logind::connect();
+    let (sender, mut events) = mpsc::unbounded_channel();
+    tokio::spawn(logind::watch(sender));
     let mut runner = Runner::default();
     loop {
         let event = tokio::select! {
             event = idle.next() => Some(event?),
-            event = logind.next() => Some(event),
+            Some(event) = events.recv() => Some(event),
             succeeded = runner.lock_exited() => Some(Event::LockCommandExited { succeeded }),
             () = until(manager.next_wake()) => None,
         };

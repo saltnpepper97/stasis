@@ -77,7 +77,8 @@ impl Clock {
     }
 
     /// The screen turned out not to be locked. That doesn't mean the user is
-    /// back, so without input the countdown carries on.
+    /// back, so the usual countdown carries on. The one for the lock screen
+    /// can't, so it gives way to a full countdown.
     pub fn lock_failed(&mut self, now: Instant) -> Vec<StepName> {
         if self.on_lock_screen {
             self.restart(now)
@@ -87,8 +88,12 @@ impl Clock {
     }
 
     /// The screen was just locked by something else. Steps that already ran
-    /// stay as they are until there is input.
+    /// stay as they are until there is input. Without a `lock` step nothing
+    /// changes, as there is no gap to count.
     pub fn locked(&mut self, now: Instant) {
+        if self.lock_step().is_none() {
+            return;
+        }
         self.not_before = Some(now);
         self.on_lock_screen = true;
         self.done = 0;
@@ -96,9 +101,13 @@ impl Clock {
 
     /// Runs `lock` ahead of its time, if there is one.
     pub fn lock_now(&mut self, now: Instant) -> Option<StepName> {
-        let lock = self.steps.iter().position(|s| s.name == StepName::Lock)?;
+        let lock = self.lock_step()?;
         self.locked(now);
         Some(self.run(lock))
+    }
+
+    fn lock_step(&self) -> Option<usize> {
+        self.steps.iter().position(|s| s.name == StepName::Lock)
     }
 
     /// Returns every step that is due and hasn't run yet.

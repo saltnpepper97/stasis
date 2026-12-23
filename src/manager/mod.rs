@@ -23,6 +23,8 @@ pub enum Event {
     LockCommandExited { succeeded: bool },
     /// What logind's `LockedHint` says about the screen.
     LockedHint { locked: bool },
+    /// logind can't be heard any more, so its last `LockedHint` means nothing.
+    LogindLost,
     /// Someone asked for the screen to be locked, as `loginctl lock-session`
     /// does.
     LockRequested,
@@ -69,6 +71,10 @@ impl Manager {
             }
             Event::LockedHint { locked } => {
                 let change = self.lock.hinted(locked);
+                self.lock_changed(change, now)
+            }
+            Event::LogindLost => {
+                let change = self.lock.hint_lost();
                 self.lock_changed(change, now)
             }
             Event::LockRequested => {
@@ -443,12 +449,45 @@ mod tests {
     }
 
     #[test]
-    fn locking_by_hand_without_a_lock_step_keeps_the_usual_times() {
-        let mut desk = Desk::new(&[(ScreenOff, 60), (Suspend, 300)]);
-        desk.wait_until(10).input().hint(true);
+    fn locking_by_hand_while_idle_counts_from_the_lock() {
+        let mut desk = spec_desk();
+        desk.wait_until(100).hint(true);
         assert_eq!(
-            desk.wait_until(310).done(),
-            [(70, Run(ScreenOff)), (310, Run(Suspend))]
+            desk.wait_until(1600).done(),
+            [(160, Run(ScreenOff)), (1600, Run(Suspend))]
+        );
+    }
+
+    #[test]
+    fn without_a_lock_step_a_lock_by_hand_changes_no_times() {
+        let mut desk = Desk::new(&[(dim(), 60), (ScreenOff, 120), (Suspend, 300)]);
+        desk.wait_until(90).hint(true);
+        assert_eq!(
+            desk.wait_until(300).done(),
+            [(60, Run(dim())), (120, Run(ScreenOff)), (300, Run(Suspend))]
+        );
+    }
+
+    #[test]
+    fn losing_logind_while_locked_does_not_stop_the_next_lock() {
+        let mut desk = spec_desk();
+        desk.wait_until(100).hint(true).wait_until(200).done();
+
+        desk.send(Event::LogindLost);
+        assert_eq!(desk.done(), [(200, Resume(ScreenOff))]);
+        assert_eq!(desk.wait_until(500).done().last(), Some(&(500, Run(Lock))));
+    }
+
+    #[test]
+    fn losing_logind_leaves_a_running_locker_in_charge() {
+        let mut desk = spec_desk();
+        desk.wait_until(301).hint(true).wait_until(310).done();
+
+        desk.send(Event::LogindLost);
+        assert_eq!(desk.done(), []);
+        assert_eq!(
+            desk.lock_exits(true).done(),
+            [(310, Resume(Lock)), (310, Resume(dim()))]
         );
     }
 
