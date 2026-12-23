@@ -15,9 +15,6 @@ pub struct Job {
     /// What to call it in the log.
     pub label: String,
     pub command: String,
-    /// Starts at once, and nothing waits for it. For lockers, which run until
-    /// you unlock.
-    pub alone: bool,
 }
 
 pub struct Runner {
@@ -40,11 +37,7 @@ impl Runner {
     /// the one before it has finished or used up its time. A command that runs
     /// out of time carries on, but nothing waits for it any more.
     pub fn start(&mut self, jobs: Vec<Job>) {
-        let (alone, queued): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|job| job.alone);
-        for job in alone {
-            tokio::spawn(run(job));
-        }
-        if queued.is_empty() {
+        if jobs.is_empty() {
             return;
         }
         let limit = self.limit;
@@ -54,14 +47,15 @@ impl Runner {
                 // Only a panic makes this fail, and later commands still matter.
                 let _ = earlier.await;
             }
-            for job in queued {
+            for job in jobs {
                 let _ = timeout(limit, tokio::spawn(run(job))).await;
             }
         }));
     }
 }
 
-async fn run(job: Job) {
+/// Runs a command to its end, logs a failure and says whether it succeeded.
+pub async fn run(job: Job) -> bool {
     eprintln!("{}: running", job.label);
     let status = Command::new("sh")
         .arg("-c")
@@ -71,10 +65,11 @@ async fn run(job: Job) {
         .status()
         .await;
     match status {
-        Ok(status) if status.success() => {}
+        Ok(status) if status.success() => return true,
         Ok(status) => eprintln!("{}: the command failed ({status})", job.label),
         Err(error) => eprintln!("{}: couldn't start the command: {error}", job.label),
     }
+    false
 }
 
 #[cfg(test)]
@@ -87,7 +82,6 @@ mod tests {
         let job = |command: &&str| Job {
             label: "test".into(),
             command: command.to_string(),
-            alone: false,
         };
         commands.iter().map(job).collect()
     }
@@ -148,16 +142,5 @@ mod tests {
 
         lines(&log, 1).await;
         assert!(started.elapsed() < Duration::from_millis(150));
-    }
-
-    #[tokio::test]
-    async fn a_command_that_runs_alone_does_not_wait() {
-        let log = log("alone");
-        let mut runner = runner(LIMIT);
-        let mut all = jobs(&["sleep 5", &format!("echo locked >> {log}")]);
-        all[1].alone = true;
-        runner.start(all);
-
-        assert_eq!(lines(&log, 1).await, ["locked"]);
     }
 }

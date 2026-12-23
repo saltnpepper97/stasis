@@ -11,3 +11,4 @@ Bad:  "Refactored SleepManager::prepare()." -->
 ### Added
 
 - Runs your commands from `stasis.kugi` after you stop using the computer, and their `resume` commands when you come back.
+- Knows the screen is locked while your `lock` command runs. Typing on the lock screen restarts only the steps after `lock`, and the other `resume` commands wait until you unlock.

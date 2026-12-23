@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use stasis::clock::{Action, Clock, Step, StepName};
 use stasis::commands::{Job, Runner};
 use stasis::config::{self, Config};
+use stasis::lock::{LockCommand, LockEnd};
 use stasis::wayland::{IdleWatch, Signal};
 
 /// Long enough not to fire between keystrokes.
@@ -33,19 +34,7 @@ async fn start() -> Result<(), Box<dyn Error>> {
         .into());
     }
     let config = config::load(path.to_str().ok_or("the config path isn't valid UTF-8")?)?;
-    // A step sooner than the usual signal needs the signal sooner too.
-    let signal_after = config
-        .steps
-        .iter()
-        .map(|step| step.at)
-        .fold(IDLE_SIGNAL, Duration::min);
-    let idle = IdleWatch::connect(signal_after)?;
-    eprintln!("stasis: ready, {} steps", config.steps.len());
-    run(&config, idle).await
-}
-
-async fn run(config: &Config, mut idle: IdleWatch) -> Result<(), Box<dyn Error>> {
-    let mut clock = Clock::new(
+    let clock = Clock::new(
         config
             .steps
             .iter()
@@ -55,7 +44,18 @@ async fn run(config: &Config, mut idle: IdleWatch) -> Result<(), Box<dyn Error>>
             })
             .collect(),
     );
+    // A step sooner than the usual signal needs the signal sooner too.
+    let signal_after = clock
+        .shortest_wait()
+        .map_or(IDLE_SIGNAL, |wait| wait.min(IDLE_SIGNAL));
+    let idle = IdleWatch::connect(signal_after)?;
+    eprintln!("stasis: ready, {} steps", config.steps.len());
+    run(&config, clock, idle).await
+}
+
+async fn run(config: &Config, mut clock: Clock, mut idle: IdleWatch) -> Result<(), Box<dyn Error>> {
     let mut runner = Runner::default();
+    let mut lock = LockCommand::default();
     loop {
         let actions = tokio::select! {
             signal = idle.next() => match signal? {
@@ -65,9 +65,25 @@ async fn run(config: &Config, mut idle: IdleWatch) -> Result<(), Box<dyn Error>>
                 }
                 Signal::Active => clock.active(),
             },
+            end = lock.ended() => match end {
+                LockEnd::Unlocked => clock.unlocked(Instant::now()),
+                LockEnd::Failed => clock.lock_failed(Instant::now()),
+            },
             () = until(clock.next_due()) => clock.advance(Instant::now()),
         };
-        runner.start(actions.iter().filter_map(|a| job(config, a)).collect());
+        let mut jobs = Vec::new();
+        for action in &actions {
+            let Some(job) = job(config, action) else {
+                continue;
+            };
+            // Locking never waits for other commands, nor they for it.
+            if *action == Action::Run(StepName::Lock) {
+                lock.start(job);
+            } else {
+                jobs.push(job);
+            }
+        }
+        runner.start(jobs);
     }
 }
 
@@ -85,12 +101,10 @@ fn job(config: &Config, action: &Action) -> Option<Job> {
         Action::Run(name) => Some(Job {
             label: name.to_string(),
             command: find(name)?.run.clone(),
-            alone: *name == StepName::Lock,
         }),
         Action::Resume(name) => Some(Job {
             label: format!("{name} resume"),
             command: find(name)?.resume.clone()?,
-            alone: false,
         }),
     }
 }
