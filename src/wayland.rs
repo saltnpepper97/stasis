@@ -16,11 +16,7 @@ use wayland_protocols::ext::idle_notify::v1::client::{
     ext_idle_notifier_v1::ExtIdleNotifierV1,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Signal {
-    Idle { last_input: Instant },
-    Active,
-}
+use crate::manager;
 
 pub struct IdleWatch {
     queue: EventQueue<State>,
@@ -30,7 +26,7 @@ pub struct IdleWatch {
 
 struct State {
     after: Duration,
-    signals: VecDeque<Signal>,
+    events: VecDeque<manager::Event>,
 }
 
 impl IdleWatch {
@@ -59,17 +55,17 @@ impl IdleWatch {
             queue,
             state: State {
                 after,
-                signals: VecDeque::new(),
+                events: VecDeque::new(),
             },
         })
     }
 
-    /// Waits for the next signal. Safe to cancel: no signal is lost.
-    pub async fn next(&mut self) -> Result<Signal, Box<dyn Error>> {
+    /// Waits for the next event. Safe to cancel: no event is lost.
+    pub async fn next(&mut self) -> Result<manager::Event, Box<dyn Error>> {
         loop {
             self.queue.dispatch_pending(&mut self.state)?;
-            if let Some(signal) = self.state.signals.pop_front() {
-                return Ok(signal);
+            if let Some(event) = self.state.events.pop_front() {
+                return Ok(event);
             }
             self.queue.flush()?;
             let Some(read) = self.queue.prepare_read() else {
@@ -99,11 +95,11 @@ impl Dispatch<ExtIdleNotificationV1, ()> for State {
         match event {
             Event::Idled => {
                 let now = Instant::now();
-                state.signals.push_back(Signal::Idle {
+                state.events.push_back(manager::Event::Idle {
                     last_input: now.checked_sub(state.after).unwrap_or(now),
                 });
             }
-            Event::Resumed => state.signals.push_back(Signal::Active),
+            Event::Resumed => state.events.push_back(manager::Event::Active),
             _ => {}
         }
     }

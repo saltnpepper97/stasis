@@ -1,5 +1,6 @@
 //! Runs the user's commands without ever making Stasis wait for them.
 
+use std::future::pending;
 use std::time::Duration;
 
 use tokio::process::Command;
@@ -18,9 +19,12 @@ pub struct Job {
 }
 
 pub struct Runner {
+    /// How long a command may hold up the next one.
     limit: Duration,
     /// Ends when every command given so far has had its turn.
     queue: Option<JoinHandle<()>>,
+    /// Says whether the lock command succeeded, once it ends.
+    lock: Option<JoinHandle<bool>>,
 }
 
 impl Default for Runner {
@@ -28,6 +32,7 @@ impl Default for Runner {
         Self {
             limit: LIMIT,
             queue: None,
+            lock: None,
         }
     }
 }
@@ -52,10 +57,28 @@ impl Runner {
             }
         }));
     }
+
+    /// Starts the lock command at once. It never waits for other commands, nor
+    /// they for it.
+    pub fn lock(&mut self, job: Job) {
+        self.lock = Some(tokio::spawn(run(job)));
+    }
+
+    /// Waits for the lock command to end and says whether it succeeded. Never
+    /// returns without one. Safe to cancel.
+    pub async fn lock_exited(&mut self) -> bool {
+        let Some(command) = &mut self.lock else {
+            return pending().await;
+        };
+        // Only a panic makes this fail, and then nothing locked the screen.
+        let succeeded = command.await.unwrap_or(false);
+        self.lock = None;
+        succeeded
+    }
 }
 
 /// Runs a command to its end, logs a failure and says whether it succeeded.
-pub async fn run(job: Job) -> bool {
+async fn run(job: Job) -> bool {
     eprintln!("{}: running", job.label);
     let status = Command::new("sh")
         .arg("-c")
@@ -108,7 +131,10 @@ mod tests {
     }
 
     fn runner(limit: Duration) -> Runner {
-        Runner { limit, queue: None }
+        Runner {
+            limit,
+            ..Runner::default()
+        }
     }
 
     #[tokio::test]
@@ -142,5 +168,16 @@ mod tests {
 
         lines(&log, 1).await;
         assert!(started.elapsed() < Duration::from_millis(150));
+    }
+
+    #[tokio::test]
+    async fn the_lock_command_waits_for_nothing_and_reports_its_end() {
+        let mut runner = runner(LIMIT);
+        runner.start(jobs(&["sleep 5"]));
+        for (command, succeeded) in [("true", true), ("exit 3", false)] {
+            runner.lock(jobs(&[command]).remove(0));
+            let end = timeout(Duration::from_secs(3), runner.lock_exited()).await;
+            assert_eq!(end, Ok(succeeded));
+        }
     }
 }

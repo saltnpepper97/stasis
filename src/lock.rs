@@ -1,12 +1,6 @@
-//! Works out from the lock command whether the screen is still locked.
+//! Decides whether the screen is locked.
 
-use std::future::pending;
 use std::time::{Duration, Instant};
-
-use tokio::task::JoinHandle;
-use tokio::time::sleep;
-
-use crate::commands::{self, Job};
 
 /// A command that runs longer than this was the locker itself.
 const LOCKER_RAN: Duration = Duration::from_secs(2);
@@ -14,94 +8,73 @@ const LOCKER_RAN: Duration = Duration::from_secs(2);
 /// How long to wait for something else to confirm the lock.
 const CONFIRM: Duration = Duration::from_secs(5);
 
+#[derive(Debug, Default)]
+pub struct Lock {
+    state: State,
+}
+
+#[derive(Debug, Default)]
+enum State {
+    #[default]
+    Unlocked,
+    /// The lock command is running.
+    Command { since: Instant },
+    /// The command succeeded at once, so it may have asked something else to
+    /// lock.
+    Unconfirmed { until: Instant },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LockEnd {
-    /// The locker ran and has finished.
+pub enum End {
+    /// The user unlocked the screen.
     Unlocked,
     /// The screen never locked, as far as Stasis can tell.
     Failed,
 }
 
-/// The running lock command. While there is one, the screen counts as locked.
-#[derive(Default)]
-pub struct LockCommand {
-    task: Option<JoinHandle<LockEnd>>,
-}
-
-impl LockCommand {
-    pub fn start(&mut self, job: Job) {
-        self.task = Some(tokio::spawn(watch(job)));
+impl Lock {
+    pub fn is_locked(&self) -> bool {
+        !matches!(self.state, State::Unlocked)
     }
 
-    /// Waits until the screen no longer counts as locked. Never returns
-    /// without a lock command. Safe to cancel.
-    pub async fn ended(&mut self) -> LockEnd {
-        let Some(task) = &mut self.task else {
-            return pending().await;
+    pub fn command_started(&mut self, now: Instant) {
+        self.state = State::Command { since: now };
+    }
+
+    /// `None` means the screen still counts as locked, or already didn't.
+    pub fn command_exited(&mut self, succeeded: bool, now: Instant) -> Option<End> {
+        let State::Command { since } = self.state else {
+            return None;
         };
-        let end = task.await;
-        self.task = None;
-        // Only a panic gets here, and then nothing is known about the lock.
-        end.unwrap_or(LockEnd::Failed)
-    }
-}
-
-async fn watch(job: Job) -> LockEnd {
-    let started = Instant::now();
-    let succeeded = commands::run(job).await;
-    if let Some(end) = judge(started.elapsed(), succeeded) {
-        return end;
-    }
-    // Nothing can confirm a lock yet, but the wait keeps input on a lock
-    // screen that did appear from counting as coming back straight away.
-    sleep(CONFIRM).await;
-    eprintln!(
-        "lock: the command finished at once and nothing confirmed the lock, so the screen \
-         counts as unlocked. Use a command that runs until you unlock, such as \"hyprlock\", \
-         without \"&\" or a daemon option"
-    );
-    LockEnd::Failed
-}
-
-/// What the end of the lock command means. `None` means it may have asked
-/// something else to lock.
-fn judge(ran_for: Duration, succeeded: bool) -> Option<LockEnd> {
-    if ran_for > LOCKER_RAN {
-        Some(LockEnd::Unlocked)
-    } else if !succeeded {
-        Some(LockEnd::Failed)
-    } else {
-        None
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_command_that_ran_for_a_while_was_the_locker() {
-        let long = Duration::from_secs(3);
-        assert_eq!(judge(long, true), Some(LockEnd::Unlocked));
-        // A locker that crashes also leaves the screen unlocked.
-        assert_eq!(judge(long, false), Some(LockEnd::Unlocked));
+        if now.saturating_duration_since(since) > LOCKER_RAN {
+            // A locker that crashed leaves the screen unlocked too.
+            self.state = State::Unlocked;
+            Some(End::Unlocked)
+        } else if succeeded {
+            self.state = State::Unconfirmed {
+                until: now + CONFIRM,
+            };
+            None
+        } else {
+            self.state = State::Unlocked;
+            Some(End::Failed)
+        }
     }
 
-    #[test]
-    fn a_quick_end_is_a_failure_or_undecided() {
-        let quick = Duration::from_millis(100);
-        assert_eq!(judge(quick, false), Some(LockEnd::Failed));
-        assert_eq!(judge(quick, true), None);
+    /// When to stop waiting for something to confirm the lock.
+    pub fn deadline(&self) -> Option<Instant> {
+        match self.state {
+            State::Unconfirmed { until } => Some(until),
+            _ => None,
+        }
     }
 
-    #[tokio::test]
-    async fn a_failing_command_ends_the_lock() {
-        let mut lock = LockCommand::default();
-        lock.start(Job {
-            label: "lock".into(),
-            command: "exit 3".into(),
-        });
-        assert_eq!(lock.ended().await, LockEnd::Failed);
-        assert!(lock.task.is_none());
+    /// Gives up on an unconfirmed lock once its time is over.
+    pub fn give_up(&mut self, now: Instant) -> bool {
+        let over = self.deadline().is_some_and(|until| until <= now);
+        if over {
+            self.state = State::Unlocked;
+        }
+        over
     }
 }
