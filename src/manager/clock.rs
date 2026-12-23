@@ -1,34 +1,8 @@
-//! Decides when idle steps run. It never reads the time itself: callers pass
-//! it in, so every rule can be tested without waiting.
+//! Counts the time without input and says which step is due.
 
-use std::fmt;
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StepName {
-    Lock,
-    ScreenOff,
-    Suspend,
-    Custom(String),
-}
-
-impl fmt::Display for StepName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Lock => f.write_str("lock"),
-            Self::ScreenOff => f.write_str("screen-off"),
-            Self::Suspend => f.write_str("suspend"),
-            Self::Custom(name) => write!(f, "step \"{name}\""),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Step {
-    pub name: StepName,
-    /// How long after the last input the step runs.
-    pub at: Duration,
-}
+use crate::step::{Step, StepName};
 
 #[derive(Debug)]
 pub struct Clock {
@@ -39,19 +13,21 @@ pub struct Clock {
     idle_since: Option<Instant>,
     /// The countdown starts here if the last input was earlier.
     not_before: Option<Instant>,
-    /// When each step is due after the countdown starts, soonest first.
-    plan: Vec<Due>,
-    /// How many steps of the plan have run.
+    usual_plan: Vec<Due>,
+    /// Takes over after input on the lock screen.
+    lock_screen_plan: Vec<Due>,
+    on_lock_screen: bool,
+    /// How many steps of the current plan have run.
     done: usize,
     /// Steps that ran and haven't been resumed, in the order they ran.
     ran: Vec<usize>,
-    /// Whether the plan is the one for the lock screen.
-    on_lock_screen: bool,
 }
 
+/// When a step is due after the countdown starts. Plans list the soonest first.
 #[derive(Debug, Clone, Copy)]
 struct Due {
     after: Duration,
+    /// Its place in `Clock::steps`.
     step: usize,
 }
 
@@ -61,21 +37,22 @@ impl Clock {
         // The sort is stable, so steps at the same time keep their file order.
         steps.sort_by_key(|step| step.at);
         Self {
-            plan: usual_plan(&steps),
+            usual_plan: usual_plan(&steps),
+            lock_screen_plan: lock_screen_plan(&steps),
             steps,
             idle_since: None,
             not_before: None,
+            on_lock_screen: false,
             done: 0,
             ran: Vec::new(),
-            on_lock_screen: false,
         }
     }
 
     /// The shortest time without input that a step waits for.
     pub fn shortest_wait(&self) -> Option<Duration> {
-        usual_plan(&self.steps)
+        self.usual_plan
             .iter()
-            .chain(&lock_screen_plan(&self.steps))
+            .chain(&self.lock_screen_plan)
             .map(|due| due.after)
             // A step at the same time as `lock` has no gap to be exact about,
             // and asking for zero would signal between keystrokes.
@@ -116,7 +93,7 @@ impl Clock {
     pub fn advance(&mut self, now: Instant) -> Vec<StepName> {
         let mut run = Vec::new();
         while self.next_due().is_some_and(|due| due <= now) {
-            let step = self.plan[self.done].step;
+            let step = self.plan()[self.done].step;
             self.done += 1;
             self.ran.push(step);
             run.push(self.steps[step].name.clone());
@@ -126,12 +103,18 @@ impl Clock {
 
     /// When to call `advance` next. `None` means there is nothing to wait for.
     pub fn next_due(&self) -> Option<Instant> {
-        let start = self.idle_since?;
-        let start = self
-            .not_before
-            .map_or(start, |earliest| earliest.max(start));
+        // `None` is less than any time, so `max` ignores a missing `not_before`.
+        let start = Some(self.idle_since?).max(self.not_before)?;
         // A time too far away to represent never comes.
-        start.checked_add(self.plan.get(self.done)?.after)
+        start.checked_add(self.plan().get(self.done)?.after)
+    }
+
+    fn plan(&self) -> &[Due] {
+        if self.on_lock_screen {
+            &self.lock_screen_plan
+        } else {
+            &self.usual_plan
+        }
     }
 
     /// Goes back to the start of a plan. Returns the steps to resume, latest
@@ -139,11 +122,6 @@ impl Clock {
     fn start_over(&mut self, on_lock_screen: bool) -> Vec<StepName> {
         self.on_lock_screen = on_lock_screen;
         self.done = 0;
-        self.plan = if on_lock_screen {
-            lock_screen_plan(&self.steps)
-        } else {
-            usual_plan(&self.steps)
-        };
         let (keep, resume): (Vec<_>, Vec<_>) = std::mem::take(&mut self.ran)
             .into_iter()
             .partition(|&step| on_lock_screen && self.steps[step].name == StepName::Lock);

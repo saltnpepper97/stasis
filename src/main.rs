@@ -1,14 +1,13 @@
 use std::error::Error;
 use std::future::pending;
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use stasis::clock::{Step, StepName};
 use stasis::commands::{Job, Runner};
 use stasis::config::{self, Config};
 use stasis::manager::{Action, Event, Manager};
-use stasis::wayland::IdleWatch;
+use stasis::sources::wayland::IdleWatch;
+use stasis::step::{Step, StepName};
 
 /// Long enough not to fire between keystrokes.
 const IDLE_SIGNAL: Duration = Duration::from_secs(5);
@@ -25,7 +24,7 @@ async fn main() -> ExitCode {
 }
 
 async fn start() -> Result<(), Box<dyn Error>> {
-    let path = config_path()?;
+    let path = config::path()?;
     if !path.exists() {
         return Err(format!(
             "there is no config at {}. Copy examples/stasis.kugi there to start",
@@ -114,13 +113,4 @@ async fn until(due: Option<Instant>) {
         Some(due) => tokio::time::sleep_until(due.into()).await,
         None => pending().await,
     }
-}
-
-fn config_path() -> Result<PathBuf, &'static str> {
-    let folder = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|folder| !folder.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|home| home.join(".config")))
-        .ok_or("couldn't find your home folder")?;
-    Ok(folder.join("stasis/stasis.kugi"))
 }

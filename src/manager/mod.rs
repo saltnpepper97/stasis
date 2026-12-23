@@ -2,10 +2,15 @@
 //! runs a command or reads the time, so every rule can be tested without a
 //! desktop.
 
+mod clock;
+mod lock;
+
 use std::time::{Duration, Instant};
 
-use crate::clock::{Clock, Step, StepName};
-use crate::lock::{End, Lock};
+use crate::step::{Step, StepName};
+
+use clock::Clock;
+use lock::{End, Lock};
 
 /// Something that happened. Events say what is true, never what to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

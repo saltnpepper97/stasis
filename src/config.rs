@@ -1,11 +1,12 @@
 //! Reads `stasis.kugi`.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use kugi::{Data, Item};
 use serde::{Deserialize, Deserializer, de::Error};
 
-use crate::clock::StepName;
+use crate::step::StepName;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Config {
@@ -95,4 +96,14 @@ pub fn load(path: &str) -> Result<Config, kugi::LoadError> {
     Ok(Config {
         steps: steps.into_iter().map(|(_, step)| step).collect(),
     })
+}
+
+/// Where the config lives.
+pub fn path() -> Result<PathBuf, &'static str> {
+    let folder = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|folder| !folder.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".config")))
+        .ok_or("couldn't find your home folder")?;
+    Ok(folder.join("stasis/stasis.kugi"))
 }
