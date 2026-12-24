@@ -158,8 +158,7 @@ impl Manager {
 
     /// What other programs keep the computer awake for.
     fn holds(&self) -> impl Iterator<Item = &Hold> {
-        // Apps in the config didn't ask, so that setting isn't about them.
-        let counts = |hold: &&Hold| self.rules.inhibitors || hold.source == Source::Window;
+        let counts = |hold: &&Hold| self.rules.inhibitors || !hold.source.asks();
         self.holds.iter().filter(counts)
     }
 

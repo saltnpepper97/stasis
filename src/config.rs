@@ -44,6 +44,7 @@ impl Config {
             },
             keep_awake: KeepAwake::default(),
             no_suspend: NoSuspend::default(),
+            ignore: Ignore::default(),
             notifications: Notifications::default(),
         };
         Self {
@@ -124,6 +125,8 @@ pub struct Settings {
     #[serde(default)]
     pub no_suspend: NoSuspend,
     #[serde(default)]
+    pub ignore: Ignore,
+    #[serde(default)]
     pub notifications: Notifications,
 }
 
@@ -162,6 +165,14 @@ pub struct KeepAwake {
     /// Patterns for the ids of apps that do so while they have a window open.
     #[serde(default)]
     pub apps: Vec<String>,
+    /// Whether an app that plays something does so.
+    #[serde(default = "yes")]
+    pub media: bool,
+}
+
+/// What older copies mean without a setting.
+fn yes() -> bool {
+    true
 }
 
 impl Default for KeepAwake {
@@ -169,6 +180,7 @@ impl Default for KeepAwake {
         Self {
             inhibitors: true,
             apps: Vec::new(),
+            media: true,
         }
     }
 }
@@ -179,6 +191,28 @@ impl Default for KeepAwake {
 pub struct NoSuspend {
     /// The same as for `KeepAwake`.
     pub apps: Vec<String>,
+    /// Patterns for what plays.
+    #[serde(default)]
+    pub media: Vec<String>,
+}
+
+/// What never keeps the computer awake.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ignore {
+    /// Patterns for what plays.
+    pub media: Vec<String>,
+    /// Whether that goes for all sound from other devices.
+    pub remote_media: bool,
+}
+
+impl Default for Ignore {
+    fn default() -> Self {
+        Self {
+            media: Vec::new(),
+            remote_media: true,
+        }
+    }
 }
 
 /// What to do around any sleep, whoever started it.
@@ -224,6 +258,7 @@ struct Layer {
     sleep: SleepBlock,
     keep_awake: KeepAwakeBlock,
     no_suspend: NoSuspendBlock,
+    ignore: IgnoreBlock,
     notifications: NotificationsBlock,
     /// Only in the file itself, as is `profile`.
     on_battery: Option<Box<Layer>>,
@@ -266,6 +301,7 @@ struct KeepAwakeBlock {
     inhibitors: Option<bool>,
     #[serde(deserialize_with = "patterns")]
     apps: Option<Vec<String>>,
+    media: Option<bool>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -273,6 +309,16 @@ struct KeepAwakeBlock {
 struct NoSuspendBlock {
     #[serde(deserialize_with = "patterns")]
     apps: Option<Vec<String>>,
+    #[serde(deserialize_with = "patterns")]
+    media: Option<Vec<String>>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields, default)]
+struct IgnoreBlock {
+    #[serde(deserialize_with = "patterns")]
+    media: Option<Vec<String>>,
+    remote_media: Option<bool>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -391,11 +437,11 @@ fn some_time<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Duration>, D:
     Ok(Some(time))
 }
 
-/// Reads patterns for app ids.
+/// Reads patterns for names.
 fn patterns<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Vec<String>>, D::Error> {
     let patterns = Vec::<String>::deserialize(value)?;
     if patterns.iter().any(|pattern| pattern.trim().is_empty()) {
-        return Err(D::Error::custom("an app can't be empty"));
+        return Err(D::Error::custom("a name can't be empty"));
     }
     Ok(Some(patterns))
 }
@@ -491,6 +537,7 @@ struct Draft {
     sleep: SleepBlock,
     keep_awake: KeepAwakeBlock,
     no_suspend: NoSuspendBlock,
+    ignore: IgnoreBlock,
     notifications: NotificationsBlock,
 }
 
@@ -500,6 +547,7 @@ impl Draft {
             sleep: layer.sleep.clone(),
             keep_awake: layer.keep_awake.clone(),
             no_suspend: layer.no_suspend.clone(),
+            ignore: layer.ignore.clone(),
             notifications: layer.notifications.clone(),
             steps: written(layer, table)?,
         })
@@ -514,8 +562,13 @@ impl Draft {
         let (old, later_on) = (&mut self.keep_awake, later.keep_awake);
         old.inhibitors = later_on.inhibitors.or(old.inhibitors);
         old.apps = later_on.apps.or(old.apps.take());
-        let apps = &mut self.no_suspend.apps;
-        *apps = later.no_suspend.apps.or(apps.take());
+        old.media = later_on.media.or(old.media);
+        let (old, later_on) = (&mut self.no_suspend, later.no_suspend);
+        old.apps = later_on.apps.or(old.apps.take());
+        old.media = later_on.media.or(old.media.take());
+        let (old, later_on) = (&mut self.ignore, later.ignore);
+        old.media = later_on.media.or(old.media.take());
+        old.remote_media = later_on.remote_media.or(old.remote_media);
         let (old, later_on) = (&mut self.notifications, later.notifications);
         old.resume = later_on.resume.or(old.resume);
         old.icon = later_on.icon.or(old.icon.take());
@@ -540,9 +593,15 @@ impl Draft {
             keep_awake: KeepAwake {
                 inhibitors: self.keep_awake.inhibitors.unwrap_or(true),
                 apps: self.keep_awake.apps.unwrap_or_default(),
+                media: self.keep_awake.media.unwrap_or(true),
             },
             no_suspend: NoSuspend {
                 apps: self.no_suspend.apps.unwrap_or_default(),
+                media: self.no_suspend.media.unwrap_or_default(),
+            },
+            ignore: Ignore {
+                media: self.ignore.media.unwrap_or_default(),
+                remote_media: self.ignore.remote_media.unwrap_or(true),
             },
             notifications: Notifications {
                 resume: self.notifications.resume.unwrap_or(usual.resume),

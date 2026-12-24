@@ -5,7 +5,7 @@ mod bus;
 mod compositor;
 
 use std::fs::Permissions;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
@@ -190,6 +190,9 @@ fn command(folder: &Folder, args: &[&str]) -> Command {
         .env_remove("XDG_STATE_HOME")
         .env("WAYLAND_DISPLAY", folder.join("wayland"))
         .env_remove("WAYLAND_SOCKET")
+        // The same goes for sound.
+        .env("PIPEWIRE_REMOTE", folder.join("pipewire"))
+        .env("PULSE_SERVER", format!("unix:{}/pulse", folder.display()))
         // Never the real ones. Nothing is there unless the test starts it.
         .env("DBUS_SYSTEM_BUS_ADDRESS", &bus)
         .env("DBUS_SESSION_BUS_ADDRESS", &bus)
@@ -1613,4 +1616,118 @@ fn stasis_says_if_it_cannot_see_windows() {
             .contains("doesn't say which windows are open")
     });
     assert!(stasis.tell(&["blame"]).starts_with("Nothing"));
+}
+
+/// Writes a program that Stasis finds before the real one.
+fn write_program(folder: &Folder, name: &str, script: &str) {
+    let path = folder.0.join("bin").join(name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, format!("#!/bin/sh\nPATH=/usr/bin:/bin\n{script}\n")).unwrap();
+    std::fs::set_permissions(&path, Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Adds a line to a file that a pretend program follows.
+fn append(folder: &Folder, name: &str, line: &str) {
+    let path = folder.0.join(name);
+    let mut file = std::fs::OpenOptions::new();
+    let mut file = file.append(true).create(true).open(path).unwrap();
+    file.write_all(format!("{line}\n").as_bytes()).unwrap();
+}
+
+/// One node as `pw-dump` shows it.
+fn node(id: u32, app: &str, state: &str) -> String {
+    format!(
+        r#"[{{"id":{id},"type":"PipeWire:Interface:Node","info":{{"state":"{state}","props":{{
+        "media.class":"Stream/Output/Audio","application.name":"{app}"}},"params":{{}}}}}}
+]"#
+    )
+}
+
+const MEDIA: &str = r#"
+step "dim" { at 1s, run "echo dim >> $LOG" }
+no-suspend { media ["spotify"] }
+profile "quiet" { ignore { media ["mpv"] } }
+profile "off" { keep-awake { media false }, no-suspend { media [] } }
+"#;
+
+#[test]
+fn what_plays_in_pipewire_keeps_the_computer_awake() {
+    let folder = Folder::new("pipewire");
+    folder.write_config(MEDIA);
+    // Commands need it, too, as only this folder has programs.
+    write_program(&folder, "sh", "exec /bin/sh \"$@\"");
+    write_program(
+        &folder,
+        "pw-dump",
+        "echo $$ >> $HOME/started; exec tail -n +1 -f $HOME/nodes",
+    );
+    append(&folder, "nodes", &node(5, "mpv", "running"));
+    let stasis = Stasis::launch_in(folder);
+    let blame = || stasis.tell(&["blame"]);
+    let started = || std::fs::read_to_string(stasis.folder.0.join("started")).unwrap_or_default();
+    wait_for("the film", || blame().contains("  mpv, for"));
+    sleep(ms(1300));
+    assert_eq!(stasis.log(), [""; 0]);
+
+    // Music that is only for no-suspend doesn't stop the steps.
+    append(&stasis.folder, "nodes", &node(6, "Spotify", "running"));
+    append(&stasis.folder, "nodes", &node(5, "mpv", "idle"));
+    wait_for("only music", || !blame().contains("mpv"));
+    assert!(
+        blame().contains("Spotify") && blame().contains("suspend only"),
+        "{}",
+        blame()
+    );
+    stasis.wait_for_log(&["dim"]);
+
+    // Settings count at once.
+    append(&stasis.folder, "nodes", &node(5, "mpv", "running"));
+    wait_for("the film again", || blame().contains("mpv"));
+    stasis.tell(&["profile", "quiet"]);
+    assert!(!blame().contains("mpv"), "{}", blame());
+    assert_eq!(started().lines().count(), 1, "it keeps listening");
+    stasis.tell(&["profile", "off"]);
+    assert!(blame().starts_with("Nothing"), "{}", blame());
+    // Nothing listens any more, so nothing wakes Stasis.
+    let process = PathBuf::from("/proc").join(started().trim());
+    wait_for("pw-dump to go", || !process.exists());
+    stasis.tell(&["profile", "none"]);
+    wait_for("the film once more", || blame().contains("mpv"));
+
+    // PipeWire can restart. Until then, nothing plays.
+    let pid = started().lines().last().unwrap().to_owned();
+    std::fs::write(stasis.folder.0.join("nodes"), "").unwrap();
+    Command::new("kill").arg(&pid).status().unwrap();
+    wait_for("the end", || blame().starts_with("Nothing"));
+    append(&stasis.folder, "nodes", &node(7, "VLC", "running"));
+    wait_for("the next film", || blame().contains("VLC"));
+}
+
+#[test]
+fn what_plays_in_pulseaudio_keeps_the_computer_awake() {
+    let folder = Folder::new("pulse");
+    folder.write_config(MEDIA);
+    write_program(&folder, "sh", "exec /bin/sh \"$@\"");
+    write_program(
+        &folder,
+        "pactl",
+        r#"case "$*" in
+*info) echo '{"server_name":"pulseaudio"}' ;;
+*sink-inputs) cat $HOME/inputs ;;
+*source-outputs) echo '[]' ;;
+subscribe) exec tail -n +1 -f $HOME/events ;;
+esac"#,
+    );
+    let playing = r#"[{"corked":false,"mute":false,"properties":{"application.name":"mpv"}}]"#;
+    std::fs::write(folder.0.join("inputs"), playing).unwrap();
+    append(&folder, "events", "Event 'new' on client #3");
+    let path = folder.0.clone();
+    let stasis = Stasis::launch_in(folder);
+    let blame = || stasis.tell(&["blame"]);
+    wait_for("the film", || blame().contains("  mpv, for"));
+    // Past the second look at the start.
+    sleep(ms(1300));
+    std::fs::write(path.join("inputs"), playing.replacen("false", "true", 1)).unwrap();
+    append(&stasis.folder, "events", "Event 'change' on sink-input #5");
+    wait_for("the pause", || blame().starts_with("Nothing"));
 }

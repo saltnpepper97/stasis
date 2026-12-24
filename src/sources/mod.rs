@@ -5,6 +5,7 @@ pub mod bus;
 pub mod idle;
 pub mod inhibitors;
 pub mod logind;
+pub mod media;
 pub mod upower;
 mod wayland;
 pub mod windows;

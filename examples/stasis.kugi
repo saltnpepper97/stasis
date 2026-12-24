@@ -29,11 +29,24 @@ keep-awake {
   // any text. The names are app ids, which your compositor can list. On niri,
   // run: niri msg windows
   ! apps ["mpv", "steam_app_*"]
+  // Apps that play something do, too. Browsers ask by themselves for a video, so
+  // they only count here while they use the microphone, as in a call.
+  media true
 }
 
 // These only hold off suspend, for work that shouldn't be cut short.
 ! no-suspend {
   apps ["*handbrake*"]
+  // The screen can still lock and turn off during music.
+  media ["spotify"]
+}
+
+// What never keeps the computer awake. The names are the ones that stasis blame
+// shows.
+ignore {
+  ! media ["cava"]
+  // Sound that comes from another device, such as with AirPlay.
+  remote-media true
 }
 
 
