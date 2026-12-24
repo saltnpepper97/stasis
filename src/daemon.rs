@@ -485,7 +485,7 @@ impl Daemon {
                 windows.abort();
             }
             self.open_apps.clear();
-        } else if self.windows.is_none() {
+        } else if self.windows.as_ref().is_none_or(JoinHandle::is_finished) {
             let watch = windows::watch(self.window_news.clone());
             self.windows = Some(tokio::spawn(watch));
         }

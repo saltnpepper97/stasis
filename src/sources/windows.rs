@@ -31,9 +31,22 @@ pub async fn watch(apps: UnboundedSender<Vec<String>>) {
 
 #[derive(Default)]
 struct State {
-    /// The app that each window belongs to.
-    windows: HashMap<ObjectId, String>,
+    windows: HashMap<ObjectId, Window>,
     stopped: bool,
+}
+
+/// The app that a window belongs to.
+#[derive(Default)]
+struct Window {
+    app: Option<String>,
+    /// What it is about to be, once the compositor has said everything.
+    next: Option<String>,
+}
+
+impl Window {
+    fn settle(&mut self) {
+        self.app = self.next.take().or(self.app.take());
+    }
 }
 
 async fn listen(apps: &UnboundedSender<Vec<String>>) -> Result<(), Box<dyn Error>> {
@@ -55,7 +68,11 @@ async fn listen(apps: &UnboundedSender<Vec<String>>) -> Result<(), Box<dyn Error
         if state.stopped {
             return Err("the compositor no longer says which windows are open".into());
         }
-        let mut open: Vec<_> = state.windows.values().cloned().collect();
+        let mut open: Vec<_> = state
+            .windows
+            .values()
+            .filter_map(|window| window.app.clone())
+            .collect();
         open.sort();
         open.dedup();
         // Most news is about titles. The first list always counts, as an older one
@@ -96,7 +113,10 @@ impl Dispatch<ExtForeignToplevelHandleV1, ()> for State {
     ) {
         match event {
             ext_window::Event::AppId { app_id } => {
-                state.windows.insert(window.id(), app_id);
+                state.windows.entry(window.id()).or_default().next = Some(app_id);
+            }
+            ext_window::Event::Done => {
+                state.windows.entry(window.id()).or_default().settle();
             }
             ext_window::Event::Closed => {
                 state.windows.remove(&window.id());
@@ -135,7 +155,10 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for State {
     ) {
         match event {
             wlr_window::Event::AppId { app_id } => {
-                state.windows.insert(window.id(), app_id);
+                state.windows.entry(window.id()).or_default().next = Some(app_id);
+            }
+            wlr_window::Event::Done => {
+                state.windows.entry(window.id()).or_default().settle();
             }
             wlr_window::Event::Closed => {
                 state.windows.remove(&window.id());

@@ -16,8 +16,16 @@ pub struct Compositor {
     windows: Windows,
 }
 
-/// The open windows, each with its own number and the id of its app.
-type Windows = Arc<Mutex<Vec<(u32, String)>>>;
+type Windows = Arc<Mutex<Vec<Window>>>;
+
+#[derive(Clone, PartialEq, Eq)]
+struct Window {
+    number: u32,
+    /// The id of its app.
+    app: String,
+    /// Whether that is all there is to say for now.
+    is_done: bool,
+}
 
 pub const EXT_WINDOWS: &str = "ext_foreign_toplevel_list_v1";
 pub const WLR_WINDOWS: &str = "zwlr_foreign_toplevel_manager_v1";
@@ -99,14 +107,26 @@ impl Compositor {
     /// Opens a window of an app. Returns its number.
     pub fn open(&self, app: &str) -> u32 {
         static LAST: AtomicU32 = AtomicU32::new(0);
-        let window = LAST.fetch_add(1, Ordering::Relaxed);
-        self.windows.lock().unwrap().push((window, app.into()));
-        window
+        let number = LAST.fetch_add(1, Ordering::Relaxed);
+        self.windows.lock().unwrap().push(Window {
+            number,
+            app: app.into(),
+            is_done: true,
+        });
+        number
+    }
+
+    /// Gives a window to another app. That only counts once it is done.
+    pub fn rename(&self, window: u32, app: &str, is_done: bool) {
+        let mut windows = self.windows.lock().unwrap();
+        let window = windows.iter_mut().find(|open| open.number == window);
+        let window = window.unwrap();
+        (window.app, window.is_done) = (app.into(), is_done);
     }
 
     pub fn close(&self, window: u32) {
         let mut windows = self.windows.lock().unwrap();
-        windows.retain(|(number, _)| *number != window);
+        windows.retain(|open| open.number != window);
     }
 
     /// How many connections follow the windows.
@@ -142,8 +162,8 @@ enum Object {
     Seat,
     Notifier,
     WindowList,
-    /// The number that the test knows it by.
-    Window(u32),
+    /// As this connection knows it.
+    Window(Window),
     Timer {
         /// Whether it ignores what apps ask for.
         input_only: bool,
@@ -243,21 +263,39 @@ impl Client {
         let windows = self.windows.lock().unwrap().clone();
         let is_ext = self.window_list == Some(EXT_WINDOWS);
         let (title, app_id, done, closed) = if is_ext { (2, 3, 1, 0) } else { (0, 1, 5, 6) };
-        for (window, app) in &windows {
-            if self.has(|object| matches!(object, Object::Window(known) if known == window)) {
-                continue;
+        for window in &windows {
+            let known = self
+                .objects
+                .iter_mut()
+                .find_map(|(id, object)| match object {
+                    Object::Window(known) if known.number == window.number => Some((*id, known)),
+                    _ => None,
+                });
+            let (id, is_new) = match known {
+                Some((_, known)) if known == window => continue,
+                Some((id, known)) => {
+                    known.clone_from(window);
+                    (id, false)
+                }
+                None => {
+                    // Each connection counts for itself.
+                    let id = MADE_HERE + self.told;
+                    self.told += 1;
+                    self.objects.push((id, Object::Window(window.clone())));
+                    (id, true)
+                }
+            };
+            if is_new {
+                send(&mut self.stream, list, 0, &id.to_ne_bytes())?;
+                send(&mut self.stream, id, title, &text("A title"))?;
             }
-            // Each connection counts for itself.
-            let id = MADE_HERE + self.told;
-            self.told += 1;
-            self.objects.push((id, Object::Window(*window)));
-            send(&mut self.stream, list, 0, &id.to_ne_bytes())?;
-            send(&mut self.stream, id, title, &text("A title"))?;
-            send(&mut self.stream, id, app_id, &text(app))?;
-            send(&mut self.stream, id, done, &[])?;
+            send(&mut self.stream, id, app_id, &text(&window.app))?;
+            if window.is_done {
+                send(&mut self.stream, id, done, &[])?;
+            }
         }
         let is_gone = |object: &Object| match object {
-            Object::Window(window) => windows.iter().all(|(open, _)| open != window),
+            Object::Window(window) => windows.iter().all(|open| open.number != window.number),
             _ => false,
         };
         // Stasis says goodbye to it, but nobody waits for that.

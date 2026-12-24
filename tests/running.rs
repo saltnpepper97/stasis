@@ -1528,6 +1528,7 @@ profile "quiet" {
   no-suspend { apps [] }
 }
 profile "terminal" { keep-awake { apps ["FOOT"] } }
+profile "render" { keep-awake { apps [] } }
 "#;
     for list in [EXT_WINDOWS, WLR_WINDOWS] {
         let folder = Folder::new(if list == EXT_WINDOWS { "ext" } else { "wlr" });
@@ -1558,6 +1559,15 @@ profile "terminal" { keep-awake { apps ["FOOT"] } }
             || blame().contains("  fr.handbrake.ghb, for") && blame().contains("suspend only");
         wait_for("the render", render);
 
+        // A window can go to another app, but not halfway through.
+        stasis.compositor.rename(encoder, "foot", false);
+        sleep(ms(200));
+        assert!(render(), "{}", blame());
+        stasis.compositor.rename(encoder, "foot", true);
+        wait_for("the other app", || blame().starts_with("Nothing"));
+        stasis.compositor.rename(encoder, "fr.handbrake.ghb", true);
+        wait_for("the render once more", render);
+
         // Without apps in the settings, there is no reason to listen.
         assert_eq!(stasis.compositor.window_lists(), 1);
         stasis.tell(&["profile", "quiet"]);
@@ -1567,6 +1577,11 @@ profile "terminal" { keep-awake { apps ["FOOT"] } }
         });
         stasis.tell(&["profile", "none"]);
         wait_for("the render again", render);
+        // One list is enough to listen.
+        stasis.tell(&["profile", "render"]);
+        sleep(ms(200));
+        assert!(render(), "{}", blame());
+        assert_eq!(stasis.compositor.window_lists(), 1);
         // Other apps count at once, as their windows are known.
         stasis.tell(&["profile", "terminal"]);
         assert!(blame().contains("  foot, for"), "{}", blame());
