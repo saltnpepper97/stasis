@@ -12,7 +12,6 @@ lock {
 
 suspend {
   at 30m
-  run "systemctl suspend"
 }
 ```
 

@@ -1,4 +1,5 @@
-//! Listens to logind for the lock state of this session and for sleep.
+//! Listens to logind for the lock state of this session and for sleep, and
+//! asks it to suspend.
 
 use std::collections::HashMap;
 use std::future::poll_fn;
@@ -156,6 +157,22 @@ impl Session {
             locked,
         })
     }
+}
+
+/// Asks logind to suspend the computer. It refuses while another program blocks
+/// sleep, and nobody is there to answer a password prompt, so it doesn't ask.
+pub async fn suspend() -> zbus::Result<()> {
+    let bus = Connection::system().await?;
+    let ask_for_password = false;
+    bus.call_method(
+        Some(LOGIND),
+        LOGIND_PATH,
+        Some(MANAGER),
+        "Suspend",
+        &(ask_for_password,),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Asks logind to wait for Stasis before any sleep.
