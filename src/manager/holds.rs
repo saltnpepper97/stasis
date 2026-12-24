@@ -44,6 +44,17 @@ pub struct Holder {
     pub reason: Option<String>,
 }
 
+impl Holder {
+    /// Programs can send any text. The start is enough to recognise it.
+    pub fn new(name: &str, reason: &str) -> Self {
+        let text = |text: &str| (!text.is_empty()).then(|| text.chars().take(200).collect());
+        Self {
+            name: text(name),
+            reason: text(reason),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hold {
     pub source: Source,

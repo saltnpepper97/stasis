@@ -1308,3 +1308,64 @@ fn a_desktop_can_take_over_what_apps_ask() {
     wait_for("the service again", || app.inhibit("again", "").is_ok());
     wait_for("the hold", || stasis.tell(&["blame"]).contains("again"));
 }
+
+#[test]
+fn an_app_can_ask_again_and_again() {
+    let folder = Folder::new("again");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let stasis = Stasis::start_in(folder, r#"suspend { at 1h, run "true" }"#);
+    let app = App::start(&bus);
+    let mut first = None;
+    wait_for("the service", || {
+        first = app.inhibit("first", "").ok();
+        first.is_some()
+    });
+    // With nothing left to watch, Stasis could forget the app each time.
+    app.uninhibit(first.unwrap()).unwrap();
+    for _ in 0..1000 {
+        let film = app.inhibit("film", "").unwrap();
+        app.uninhibit(film).unwrap();
+    }
+    // Like a browser with two videos.
+    app.inhibit("last", "one").unwrap();
+    app.inhibit("last", "two").unwrap();
+    // These are gone before Stasis can look.
+    for _ in 0..20 {
+        let _ = App::start(&bus).inhibit("quick", "");
+    }
+    let blame = || stasis.tell(&["blame"]);
+    wait_for("the quick ones to end", || !blame().contains("quick"));
+    let blame = blame();
+    assert!(
+        blame.contains("  last (one)") && blame.contains("  last (two)"),
+        "{blame}"
+    );
+}
+
+#[test]
+fn what_an_app_could_never_end_holds_off_nothing() {
+    let folder = Folder::new("never");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let stasis = Stasis::start_in(folder, r#"suspend { at 1h, run "true" }"#);
+    let app = App::start(&bus);
+    wait_for("the service", || app.inhibit("first", "").is_ok());
+    let long = app.inhibit(&"long ".repeat(10_000), "").unwrap();
+    assert!(stasis.tell(&["blame"]).len() < 1000);
+    app.uninhibit(long).unwrap();
+    app.inhibit_silently();
+    app.inhibit("second", "").unwrap();
+    wait_for("the hold", || stasis.tell(&["blame"]).contains("second"));
+    assert!(!stasis.tell(&["blame"]).contains("silent"));
+
+    let program = app.owner();
+    let desktop = App::start(&bus);
+    desktop.take_over();
+    wait_for("the end", || stasis.tell(&["blame"]).starts_with("Nothing"));
+    assert!(app.inhibit_at(&program).is_err());
+
+    drop(desktop);
+    wait_for("the service again", || app.owner() == program);
+    // There is a limit, so a broken app can't fill the memory.
+    let asked = (0..1000).take_while(|_| app.inhibit("many", "").is_ok());
+    assert_eq!(asked.count(), 100);
+}

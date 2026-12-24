@@ -1725,6 +1725,15 @@ mod tests {
     }
 
     #[test]
+    fn an_app_that_ends_while_you_are_there_starts_nothing() {
+        let mut desk = spec_desk();
+        desk.wait_until(10).send(Event::Active);
+        desk.send(film(true));
+        desk.wait_until(20).send(film(false));
+        assert_eq!(desk.wait_until(9000).done(), []);
+    }
+
+    #[test]
     fn an_app_stops_no_lock_that_someone_asked_for() {
         let mut desk = spec_desk();
         desk.send(film(true));

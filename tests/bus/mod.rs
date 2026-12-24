@@ -22,12 +22,13 @@ const PATH: &str = "/org/freedesktop/UPower";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
 /// Nothing on this bus can start or reach a real service. A test can put pretend
-/// ones in the folder.
+/// ones in the folder. The low limit shows when Stasis listens for more and more.
 const CONFIG: &str = r#"<busconfig>
   <type>session</type>
   <listen>unix:path=ADDRESS</listen>
   <servicedir>ADDRESS-services</servicedir>
   <auth>EXTERNAL</auth>
+  <limit name="max_match_rules_per_connection">50</limit>
   <policy context="default">
     <allow send_destination="*"/>
     <allow receive_sender="*"/>
@@ -377,6 +378,49 @@ impl App {
     /// Returns the number to end it with.
     pub fn inhibit(&self, name: &str, reason: &str) -> zbus::Result<u32> {
         self.call("Inhibit", &(name, reason))?.body().deserialize()
+    }
+
+    /// Asks without wanting to know the number.
+    pub fn inhibit_silently(&self) {
+        let service = "org.freedesktop.ScreenSaver";
+        let call = zbus::Message::method_call("/org/freedesktop/ScreenSaver", "Inhibit")
+            .with_flags(zbus::message::Flags::NO_REPLY_EXPECTED)
+            .destination(service)
+            .interface(service)
+            .build(&("silent", ""))
+            .unwrap();
+        self.runtime.block_on(self.bus.send(&call)).unwrap();
+    }
+
+    /// Asks a program by its own name on the bus.
+    pub fn inhibit_at(&self, program: &str) -> zbus::Result<u32> {
+        let path = "/org/freedesktop/ScreenSaver";
+        let service = Some("org.freedesktop.ScreenSaver");
+        let call = self
+            .bus
+            .call_method(Some(program), path, service, "Inhibit", &("direct", ""));
+        self.runtime.block_on(call)?.body().deserialize()
+    }
+
+    /// Who answers what apps ask.
+    pub fn owner(&self) -> String {
+        let bus = Some("org.freedesktop.DBus");
+        let service = &("org.freedesktop.ScreenSaver",);
+        let call = self
+            .bus
+            .call_method(bus, "/org/freedesktop/DBus", bus, "GetNameOwner", service);
+        let reply = self.runtime.block_on(call).unwrap();
+        reply.body().deserialize().unwrap()
+    }
+
+    /// Takes the service over, and gives it back once dropped.
+    pub fn take_over(&self) {
+        let bus = Some("org.freedesktop.DBus");
+        let replace = &("org.freedesktop.ScreenSaver", 2_u32);
+        let call = self
+            .bus
+            .call_method(bus, "/org/freedesktop/DBus", bus, "RequestName", replace);
+        self.runtime.block_on(call).unwrap();
     }
 
     pub fn uninhibit(&self, cookie: u32) -> zbus::Result<()> {
