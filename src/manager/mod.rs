@@ -956,8 +956,9 @@ mod tests {
         let mut desk = spec_desk();
         desk.wait_until(250).done();
         desk.send(Event::Paused { until: None });
-        desk.send(Event::Unpaused);
         assert_eq!(desk.done(), [(250, Resume(dim()))]);
+        desk.send(Event::Unpaused);
+        assert_eq!(desk.done(), []);
     }
 
     #[test]

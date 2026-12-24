@@ -1,6 +1,7 @@
 //! Runs Stasis: hears about events, asks the manager and carries out its answers.
 
 use std::error::Error;
+use std::fs::File;
 use std::future::pending;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -8,10 +9,11 @@ use crate::commands::{Job, Runner, Work};
 use crate::config::{self, Config, StepConfig};
 use crate::manager::{Action, Event, Manager, SleepRules};
 use crate::protocol::{Info, Reply, Request};
-use crate::socket::{self, OpenError, Socket};
+use crate::socket::{self, OpenError};
 use crate::sources::logind;
 use crate::sources::wayland::IdleWatch;
 use crate::step::{Step, StepName};
+use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 
 /// Long enough not to fire between keystrokes.
@@ -19,7 +21,7 @@ const IDLE_SIGNAL: Duration = Duration::from_secs(5);
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn start() -> Result<(), Box<dyn Error>> {
-    let socket = open_socket()?;
+    let (_claim, listener) = open_socket()?;
     let path = config::path()?;
     if !path.exists() {
         return Err(format!(
@@ -49,35 +51,47 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
         .map_or(IDLE_SIGNAL, |wait| wait.min(IDLE_SIGNAL));
     let idle = IdleWatch::connect(signal_after)?;
     eprintln!("stasis: ready, {} steps", config.steps.len());
-    run(&config, manager, idle, socket).await
+    run(&config, manager, idle, listener).await
 }
 
-/// Stasis works without its socket, so only a second Stasis is an error.
-fn open_socket() -> Result<Option<Socket>, &'static str> {
-    let problem = match socket::folder() {
-        Ok(folder) => match Socket::open(&folder) {
-            Ok(socket) => return Ok(Some(socket)),
-            Err(OpenError::AlreadyRunning) => return Err("Stasis is already running"),
-            Err(OpenError::Io(error)) => format!("{}: {error}", folder.display()),
-        },
-        Err(error) => error.into(),
+/// Makes sure this is the only Stasis, and opens the socket. Stasis works
+/// without a socket, so only a second Stasis is an error.
+fn open_socket() -> Result<(Option<File>, Option<UnixListener>), &'static str> {
+    let unavailable = |problem: String| {
+        eprintln!(
+            "socket: not available, so commands such as \"stasis info\" won't work: {problem}"
+        );
     };
-    eprintln!("socket: not available, so commands such as \"stasis info\" won't work: {problem}");
-    Ok(None)
+    let folder = match socket::folder() {
+        Ok(folder) => folder,
+        Err(error) => {
+            unavailable(error.into());
+            return Ok((None, None));
+        }
+    };
+    let explain = |error| unavailable(format!("{}: {error}", folder.display()));
+    match socket::claim(&folder) {
+        Ok(claim) => Ok((Some(claim), socket::listen(&folder).map_err(explain).ok())),
+        Err(OpenError::AlreadyRunning) => Err("Stasis is already running"),
+        Err(OpenError::Io(error)) => {
+            explain(error);
+            Ok((None, None))
+        }
+    }
 }
 
 async fn run(
     config: &Config,
     mut manager: Manager,
     mut idle: IdleWatch,
-    socket: Option<Socket>,
+    listener: Option<UnixListener>,
 ) -> Result<(), Box<dyn Error>> {
     let (sender, mut events) = mpsc::unbounded_channel();
     let (allow_sleep, sleep_allowed) = mpsc::unbounded_channel();
     tokio::spawn(logind::watch(sender, sleep_allowed));
     let (asked, mut requests) = mpsc::unbounded_channel();
-    if let Some(socket) = socket {
-        tokio::spawn(socket.serve(asked));
+    if let Some(listener) = listener {
+        tokio::spawn(socket::serve(listener, asked));
     }
     let mut runner = Runner::default();
     loop {
@@ -107,7 +121,7 @@ async fn run(
 /// What a request changes, if anything, and what to say.
 fn answer(request: Request, manager: &Manager, now: Instant) -> (Option<Event>, Reply) {
     match request {
-        Request::Info => {
+        Request::Info {} => {
             let info = Info::new(manager, now, SystemTime::now());
             (None, Reply::info(info))
         }
@@ -117,7 +131,7 @@ fn answer(request: Request, manager: &Manager, now: Instant) -> (Option<Event>, 
             Some(until) => (Some(Event::Paused { until: Some(until) }), Reply::done()),
             None => (None, Reply::error("for_ms is too long")),
         },
-        Request::Resume => (Some(Event::Unpaused), Reply::done()),
+        Request::Resume {} => (Some(Event::Unpaused), Reply::done()),
     }
 }
 
@@ -223,5 +237,33 @@ mod tests {
             work(&step(StepName::Suspend, Some("zzz"))),
             Some(Work::Command("zzz".into()))
         );
+    }
+
+    #[test]
+    fn requests_become_what_was_asked_for() {
+        let rules = SleepRules {
+            lock_first: true,
+            before: false,
+        };
+        let manager = Manager::new(Vec::new(), rules);
+        let now = Instant::now();
+        let pause = |for_ms| answer(Request::Pause { for_ms }, &manager, now);
+
+        let until = Some(now + Duration::from_secs(5));
+        assert_eq!(
+            pause(Some(5000)),
+            (Some(Event::Paused { until }), Reply::done())
+        );
+        assert_eq!(
+            pause(None),
+            (Some(Event::Paused { until: None }), Reply::done())
+        );
+        let (event, reply) = pause(Some(0));
+        assert_eq!((event, reply.ok), (None, false));
+        assert_eq!(
+            answer(Request::Resume {}, &manager, now),
+            (Some(Event::Unpaused), Reply::done())
+        );
+        assert!(answer(Request::Info {}, &manager, now).1.info.is_some());
     }
 }

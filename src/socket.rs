@@ -5,16 +5,22 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream as BlockingStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::protocol::{Reply, Request};
 
 /// The longest request, so nobody can fill the memory.
 const LONGEST: u64 = 64 * 1024;
+
+/// How many programs can be connected at once. Each one is an open file, and
+/// without any left Stasis couldn't start the lock command. Many systems allow
+/// 1024.
+const MOST: usize = 64;
 
 /// How long a command waits for Stasis to answer.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -34,61 +40,69 @@ impl From<io::Error> for OpenError {
     }
 }
 
-/// The open socket. Only one Stasis can have it.
-#[derive(Debug)]
-pub struct Socket {
-    listener: UnixListener,
-    /// Held for as long as Stasis runs. The system lets go of it even after a
-    /// crash, unlike the socket's file, which stays behind.
-    _lock: File,
+/// Makes sure that no other Stasis runs, for as long as the file stays open.
+/// The system closes it even after a crash. `folder` is for this user only.
+pub fn claim(folder: &Path) -> Result<File, OpenError> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(folder)?;
+    let lock = File::create(folder.join("lock"))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Err(OpenError::AlreadyRunning),
+        Err(TryLockError::Error(error)) => return Err(error.into()),
+    }
+    // Stasis 1.7 has the same socket, but another lock.
+    if BlockingStream::connect(path_in(folder)).is_ok() {
+        return Err(OpenError::AlreadyRunning);
+    }
+    Ok(lock)
 }
 
-impl Socket {
-    /// Opens the socket in `folder`, which only this user can enter.
-    pub fn open(folder: &Path) -> Result<Self, OpenError> {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(folder)?;
-        let lock = File::create(folder.join("lock"))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Err(OpenError::AlreadyRunning),
-            Err(TryLockError::Error(error)) => return Err(error.into()),
-        }
-        let path = path_in(folder);
-        // Stasis 1.7 has the same socket, but no lock.
-        if BlockingStream::connect(&path).is_ok() {
-            return Err(OpenError::AlreadyRunning);
-        }
-        match std::fs::remove_file(&path) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-            _ => {}
-        }
-        Ok(Self {
-            listener: UnixListener::bind(&path)?,
-            _lock: lock,
-        })
+/// Opens the socket. Only for the Stasis that has claimed the folder, as it
+/// replaces the socket that an earlier one left behind.
+pub fn listen(folder: &Path) -> io::Result<UnixListener> {
+    let path = path_in(folder);
+    match std::fs::remove_file(&path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
     }
+    UnixListener::bind(&path)
+}
 
-    /// Passes on every request, until Stasis stops.
-    pub async fn serve(self, asked: mpsc::UnboundedSender<Asked>) {
-        loop {
-            match self.listener.accept().await {
-                Ok((stream, _)) => {
-                    let asked = asked.clone();
+/// Passes on every request, until Stasis stops.
+pub async fn serve(listener: UnixListener, asked: mpsc::UnboundedSender<Asked>) {
+    let places = Arc::new(Semaphore::new(MOST));
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                let Ok(place) = places.clone().try_acquire_owned() else {
+                    refuse(&stream);
+                    continue;
+                };
+                let asked = asked.clone();
+                tokio::spawn(async move {
                     // An error here means that the other program left.
-                    tokio::spawn(async move {
-                        let _ = talk(stream, asked).await;
-                    });
-                }
-                Err(error) => {
-                    eprintln!("socket: couldn't take a connection: {error}");
-                    // Too many open files, for one, needs time to pass.
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
+                    let _ = talk(stream, asked).await;
+                    drop(place);
+                });
+            }
+            Err(error) => {
+                eprintln!("socket: couldn't take a connection: {error}");
+                // Too many open files, for one, needs time to pass.
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
+    }
+}
+
+fn refuse(stream: &UnixStream) {
+    let reply = Reply::error("too many programs are connected to Stasis");
+    if let Ok(mut line) = serde_json::to_vec(&reply) {
+        line.push(b'\n');
+        // It fits in the empty buffer, or the other program already left.
+        let _ = stream.try_write(&line);
     }
 }
 
@@ -152,6 +166,7 @@ pub fn ask(folder: &Path, request: &Request) -> Result<Reply, String> {
     };
     let reply = exchange().map_err(|error| match error.kind() {
         io::ErrorKind::WouldBlock => "Stasis didn't answer".to_owned(),
+        io::ErrorKind::UnexpectedEof => "Stasis stopped before it answered".to_owned(),
         _ => format!("couldn't understand the answer from Stasis: {error}"),
     })?;
     match reply.error {
@@ -174,6 +189,9 @@ fn path_in(folder: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
     use super::*;
 
     /// A folder that goes away with the test.
@@ -194,13 +212,13 @@ mod tests {
 
     /// Opens a socket that answers `info` with an error and the rest with ok.
     fn serve(folder: &Folder) {
-        let socket = Socket::open(&folder.0).unwrap();
+        std::fs::create_dir(&folder.0).unwrap();
         let (sender, mut asked) = mpsc::unbounded_channel::<Asked>();
-        tokio::spawn(socket.serve(sender));
+        tokio::spawn(super::serve(listen(&folder.0).unwrap(), sender));
         tokio::spawn(async move {
             while let Some((request, reply)) = asked.recv().await {
                 let _ = reply.send(match request {
-                    Request::Info => Reply::error("not now"),
+                    Request::Info {} => Reply::error("not now"),
                     _ => Reply::done(),
                 });
             }
@@ -241,17 +259,33 @@ mod tests {
         assert!(replies[0].contains("too long"));
     }
 
-    #[tokio::test]
-    async fn only_one_stasis_can_run() {
+    #[test]
+    fn only_one_stasis_can_run() {
         let folder = Folder::new("one");
-        let first = Socket::open(&folder.0).unwrap();
-        let second = Socket::open(&folder.0);
-        assert!(matches!(second, Err(OpenError::AlreadyRunning)));
+        let first = claim(&folder.0).unwrap();
+        // The lock alone has to do, as the socket opens later or not at all.
+        assert!(matches!(claim(&folder.0), Err(OpenError::AlreadyRunning)));
+        let mode = std::fs::metadata(&folder.0).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
 
-        // The socket's file stays, as after a crash.
         drop(first);
+        // Another test may be starting a command, which has a copy of every
+        // open file for a moment.
+        let started = Instant::now();
+        while claim(&folder.0).is_err() {
+            assert!(started.elapsed() < PATIENCE);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_socket_left_by_a_crash_is_replaced() {
+        let folder = Folder::new("crash");
+        std::fs::create_dir(&folder.0).unwrap();
+        drop(listen(&folder.0).unwrap());
         assert!(path_in(&folder.0).exists());
-        Socket::open(&folder.0).unwrap();
+        let _new = listen(&folder.0).unwrap();
+        assert!(BlockingStream::connect(path_in(&folder.0)).is_ok());
     }
 
     #[tokio::test]
@@ -259,13 +293,31 @@ mod tests {
         let folder = Folder::new("old");
         std::fs::create_dir(&folder.0).unwrap();
         let _old = UnixListener::bind(path_in(&folder.0)).unwrap();
-        let new = Socket::open(&folder.0);
-        assert!(matches!(new, Err(OpenError::AlreadyRunning)));
+        assert!(matches!(claim(&folder.0), Err(OpenError::AlreadyRunning)));
     }
 
     #[test]
     fn asking_without_a_stasis_says_so() {
-        let error = ask(&Folder::new("nobody").0, &Request::Info).unwrap_err();
+        let error = ask(&Folder::new("nobody").0, &Request::Info {}).unwrap_err();
         assert_eq!(error, "Stasis isn't running");
+    }
+
+    // Every open file counts, and without any left no command can start.
+    #[tokio::test]
+    async fn a_program_that_leaks_connections_runs_into_a_limit() {
+        let folder = Folder::new("leak");
+        serve(&folder);
+        let mut leaked = Vec::new();
+        for _ in 0..200 {
+            leaked.push(UnixStream::connect(path_in(&folder.0)).await.unwrap());
+        }
+        let refused = tokio::io::BufReader::new(leaked.pop().unwrap());
+        let line = tokio::time::timeout(PATIENCE, refused.lines().next_line()).await;
+        assert!(line.unwrap().unwrap().unwrap().contains("too many"));
+
+        drop(leaked);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let replies = say(&folder, b"{\"cmd\":\"resume\"}\n", 1).await;
+        assert_eq!(replies[0], r#"{"ok":true}"#);
     }
 }

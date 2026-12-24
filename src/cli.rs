@@ -59,15 +59,22 @@ fn parse_time(text: &str) -> Option<Duration> {
     (seconds > 0).then(|| Duration::from_secs(seconds))
 }
 
+/// What to ask Stasis, if the command needs it.
+fn request(command: &Command) -> Option<Request> {
+    match command {
+        Command::Start | Command::Help => None,
+        Command::Info { .. } => Some(Request::Info {}),
+        Command::Pause { time } => Some(Request::Pause {
+            for_ms: time.map(ms),
+        }),
+        Command::Resume => Some(Request::Resume {}),
+    }
+}
+
 /// Asks the running Stasis, and returns what to print.
 pub fn ask(command: &Command) -> Result<String, String> {
-    let request = match command {
-        Command::Start | Command::Help => return Ok(HELP.into()),
-        Command::Info { .. } => Request::Info,
-        Command::Pause { time } => Request::Pause {
-            for_ms: time.map(ms),
-        },
-        Command::Resume => Request::Resume,
+    let Some(request) = request(command) else {
+        return Ok(HELP.into());
     };
     let reply = socket::ask(&socket::folder()?, &request)?;
     Ok(match command {
@@ -154,6 +161,18 @@ mod tests {
         ] {
             assert_eq!(parse(args), Ok(command));
         }
+    }
+
+    #[test]
+    fn a_timed_pause_asks_for_its_time() {
+        let asks = |args| request(&parse(args).unwrap());
+        let timed = Request::Pause {
+            for_ms: Some(1_800_000),
+        };
+        assert_eq!(asks(&["pause", "for", "30m"]), Some(timed));
+        let endless = Request::Pause { for_ms: None };
+        assert_eq!(asks(&["pause"]), Some(endless));
+        assert_eq!(asks(&["resume"]), Some(Request::Resume {}));
     }
 
     #[test]

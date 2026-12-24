@@ -2,20 +2,30 @@
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::manager::{Manager, State};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Request {
-    Info,
+    // The braces make serde refuse unknown fields here too.
+    Info {},
     /// Without a time, the pause lasts until `Resume`.
     Pause {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "not_null",
+            skip_serializing_if = "Option::is_none"
+        )]
         for_ms: Option<u64>,
     },
-    Resume,
+    Resume {},
+}
+
+/// A script with an empty variable shouldn't start an endless pause.
+fn not_null<'de, D: Deserializer<'de>>(value: D) -> Result<Option<u64>, D::Error> {
+    u64::deserialize(value).map(Some)
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,7 +146,7 @@ mod tests {
     #[test]
     fn requests_look_as_documented() {
         for (line, request) in [
-            (r#"{"cmd":"info"}"#, Request::Info),
+            (r#"{"cmd":"info"}"#, Request::Info {}),
             (r#"{"cmd":"pause"}"#, Request::Pause { for_ms: None }),
             (
                 r#"{"cmd":"pause","for_ms":1800000}"#,
@@ -144,14 +154,21 @@ mod tests {
                     for_ms: Some(1_800_000),
                 },
             ),
-            (r#"{"cmd":"resume"}"#, Request::Resume),
+            (r#"{"cmd":"resume"}"#, Request::Resume {}),
         ] {
             assert_eq!(serde_json::from_str::<Request>(line).unwrap(), request);
             assert_eq!(serde_json::to_string(&request).unwrap(), line);
         }
-        // A typo must not turn a short pause into an endless one.
-        let typo = r#"{"cmd":"pause","for":5}"#;
-        assert!(serde_json::from_str::<Request>(typo).is_err());
+        // The first two must not turn a short pause into an endless one.
+        for mistake in [
+            r#"{"cmd":"pause","for":5}"#,
+            r#"{"cmd":"pause","for_ms":null}"#,
+            r#"{"cmd":"resume","for_ms":5}"#,
+            r#"{"cmd":"info","x":5}"#,
+        ] {
+            let read = serde_json::from_str::<Request>(mistake);
+            assert!(read.is_err(), "{mistake}");
+        }
     }
 
     #[test]
@@ -182,10 +199,10 @@ mod tests {
         );
 
         let until = Some(now + Duration::from_secs(5));
-        manager.handle(Event::Paused { until }, now);
+        manager.handle(Event::Paused { until }, now - Duration::from_secs(1));
         assert_eq!(
             line(&Reply::info(Info::new(&manager, now, clock))),
-            r#"{"ok":true,"v":1,"state":"paused","next":null,"paused_until_ms":1005000,"holds":[{"kind":"pause","blocks":"everything","since_ms":1000000}],"steps":[{"step":"lock","after_ms":300000}]}"#
+            r#"{"ok":true,"v":1,"state":"paused","next":null,"paused_until_ms":1005000,"holds":[{"kind":"pause","blocks":"everything","since_ms":999000}],"steps":[{"step":"lock","after_ms":300000}]}"#
         );
 
         assert_eq!(line(&Reply::done()), r#"{"ok":true}"#);
