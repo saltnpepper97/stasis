@@ -22,15 +22,10 @@ const IDLE_SIGNAL: Duration = Duration::from_secs(5);
 #[tokio::main(flavor = "current_thread")]
 pub async fn start() -> Result<(), Box<dyn Error>> {
     let (_claim, listener) = open_socket()?;
-    let path = config::path()?;
-    if !path.exists() {
-        return Err(format!(
-            "there is no config at {}. Copy examples/stasis.kugi there to start",
-            path.display()
-        )
-        .into());
+    let config = config::load(&config::find()?)?;
+    for warning in &config.warnings {
+        eprintln!("config: {warning}");
     }
-    let config = config::load(path.to_str().ok_or("the config path isn't valid UTF-8")?)?;
     let manager = Manager::new(
         config
             .steps
@@ -50,7 +45,7 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
         .shortest_wait()
         .map_or(IDLE_SIGNAL, |wait| wait.min(IDLE_SIGNAL));
     let idle = IdleWatch::connect(signal_after)?;
-    eprintln!("stasis: ready, {} steps", config.steps.len());
+    eprintln!("stasis: ready. Steps: {}", config.order());
     run(&config, manager, idle, listener).await
 }
 

@@ -99,3 +99,74 @@ fn the_screen_locks_before_sleep_unless_told_otherwise() {
         (Some("a".into()), Some("b".into()))
     );
 }
+
+#[test]
+fn steps_are_shown_in_the_order_they_run() {
+    let config = load(
+        "shown",
+        r#"
+suspend { at 1h30m }
+screen-off { at 5m, run "a" }
+step "dim" { at 90s, run "b" }
+lock { at 5m, run "c" }
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        config.order(),
+        "dim at 1m 30s → screen-off at 5m → lock at 5m → suspend at 1h 30m"
+    );
+    assert_eq!(load("shown-none", "").unwrap().order(), "none");
+}
+
+#[test]
+fn a_problem_in_switched_off_config_is_a_warning() {
+    let text = "! lock { at 5m, at 6m, run \"x\" }\nsuspend { at 5m }";
+    let config = load("off", text).unwrap();
+    assert_eq!(config.steps.len(), 1);
+    assert_eq!(config.warnings.len(), 1);
+    assert!(
+        config.warnings[0].contains("off.kugi:2"),
+        "{:?}",
+        config.warnings
+    );
+}
+
+#[test]
+fn names_of_built_in_steps_are_reserved() {
+    for name in ["lock", "screen-off", "suspend"] {
+        let text =
+            format!("step \"dim\" {{ at 4m, run \"x\" }}\nstep \"{name}\" {{ at 5m, run \"x\" }}");
+        let error = load(&format!("reserved-{name}"), &text).unwrap_err();
+        assert!(error.contains(&format!("write {name} {{ … }}")), "{error}");
+        assert!(
+            error.contains(&format!("reserved-{name}.kugi:3")),
+            "{error}"
+        );
+    }
+    // Only exactly these.
+    for name in ["lock-a", "lock-b", "Lock", "my lock", "suspend2"] {
+        let text = format!("step \"{name}\" {{ at 5m, run \"x\" }}");
+        let config = load("free", &text).unwrap();
+        assert_eq!(config.steps[0].name, StepName::Custom(name.into()));
+    }
+}
+
+#[test]
+fn check_reads_the_file_it_is_given() {
+    let check = |name: &str, text: &str| {
+        let _ = load(name, text);
+        let path = format!("{}/{name}.kugi", env!("CARGO_TARGET_TMPDIR"));
+        stasis::cli::check(Some(&path))
+    };
+    let good = check("check-good", "suspend { at 7m }").unwrap();
+    assert!(good.contains("No mistakes found"), "{good}");
+    assert!(good.contains("Steps: suspend at 7m"), "{good}");
+
+    let odd = check("check-odd", "! suspend { at 5m, at 6m }").unwrap();
+    assert!(odd.contains("defined twice"), "{odd}");
+    assert!(!odd.contains("No mistakes"), "{odd}");
+
+    let bad = check("check-bad", "lok { at 5m }").unwrap_err();
+    assert!(bad.contains("lok"), "{bad}");
+}
