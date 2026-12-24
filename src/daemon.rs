@@ -32,7 +32,8 @@ const MISTAKE: &str = "config";
 #[tokio::main(flavor = "current_thread")]
 pub async fn start() -> Result<(), Box<dyn Error>> {
     let (claim, listener) = open_socket()?;
-    let (config, problem) = first_load();
+    let mut notifier = Notifier::default();
+    let (config, problem) = first_load(&mut notifier);
     // A profile that was forgotten shouldn't outlive a restart.
     let mode = Mode::default();
     let settings = config.settings(&mode);
@@ -57,7 +58,7 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
         manager,
         idle,
         runner: Runner::default(),
-        notifier: Notifier::default(),
+        notifier,
         allow_sleep,
         states,
         watches: Watches::default(),
@@ -97,7 +98,7 @@ struct Problem {
 }
 
 /// Finds a config to start with, whatever state the file is in.
-fn first_load() -> (Config, Option<Problem>) {
+fn first_load(notifier: &mut Notifier) -> (Config, Option<Problem>) {
     let mut error = match load() {
         Ok(config) => {
             saved::save(&config);
@@ -125,6 +126,9 @@ fn first_load() -> (Config, Option<Problem>) {
             match load() {
                 Ok(config) => {
                     saved::save(&config);
+                    if let Some(notice) = first::migration(&path) {
+                        notifier.show("stasis.rune".into(), notice);
+                    }
                     let problem = locker.is_none().then(|| {
                         let error = first::no_locker_yet(&path);
                         log!("lock: the screen won't lock. {error}");

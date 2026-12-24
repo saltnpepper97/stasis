@@ -1789,3 +1789,47 @@ fn pause_until_needs_date_but_pause_for_does_not() {
     assert!(String::from_utf8(answer.stderr).unwrap().contains("date"));
     assert_eq!(stasis.tell(&["pause", "for", "30m"]), "Paused for 30m");
 }
+
+#[test]
+fn a_first_config_next_to_rune_says_where_to_find_it_once() {
+    let folder = first_start("rune", &[]);
+    let path = folder.config();
+    let old = path.with_extension("rune");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&old, b"old config\xff").unwrap();
+    let bus = Bus::start(&folder.0.join("bus"));
+    let notifications = Notifications::start(&bus);
+    let mut stasis = Stasis::launch_in(folder);
+    assert!(path.is_file());
+    assert_eq!(std::fs::read(&old).unwrap(), b"old config\xff");
+    assert!(
+        stasis
+            .tell(&["info", "--json"])
+            .contains(r#""config_error":null"#)
+    );
+
+    let shown = [notifications.next(), notifications.next()];
+    assert!(
+        shown.contains(&Notice::Shown {
+            icon: "stasis".into(),
+            title: "Stasis no longer reads stasis.rune".into(),
+            text: format!(
+                "Your old file is untouched. Your new config is at {}",
+                path.display()
+            ),
+            lasts: 0,
+        }),
+        "{shown:?}"
+    );
+    assert!(shown.iter().any(
+        |notice| matches!(notice, Notice::Shown { title, .. } if title.contains("no locker"))
+    ));
+
+    stasis.restart();
+    for _ in 0..2 {
+        assert!(matches!(notifications.next(), Notice::Closed(_)));
+    }
+    stasis.tell(&["stop"]);
+    stasis.daemon.wait().unwrap();
+    assert!(notifications.is_quiet());
+}

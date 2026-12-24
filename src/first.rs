@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::config::{self, Config};
+use crate::notify::{Lasts, Notification};
 
 /// Those that run until you unlock, which is how Stasis knows.
 const LOCKERS: [&str; 3] = ["hyprlock", "swaylock", "gtklock"];
@@ -94,6 +95,19 @@ pub fn config(locker: Option<&str>) -> Config {
     Config::only_lock(Duration::from_secs(300), locker)
 }
 
+/// Only the presence of the old file matters. Its contents belong to 1.7.
+pub fn migration(path: &Path) -> Option<Notification> {
+    path.with_extension("rune").is_file().then(|| Notification {
+        title: "Stasis no longer reads stasis.rune".into(),
+        body: format!(
+            "Your old file is untouched. Your new config is at {}",
+            path.display()
+        ),
+        icon: config::Notifications::default().icon,
+        lasts: Lasts::UntilClosed,
+    })
+}
+
 /// What to do after a first config was written without a locker.
 pub fn no_locker_yet(path: &Path) -> String {
     format!(
@@ -139,6 +153,20 @@ mod tests {
         fs::remove_dir_all(&folder).unwrap();
         let expected = ["gtklock", "swaylock", "hyprlock"];
         assert_eq!(found, expected.map(Some));
+    }
+
+    #[test]
+    fn only_an_old_file_next_to_the_new_one_counts() {
+        let folder = std::env::temp_dir().join(format!("stasis-{}-rune", std::process::id()));
+        let path = folder.join("stasis.kugi");
+        let old = folder.join("stasis.rune");
+        fs::create_dir_all(&old).unwrap();
+        assert!(migration(&path).is_none());
+        fs::remove_dir(&old).unwrap();
+        assert!(migration(&path).is_none());
+        fs::write(&old, "").unwrap();
+        assert!(migration(&path).is_some());
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
