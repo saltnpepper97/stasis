@@ -6,7 +6,9 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
-use zbus::{Connection, Message, Variant};
+use zbus::{Connection, Message, MessageStream, Variant};
+
+use crate::sources::bus;
 
 const SERVICE: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
@@ -16,12 +18,21 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// How long the last notifications may take to close when Stasis stops.
 const GOODBYE: Duration = Duration::from_millis(500);
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notification {
-    pub message: String,
+    pub title: String,
+    /// Plain text.
+    pub body: String,
     pub icon: String,
-    /// It goes away by itself after this, even without Stasis.
-    pub lasts: Duration,
+    pub lasts: Lasts,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lasts {
+    For(Duration),
+    /// Until it is closed. Waits for a notification service if there is none,
+    /// as Stasis may start before it.
+    UntilClosed,
 }
 
 /// Each notification has a task of its own, so trouble with one never touches
@@ -63,22 +74,39 @@ impl Notifier {
 async fn look_after(
     name: &str,
     notification: Notification,
-    closed: oneshot::Receiver<()>,
+    mut closed: oneshot::Receiver<()>,
 ) -> zbus::Result<()> {
     // Some services close the notifications of a program that disconnects, so
     // the connection stays as long as the notification.
     let bus = Connection::session().await?;
-    let mut shown = Box::pin(show(&bus, notification));
-    let reply = match timeout(PATIENCE, &mut shown).await {
-        Ok(reply) => reply?,
-        Err(_) => {
-            eprintln!("{name}: the notification service doesn't answer");
-            shown.await?
+    // Nothing is ever sent to `closed`: it returns once the other half is
+    // dropped.
+    let reply = match notification.lasts {
+        Lasts::For(_) => show_patiently(name, &bus, &notification).await?,
+        Lasts::UntilClosed => {
+            // Listening comes first, so a start in between isn't missed.
+            let mut owners = bus::owners(&bus, SERVICE).await?;
+            loop {
+                match show_patiently(name, &bus, &notification).await {
+                    Ok(reply) => break reply,
+                    Err(error) => eprintln!("{name}: can't show a notification yet: {error}"),
+                }
+                tokio::select! {
+                    started = started(&mut owners) => started?,
+                    _ = &mut closed => return Ok(()),
+                }
+            }
         }
     };
     let id: u32 = reply.body().deserialize()?;
-    // Nothing is ever sent: it returns once the other half is dropped.
-    let _ = closed.await;
+    match notification.lasts {
+        Lasts::For(time) => {
+            let _ = timeout(time, closed).await;
+        }
+        Lasts::UntilClosed => {
+            let _ = closed.await;
+        }
+    }
     // After a restart, the same number could belong to another notification.
     let header = reply.header();
     let service = header.sender().ok_or(zbus::Error::MissingField)?;
@@ -95,19 +123,45 @@ async fn look_after(
     Ok(())
 }
 
-async fn show(bus: &Connection, notification: Notification) -> zbus::Result<Message> {
+async fn started(owners: &mut MessageStream) -> zbus::Result<()> {
+    while bus::new_owner(&bus::next(owners).await?)?.is_empty() {}
+    Ok(())
+}
+
+/// Waits for an answer however long it takes, but says so in the log.
+async fn show_patiently(
+    name: &str,
+    bus: &Connection,
+    notification: &Notification,
+) -> zbus::Result<Message> {
+    let mut shown = Box::pin(show(bus, notification));
+    if let Ok(reply) = timeout(PATIENCE, &mut shown).await {
+        return reply;
+    }
+    eprintln!("{name}: the notification service doesn't answer");
+    shown.await
+}
+
+async fn show(bus: &Connection, notification: &Notification) -> zbus::Result<Message> {
     let Notification {
-        message,
+        title,
+        body,
         icon,
         lasts,
     } = notification;
-    let lasts = i32::try_from(lasts.as_millis()).unwrap_or(i32::MAX);
-    // It means nothing any more once it is gone, so it needs no history.
-    let hints = HashMap::from([("transient", Variant::from(true))]);
-    let (replaces, body, actions) = (0_u32, "", Vec::<&str>::new());
-    let request = (
-        "Stasis", replaces, icon, message, body, actions, hints, lasts,
-    );
+    // The body can have markup, and this is plain text.
+    let body = body
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let (transient, lasts) = match lasts {
+        Lasts::For(time) => (true, i32::try_from(time.as_millis()).unwrap_or(i32::MAX)),
+        Lasts::UntilClosed => (false, 0),
+    };
+    // Those that end by themselves mean nothing later, so they need no history.
+    let hints = HashMap::from([("transient", Variant::from(transient))]);
+    let (replaces, actions) = (0_u32, Vec::<&str>::new());
+    let request = ("Stasis", replaces, icon, title, body, actions, hints, lasts);
     bus.call_method(Some(SERVICE), PATH, Some(SERVICE), "Notify", &request)
         .await
 }

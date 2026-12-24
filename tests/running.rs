@@ -686,7 +686,8 @@ step "dim" {
     );
     let shown = |icon: &str| Notice::Shown {
         icon: icon.into(),
-        message: "Dimming soon".into(),
+        title: "Dimming soon".into(),
+        text: String::new(),
         lasts: 1000,
     };
     assert_eq!(notifications.next(), shown("stasis"));
@@ -754,9 +755,10 @@ step "late" { at 1h, run "true", warn { before 3599s, message "late", icon "own"
 step "early" { at 2s, run "true", warn { before 500ms, message "early" } }
 "#,
     );
-    let shown = |icon: &str, message: &str, lasts| Notice::Shown {
+    let shown = |icon: &str, title: &str, lasts| Notice::Shown {
         icon: icon.into(),
-        message: message.into(),
+        title: title.into(),
+        text: String::new(),
         lasts,
     };
     assert_eq!(notifications.next(), shown("own", "late", 3_599_000));
@@ -766,4 +768,87 @@ step "early" { at 2s, run "true", warn { before 500ms, message "early" } }
     assert!(notifications.is_quiet());
     stasis.tell(&["stop"]);
     assert_eq!(notifications.next(), Notice::Closed(7));
+}
+
+#[test]
+fn a_config_mistake_shows_until_a_reload_works() {
+    let folder = first_start("mistakes", &["swaylock"]);
+    let bus = Bus::start(&folder.0.join("bus"));
+    folder.write_config("lock { at 5m, run \"<b>&\", att 1 }");
+    let stasis = Stasis::launch_in(folder);
+    // The service starts after Stasis, as it may at login.
+    wait_for("the first try", || {
+        stasis
+            .folder
+            .messages()
+            .contains("can't show a notification yet")
+    });
+    let notifications = Notifications::start(&bus);
+    let mistake = |title: &str, line: u32| {
+        let Notice::Shown {
+            title: shown,
+            text,
+            icon,
+            lasts,
+        } = notifications.next()
+        else {
+            panic!("closed too early");
+        };
+        assert_eq!((&*shown, &*icon, lasts), (title, "stasis", 0));
+        assert!(text.contains("att"), "{text}");
+        assert!(text.contains(&format!("stasis.kugi:{line}")), "{text}");
+        assert!(
+            !text.contains(['<', '>']) && text.lines().count() == 2,
+            "{text}"
+        );
+    };
+    mistake(
+        "Your config can't be used, so Stasis only locks the screen",
+        2,
+    );
+
+    stasis
+        .folder
+        .write_config("\nlock { at 5m, run \"x\", att 1 }");
+    assert!(!stasis.ask(&["reload"]).status.success());
+    let next = [notifications.next(), notifications.next()];
+    assert!(next.contains(&Notice::Closed(7)), "{next:?}");
+    let Some(Notice::Shown { title, text, .. }) = next
+        .iter()
+        .find(|notice| matches!(notice, Notice::Shown { .. }))
+    else {
+        panic!("{next:?}");
+    };
+    assert_eq!(title, "Not reloaded, so nothing changed");
+    assert!(text.contains("stasis.kugi:3"), "{text}");
+
+    stasis.folder.write_config("suspend { at 5m }");
+    stasis.tell(&["reload"]);
+    assert_eq!(notifications.next(), Notice::Closed(8));
+}
+
+#[test]
+fn only_a_pause_that_runs_out_says_so() {
+    let folder = Folder::new("pause-end");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let notifications = Notifications::start(&bus);
+    let config = "suspend { at 1h }\nnotifications { icon \"own\" }";
+    let off = "profile \"quiet\" { notifications { resume false } }";
+    let stasis = Stasis::start_in(folder, &format!("{config}\n{off}"));
+    stasis.tell(&["pause", "for", "1h"]);
+    stasis.tell(&["resume"]);
+    stasis.tell(&["profile", "quiet"]);
+    stasis.tell(&["pause", "for", "1s"]);
+    sleep(ms(1300));
+    assert!(notifications.is_quiet());
+
+    stasis.tell(&["profile", "none"]);
+    stasis.tell(&["pause", "for", "1s"]);
+    let over = Notice::Shown {
+        title: "The pause is over".into(),
+        text: String::new(),
+        icon: "own".into(),
+        lasts: 5000,
+    };
+    assert_eq!(notifications.next(), over);
 }

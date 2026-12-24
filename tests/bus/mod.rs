@@ -116,7 +116,8 @@ impl UPower {
 pub enum Notice {
     Shown {
         icon: String,
-        message: String,
+        title: String,
+        text: String,
         lasts: i32,
     },
     Closed(u32),
@@ -182,12 +183,14 @@ async fn serve_notifications(
         let body = message.body();
         match member.as_deref() {
             Some("Notify") => {
-                let (_, _, icon, message, _, _, hints, lasts): Request = body.deserialize()?;
-                assert!(hints.contains_key("transient"));
+                let (_, _, icon, title, text, _, hints, lasts): Request = body.deserialize()?;
+                // Only those that end by themselves are kept out of the history.
+                assert_eq!(hints["transient"], Variant::from(lasts > 0));
                 last += 1;
                 let _ = notices.send(Notice::Shown {
                     icon,
-                    message,
+                    title,
+                    text: text.into(),
                     lasts,
                 });
                 let _ = may_answer.wait_for(|now| *now).await;

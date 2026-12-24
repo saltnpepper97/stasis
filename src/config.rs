@@ -42,6 +42,7 @@ impl Config {
                 before: None,
                 after: None,
             },
+            notifications: Notifications::default(),
         };
         Self {
             main: Plan {
@@ -115,6 +116,7 @@ pub struct Settings {
     /// In file order.
     pub steps: Vec<StepConfig>,
     pub sleep: Sleep,
+    pub notifications: Notifications,
 }
 
 impl Settings {
@@ -123,6 +125,23 @@ impl Settings {
         let mut steps: Vec<_> = self.steps.iter().filter(|step| step.enabled).collect();
         steps.sort_by_key(|step| step.at);
         show_steps(steps.iter().map(|step| (step.name.as_str(), step.at)))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Notifications {
+    /// Whether to say when a timed pause ends.
+    pub resume: bool,
+    pub icon: String,
+}
+
+impl Default for Notifications {
+    fn default() -> Self {
+        Self {
+            resume: true,
+            icon: "stasis".into(),
+        }
     }
 }
 
@@ -167,6 +186,7 @@ struct Layer {
     suspend: Option<Block>,
     step: Vec<(String, Block)>,
     sleep: SleepBlock,
+    notifications: NotificationsBlock,
     /// Only in the file itself, as is `profile`.
     on_battery: Option<Box<Layer>>,
     profile: Vec<(String, Layer)>,
@@ -200,6 +220,13 @@ struct SleepBlock {
     lock_first: Option<bool>,
     before: Option<String>,
     after: Option<String>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct NotificationsBlock {
+    resume: Option<bool>,
+    icon: Option<String>,
 }
 
 /// A step as one layer has it, and where that is.
@@ -400,12 +427,14 @@ fn refuse(table: &Table, key: &str, message: &str) -> Result<(), kugi::Error> {
 struct Draft {
     steps: Vec<Written>,
     sleep: SleepBlock,
+    notifications: NotificationsBlock,
 }
 
 impl Draft {
     fn read(layer: Layer, table: &Table) -> Result<Self, kugi::Error> {
         Ok(Self {
             sleep: layer.sleep.clone(),
+            notifications: layer.notifications.clone(),
             steps: written(layer, table)?,
         })
     }
@@ -416,6 +445,9 @@ impl Draft {
         sleep.lock_first = later.sleep.lock_first.or(sleep.lock_first);
         sleep.before = later.sleep.before.or(sleep.before.take());
         sleep.after = later.sleep.after.or(sleep.after.take());
+        let (old, later_on) = (&mut self.notifications, later.notifications);
+        old.resume = later_on.resume.or(old.resume);
+        old.icon = later_on.icon.or(old.icon.take());
         for step in later.steps {
             match self.steps.iter_mut().find(|old| old.name == step.name) {
                 Some(old) => old.change(step),
@@ -426,12 +458,17 @@ impl Draft {
 
     fn finish(self) -> Result<Settings, kugi::Error> {
         let steps = self.steps.into_iter().map(Written::finish);
+        let usual = Notifications::default();
         Ok(Settings {
             steps: steps.collect::<Result<_, _>>()?,
             sleep: Sleep {
                 lock_first: self.sleep.lock_first.unwrap_or(true),
                 before: self.sleep.before,
                 after: self.sleep.after,
+            },
+            notifications: Notifications {
+                resume: self.notifications.resume.unwrap_or(usual.resume),
+                icon: self.notifications.icon.unwrap_or(usual.icon),
             },
         })
     }

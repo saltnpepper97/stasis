@@ -56,6 +56,8 @@ pub enum Action {
     Warn(StepName),
     /// It ran, or won't run after all.
     EndWarning(StepName),
+    /// Tell the user that a pause ran out.
+    ExplainPauseEnd,
     /// Tell the user that nothing confirmed the lock.
     ExplainUnconfirmedLock,
     RunBeforeSleep,
@@ -322,6 +324,7 @@ impl Manager {
         }
         if self.pause_end().is_some_and(|end| end <= now) {
             actions.extend(self.end_pause(now));
+            actions.push(Action::ExplainPauseEnd);
         }
         actions.extend(self.prepare_sleep(now));
         if self.next_step().is_some() {
@@ -387,8 +390,8 @@ fn resume(steps: Vec<StepName>) -> Vec<Action> {
 mod tests {
     use super::*;
     use Action::{
-        EndWarning, ExplainUnconfirmedLock, ExplainUnsureSleep, Resume, Run, RunAfterSleep,
-        RunBeforeSleep, Warn,
+        EndWarning, ExplainPauseEnd, ExplainUnconfirmedLock, ExplainUnsureSleep, Resume, Run,
+        RunAfterSleep, RunBeforeSleep, Warn,
     };
     use StepName::{Lock, ScreenOff, Suspend};
 
@@ -1026,7 +1029,10 @@ mod tests {
         let mut desk = spec_desk();
         let until = Some(desk.at(1000));
         desk.wait_until(100).send(Event::Paused { until });
-        assert_eq!(desk.wait_until(1299).done(), [(1240, Run(dim()))]);
+        assert_eq!(
+            desk.wait_until(1299).done(),
+            [(1000, ExplainPauseEnd), (1240, Run(dim()))]
+        );
         assert_eq!(desk.manager.pause(), None);
     }
 
@@ -1085,7 +1091,10 @@ mod tests {
         desk.send(Event::Paused { until });
         desk.hint(true).send(SLEEP);
         desk.wait_until(50).send(Event::Woke);
-        assert_eq!(desk.done(), [(0, ALLOW), (50, RunAfterSleep)]);
+        assert_eq!(
+            desk.done(),
+            [(0, ALLOW), (20, ExplainPauseEnd), (50, RunAfterSleep)]
+        );
         assert_eq!(desk.wait_until(110).done(), [(110, Run(ScreenOff))]);
     }
 

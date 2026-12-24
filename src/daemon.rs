@@ -9,7 +9,7 @@ use crate::commands::{Job, Runner, Work};
 use crate::config::{self, Config, Mode, NO_PROFILE, Power, Settings, StepConfig};
 use crate::first;
 use crate::manager::{Action, Event, Manager, SleepRules, State, Status};
-use crate::notify::{Notification, Notifier};
+use crate::notify::{Lasts, Notification, Notifier};
 use crate::protocol::{Info, Reply, Request};
 use crate::saved;
 use crate::socket::{self, Asked, OpenError};
@@ -22,10 +22,15 @@ use tokio::sync::{mpsc, watch};
 /// Long enough not to fire between keystrokes.
 const IDLE_SIGNAL: Duration = Duration::from_secs(5);
 
+/// How long the notification at the end of a pause shows.
+const PAUSE_END: Duration = Duration::from_secs(5);
+/// The name of the notification about a config mistake.
+const MISTAKE: &str = "config";
+
 #[tokio::main(flavor = "current_thread")]
 pub async fn start() -> Result<(), Box<dyn Error>> {
     let (_claim, listener) = open_socket()?;
-    let (config, config_error) = first_load();
+    let (config, problem) = first_load();
     // A profile that was forgotten shouldn't outlive a restart.
     let mode = Mode::default();
     let settings = config.settings(&mode);
@@ -43,7 +48,7 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
     let mut daemon = Daemon {
         shown: manager.status(),
         config,
-        config_error,
+        config_error: None,
         mode,
         manager,
         idle,
@@ -52,6 +57,10 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
         allow_sleep,
         states,
     };
+    if let Some(Problem { error, instead }) = problem {
+        daemon.show_mistake(&format!("Your config can't be used, so {instead}"), &error);
+        daemon.config_error = Some(error);
+    }
     daemon.publish();
     if let Some(listener) = listener {
         tokio::spawn(socket::serve(listener, asked, state));
@@ -59,9 +68,15 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
     daemon.run(events, power, requests).await
 }
 
+/// Why Stasis doesn't use the config in the file, and what it does instead.
+struct Problem {
+    error: String,
+    instead: &'static str,
+}
+
 /// Finds a config to start with, whatever state the file is in. With anything
 /// but the file, also says why.
-fn first_load() -> (Config, Option<String>) {
+fn first_load() -> (Config, Option<Problem>) {
     let mut error = match load() {
         Ok(config) => {
             saved::save(&config);
@@ -71,7 +86,8 @@ fn first_load() -> (Config, Option<String>) {
     };
     if let Some(config) = saved::load() {
         eprintln!("config: using the last one that worked, as this one can't be used\n{error}");
-        return (config, Some(error));
+        let instead = "Stasis uses the last one that worked";
+        return (config, Some(Problem { error, instead }));
     }
 
     let locker = first::locker();
@@ -93,16 +109,23 @@ fn first_load() -> (Config, Option<String>) {
         Ok(None) => {}
         Err(problem) => error = format!("{error}\nStasis couldn't write a first one: {problem}"),
     }
-    match locker {
-        Some(locker) => eprintln!(
-            "config: only locking the screen, with {locker}, as your config can't be used\n{error}"
-        ),
-        None => eprintln!(
-            "config: yours can't be used\n{error}\n{}",
-            first::no_locker()
-        ),
-    }
-    (first::config(locker), Some(error))
+    let instead = match locker {
+        Some(locker) => {
+            eprintln!(
+                "config: only locking the screen, with {locker}, as your config can't be used\n\
+                 {error}"
+            );
+            "Stasis only locks the screen"
+        }
+        None => {
+            eprintln!(
+                "config: yours can't be used\n{error}\n{}",
+                first::no_locker()
+            );
+            "the screen won't lock"
+        }
+    };
+    (first::config(locker), Some(Problem { error, instead }))
 }
 
 fn load() -> Result<Config, String> {
@@ -263,6 +286,7 @@ impl Daemon {
                     self.config_error = Some(error.clone());
                     self.publish();
                 }
+                self.show_mistake("Not reloaded, so nothing changed", &error);
                 let error = format!("not reloaded, so nothing changed\n{error}");
                 eprintln!("config: {error}");
                 return Reply::error(error);
@@ -278,6 +302,7 @@ impl Daemon {
         }
         saved::save(&new);
         self.config_error = None;
+        self.notifier.close(MISTAKE);
         self.change_settings(Some(new), mode);
         eprintln!("stasis: reloaded. Steps: {}", self.settings().order());
         Reply {
@@ -361,6 +386,24 @@ impl Daemon {
         Info::new(&self.manager, &self.mode, error, now, clock)
     }
 
+    /// Shows a config mistake until you close it or a reload works. Nobody reads
+    /// the log of a program that starts by itself.
+    fn show_mistake(&mut self, title: &str, error: &str) {
+        // The message and the place. The lines after those only line up in a
+        // terminal.
+        let lines = error.lines().take(2);
+        let lines: Vec<_> = lines
+            .map(|line| line.trim_start_matches([' ', '-', '>']))
+            .collect();
+        let notification = Notification {
+            title: title.into(),
+            body: lines.join("\n"),
+            icon: self.settings().notifications.icon.clone(),
+            lasts: Lasts::UntilClosed,
+        };
+        self.notifier.show(MISTAKE.into(), notification);
+    }
+
     fn carry_out(&mut self, actions: Vec<Action>) {
         let settings = self.config.settings(&self.mode);
         let step = |name: &StepName| settings.steps.iter().find(|step| step.name == *name);
@@ -390,15 +433,28 @@ impl Daemon {
                 }
                 Action::Warn(name) => {
                     if let Some(warn) = step(&name).and_then(|step| step.warn.as_ref()) {
+                        let icon = warn.icon.as_ref();
                         let notification = Notification {
-                            message: warn.message.clone(),
-                            icon: warn.icon.clone().unwrap_or_else(|| "stasis".into()),
-                            lasts: warn.before,
+                            title: warn.message.clone(),
+                            body: String::new(),
+                            icon: icon.unwrap_or(&settings.notifications.icon).clone(),
+                            lasts: Lasts::For(warn.before),
                         };
                         self.notifier.show(name.to_string(), notification);
                     }
                 }
                 Action::EndWarning(name) => self.notifier.close(&name.to_string()),
+                Action::ExplainPauseEnd => {
+                    if settings.notifications.resume {
+                        let notification = Notification {
+                            title: "The pause is over".into(),
+                            body: String::new(),
+                            icon: settings.notifications.icon.clone(),
+                            lasts: Lasts::For(PAUSE_END),
+                        };
+                        self.notifier.show("pause".into(), notification);
+                    }
+                }
                 Action::RunBeforeSleep => {
                     if let Some(command) = settings.sleep.before.clone() {
                         self.runner.start_before_sleep(Job {

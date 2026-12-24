@@ -113,6 +113,7 @@ lock { at 5m, run "c", resume "d", enabled false }
 suspend { at 6m }
 screen-off { at 5m, run "e" }
 sleep { lock-first false, before "f", after "g" }
+notifications { resume false, icon "j" }
 on-battery { lock { at 1m, enabled true } }
 profile "tv" { inherit false, sleep { before "h" } }
 "#;
