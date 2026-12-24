@@ -11,30 +11,17 @@ pub enum Source {
     /// The compositor stops the countdown by itself, and says nothing about the
     /// app that asked for it.
     Compositor,
-    /// It asked Stasis itself.
+    /// It asked Stasis itself, or the desktop.
     App,
     Logind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Blocks {
+    #[default]
     Everything,
     Suspend,
-}
-
-impl Source {
-    pub fn blocks(self) -> Blocks {
-        match self {
-            Self::Compositor | Self::App => Blocks::Everything,
-            Self::Logind => Blocks::Suspend,
-        }
-    }
-
-    /// Whether Stasis has to stop the clock for it.
-    pub fn stops_clock(self) -> bool {
-        self.blocks() == Blocks::Everything && self != Self::Compositor
-    }
 }
 
 /// A program that wants the computer to stay awake, as far as it is known.
@@ -42,15 +29,17 @@ impl Source {
 pub struct Holder {
     pub name: Option<String>,
     pub reason: Option<String>,
+    pub blocks: Blocks,
 }
 
 impl Holder {
     /// Programs can send any text. The start is enough to recognise it.
-    pub fn new(name: &str, reason: &str) -> Self {
+    pub fn new(name: &str, reason: &str, blocks: Blocks) -> Self {
         let text = |text: &str| (!text.is_empty()).then(|| text.chars().take(200).collect());
         Self {
             name: text(name),
             reason: text(reason),
+            blocks,
         }
     }
 }
@@ -61,6 +50,13 @@ pub struct Hold {
     pub holder: Holder,
     /// Since when Stasis knows of it.
     pub since: Instant,
+}
+
+impl Hold {
+    /// Whether Stasis has to stop the clock for it.
+    pub fn stops_clock(&self) -> bool {
+        self.holder.blocks == Blocks::Everything && self.source != Source::Compositor
+    }
 }
 
 /// Each source always sends its full list, so nothing can be left behind.

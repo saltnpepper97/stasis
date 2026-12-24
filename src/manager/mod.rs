@@ -162,11 +162,11 @@ impl Manager {
     }
 
     fn is_held(&self, blocks: Blocks) -> bool {
-        self.holds().any(|hold| hold.source.blocks() == blocks)
+        self.holds().any(|hold| hold.holder.blocks == blocks)
     }
 
     fn is_clock_held(&self) -> bool {
-        self.holds().any(|hold| hold.source.stops_clock())
+        self.holds().any(|hold| hold.stops_clock())
     }
 
     pub fn state(&self) -> State {
@@ -1549,6 +1549,7 @@ mod tests {
         let holder = |name: &&str| Holder {
             name: Some(name.to_string()),
             reason: None,
+            blocks: Blocks::Suspend,
         };
         Event::Holds {
             source: Source::Logind,

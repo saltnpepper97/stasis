@@ -14,7 +14,7 @@ use crate::protocol::{Info, Reply, Request};
 use crate::saved;
 use crate::socket::{self, Asked, OpenError};
 use crate::sources::wayland::{IdleWatch, When};
-use crate::sources::{inhibitors, logind, screensaver, upower};
+use crate::sources::{apps, inhibitors, logind, upower};
 use crate::step::{Step, StepName};
 use tokio::net::UnixListener;
 use tokio::signal::unix::{SignalKind, signal};
@@ -42,7 +42,7 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
     let (sender, events) = mpsc::unbounded_channel();
     let (allow_sleep, sleep_allowed) = mpsc::unbounded_channel();
     tokio::spawn(inhibitors::watch(sender.clone()));
-    tokio::spawn(screensaver::watch(sender.clone()));
+    tokio::spawn(apps::watch(sender.clone()));
     tokio::spawn(logind::watch(sender, sleep_allowed));
     let (sender, power) = mpsc::unbounded_channel();
     tokio::spawn(upower::watch(sender));

@@ -13,7 +13,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use bus::{App, Bus, Desktop, Logind, Notice, Notifications, Order, UPower};
+use bus::{App, Bus, Desktop, Logind, Notice, Notifications, Order, Portal, UPower};
 use compositor::Compositor;
 
 /// How long to wait for something that should happen right away. Only a slow
@@ -1448,4 +1448,66 @@ fn stasis_keeps_what_the_desktop_keeps() {
     assert!(blame().contains("  last, for"), "{}", blame());
     late.uninhibit(last).unwrap();
     wait_for("the end", || blame().starts_with("Nothing"));
+}
+
+#[test]
+fn stasis_hears_what_apps_ask_the_portal() {
+    const LOGOUT: u32 = 1;
+    const SUSPEND: u32 = 4;
+    const IDLE: u32 = 8;
+    let folder = Folder::new("portal");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let portal = Portal::start(&bus);
+    let stasis = Stasis::start_in(folder, r#"suspend { at 1h, run "true" }"#);
+    let app = App::start(&bus);
+    let blame = || stasis.tell(&["blame"]);
+    let mut asked = Vec::new();
+    wait_for("Stasis to listen", || {
+        asked.push(app.inhibit_portal(IDLE, "Playing"));
+        blame().contains("(Playing), for")
+    });
+    // It has no name, so this is the one of its program.
+    let program = std::fs::read_to_string("/proc/self/comm").unwrap();
+    let named = format!("  {} (Playing), for", program.trim_end());
+    wait_for("the name", || blame().contains(&named));
+
+    app.inhibit_portal(LOGOUT, "Saving");
+    let download = app.inhibit_portal(SUSPEND, "Downloading");
+    wait_for("the download", || blame().contains("(Downloading)"));
+    assert!(!blame().contains("Saving"), "{}", blame());
+    assert!(stasis.tell(&["info"]).starts_with("Kept awake by"));
+    // Only the last is sure to be known. Only the app itself can end it.
+    let film = asked.pop().unwrap();
+    App::start(&bus).close_portal(&film);
+    for path in &asked {
+        app.close_portal(path);
+    }
+    wait_for("the others to end", || {
+        blame().matches("Playing").count() == 1
+    });
+    app.close_portal(&film);
+    wait_for("the end of the film", || !blame().contains("Playing"));
+    let left = blame();
+    assert!(
+        left.contains("(Downloading)") && left.contains("suspend only"),
+        "{left}"
+    );
+    assert!(stasis.tell(&["info"]).contains("Suspend waits for"));
+
+    app.close_portal(&download);
+    wait_for("the end", || blame().starts_with("Nothing"));
+    // However many wait with suspend, a film still counts.
+    let many = App::start(&bus);
+    for _ in 0..120 {
+        many.inhibit_portal(SUSPEND, "Many");
+    }
+    many.inhibit_portal(IDLE, "Film");
+    wait_for("the film", || blame().contains("Film"));
+    drop(many);
+    wait_for("the app to leave", || blame().starts_with("Nothing"));
+
+    app.inhibit_portal(IDLE, "Again");
+    wait_for("the hold", || blame().contains("Again"));
+    drop(portal);
+    wait_for("the end of the portal", || blame().starts_with("Nothing"));
 }

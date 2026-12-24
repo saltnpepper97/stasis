@@ -392,6 +392,43 @@ impl Desktop {
     }
 }
 
+/// A desktop portal. It stops once dropped.
+pub struct Portal {
+    _stops: UnboundedSender<()>,
+}
+
+const PORTAL: &str = "org.freedesktop.portal.Desktop";
+
+impl Portal {
+    pub fn start(bus: &Bus) -> Self {
+        let (stops, mut stopped) = unbounded_channel::<()>();
+        bus.serve(PORTAL, |bus, mut messages| async move {
+            let mut last = 0;
+            loop {
+                let message = tokio::select! {
+                    message = poll_fn(|cx| Pin::new(&mut messages).poll_next(cx)) => message,
+                    _ = stopped.recv() => return Ok(()),
+                };
+                let Some(message) = message.transpose()? else {
+                    return Ok(());
+                };
+                let header = message.header();
+                match header.member().map(|member| member.as_str()) {
+                    Some("Inhibit") => {
+                        last += 1;
+                        let path = format!("/org/freedesktop/portal/desktop/request/1_5/{last}");
+                        let path = zbus::OwnedObjectPath::try_from(path).unwrap();
+                        bus.reply(&header, &path).await?;
+                    }
+                    Some("Close") => bus.reply(&header, &()).await?,
+                    _ => {}
+                }
+            }
+        });
+        Self { _stops: stops }
+    }
+}
+
 /// An app that asks for the computer to stay awake. It leaves once dropped.
 pub struct App {
     bus: Connection,
@@ -463,6 +500,28 @@ impl App {
         let call = self
             .bus
             .call_method(bus, "/org/freedesktop/DBus", bus, "RequestName", replace);
+        self.runtime.block_on(call).unwrap();
+    }
+
+    /// Returns the path to end it with.
+    pub fn inhibit_portal(&self, what: u32, reason: &str) -> String {
+        let options = HashMap::from([("reason", Variant::from(reason))]);
+        let body = &("", what, options);
+        let path = "/org/freedesktop/portal/desktop";
+        let interface = Some("org.freedesktop.portal.Inhibit");
+        let call = self
+            .bus
+            .call_method(Some(PORTAL), path, interface, "Inhibit", body);
+        let reply = self.runtime.block_on(call).unwrap();
+        let path: zbus::OwnedObjectPath = reply.body().deserialize().unwrap();
+        path.to_string()
+    }
+
+    pub fn close_portal(&self, path: &str) {
+        let interface = Some("org.freedesktop.portal.Request");
+        let call = self
+            .bus
+            .call_method(Some(PORTAL), path, interface, "Close", &());
         self.runtime.block_on(call).unwrap();
     }
 
