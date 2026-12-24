@@ -3,9 +3,12 @@
 use std::io::Write;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::config::{self, Config};
 use crate::manager::State;
 use crate::protocol::{Info, Request, ms};
 use crate::socket;
+use crate::step::StepName;
+use crate::text::{show_steps, show_time};
 
 pub const HELP: &str = "\
 Usage:
@@ -16,6 +19,8 @@ Usage:
   stasis toggle           Pause, or end a pause
   stasis run <step>       Run a step now, such as lock or dim
   stasis watch            Print a line of JSON on every change
+  stasis reload           Use the config as it is now
+  stasis check [file]     Look for mistakes in a config without using it
   stasis stop             Stop Stasis";
 
 const PAUSED: &str = "Paused until you run: stasis resume";
@@ -30,6 +35,8 @@ pub enum Command {
     Toggle,
     Run { step: String },
     Watch,
+    Reload,
+    Check { file: Option<String> },
     Stop,
 }
 
@@ -53,6 +60,11 @@ pub fn parse(args: &[&str]) -> Result<Command, String> {
             step: (*step).into(),
         }),
         ["watch"] => Ok(Command::Watch),
+        ["reload"] => Ok(Command::Reload),
+        ["check"] => Ok(Command::Check { file: None }),
+        ["check", file] => Ok(Command::Check {
+            file: Some((*file).into()),
+        }),
         ["stop"] => Ok(Command::Stop),
         _ => Err(format!("unknown command \"{}\"\n\n{HELP}", args.join(" "))),
     }
@@ -80,7 +92,7 @@ fn parse_time(text: &str) -> Option<Duration> {
 /// What to ask Stasis, if the command needs it.
 fn request(command: &Command) -> Option<Request> {
     match command {
-        Command::Start | Command::Help => None,
+        Command::Start | Command::Help | Command::Check { .. } => None,
         Command::Info { .. } => Some(Request::Info {}),
         Command::Pause { time } => Some(Request::Pause {
             for_ms: time.map(ms),
@@ -89,6 +101,7 @@ fn request(command: &Command) -> Option<Request> {
         Command::Toggle => Some(Request::Toggle {}),
         Command::Run { step } => Some(Request::Run { step: step.clone() }),
         Command::Watch => Some(Request::Subscribe {}),
+        Command::Reload => Some(Request::Reload {}),
         Command::Stop => Some(Request::Stop {}),
     }
 }
@@ -99,6 +112,34 @@ pub fn watch() -> Result<(), String> {
         // An error means that nobody reads this any more.
         writeln!(std::io::stdout(), "{line}").is_ok()
     })
+}
+
+/// Looks for mistakes in a config, or in the usual one. Returns what to print.
+pub fn check(file: Option<&str>) -> Result<String, String> {
+    let path = match file {
+        Some(file) => file.to_owned(),
+        None => config::find()?,
+    };
+    let config = config::load(&path).map_err(|error| error.to_string())?;
+    let summary = summary(&config);
+    Ok(if config.warnings.is_empty() {
+        format!("No mistakes found in {path}\n{summary}")
+    } else {
+        let warnings = config.warnings.join("\n\n");
+        format!("{warnings}\n\n{path} can be used, but look at the above\n{summary}")
+    })
+}
+
+fn summary(config: &Config) -> String {
+    let has_lock = config.steps.iter().any(|step| step.name == StepName::Lock);
+    let lock = if !has_lock {
+        "Lock: never, as there is no lock step"
+    } else if config.sleep.lock_first {
+        "Lock: at its time and before sleep"
+    } else {
+        "Lock: at its time, but not before sleep"
+    };
+    format!("Steps: {}\n{lock}", config.order())
 }
 
 /// Asks the running Stasis, and returns what to print.
@@ -117,17 +158,29 @@ pub fn ask(command: &Command) -> Result<String, String> {
                 describe(&info, ms(now.unwrap_or_default()))
             }
         }
-        Command::Pause { time: Some(time) } => format!("Paused for {}", show_time(ms(*time))),
+        Command::Pause { time: Some(time) } => format!("Paused for {}", show_time(*time)),
         Command::Pause { time: None } => PAUSED.into(),
         Command::Toggle if reply.paused == Some(true) => PAUSED.into(),
         Command::Run { step } => format!("Running {step}"),
+        Command::Reload => {
+            let info = reply.info.ok_or("the answer from Stasis has no state")?;
+            let mut lines = reply.warnings;
+            lines.push(format!("Reloaded. {}", steps_line(&info)));
+            lines.join("\n\n")
+        }
         Command::Stop => "Stopped".into(),
         _ => "Not paused".into(),
     })
 }
 
+fn steps_line(info: &Info) -> String {
+    let steps = info.steps.iter();
+    let steps = steps.map(|step| (step.step.as_str(), Duration::from_millis(step.after_ms)));
+    format!("Steps: {}", show_steps(steps))
+}
+
 fn describe(info: &Info, now_ms: u64) -> String {
-    let left = |at_ms: u64| show_time(at_ms.saturating_sub(now_ms));
+    let left = |at_ms: u64| show_time(Duration::from_millis(at_ms.saturating_sub(now_ms)));
     let next = info
         .next
         .as_ref()
@@ -147,31 +200,8 @@ fn describe(info: &Info, now_ms: u64) -> String {
     if info.state == State::Locked && info.holds.iter().any(|hold| hold.kind == "pause") {
         lines.push(pause);
     }
-    let steps: Vec<_> = info
-        .steps
-        .iter()
-        .map(|step| format!("{} at {}", step.step, show_time(step.after_ms)))
-        .collect();
-    lines.push(if steps.is_empty() {
-        "Steps: none".into()
-    } else {
-        format!("Steps: {}", steps.join(" → "))
-    });
+    lines.push(steps_line(info));
     lines.join("\n")
-}
-
-/// Shows the two largest units, such as `3m 20s`. Rounds up, so a step that is
-/// still to come is never 0 seconds away.
-fn show_time(ms: u64) -> String {
-    let seconds = ms.div_ceil(1000);
-    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-    match (h, m, s) {
-        (0, 0, s) => format!("{s}s"),
-        (0, m, 0) => format!("{m}m"),
-        (0, m, s) => format!("{m}m {s}s"),
-        (h, 0, _) => format!("{h}h"),
-        (h, m, _) => format!("{h}h {m}m"),
-    }
 }
 
 #[cfg(test)]
@@ -200,6 +230,14 @@ mod tests {
                 },
             ),
             (&["watch"], Command::Watch),
+            (&["reload"], Command::Reload),
+            (&["check"], Command::Check { file: None }),
+            (
+                &["check", "a.kugi"],
+                Command::Check {
+                    file: Some("a.kugi".into()),
+                },
+            ),
             (&["stop"], Command::Stop),
         ] {
             assert_eq!(parse(args), Ok(command));
@@ -279,5 +317,34 @@ mod tests {
             shown(&info),
             format!("Locked\nPaused for another 10s\n{steps}")
         );
+    }
+
+    #[test]
+    fn a_check_says_when_the_screen_locks() {
+        let config = |lock, lock_first| Config {
+            steps: vec![config::StepConfig {
+                name: if lock {
+                    StepName::Lock
+                } else {
+                    StepName::Suspend
+                },
+                at: Duration::from_secs(300),
+                run: None,
+                resume: None,
+            }],
+            sleep: config::Sleep {
+                lock_first,
+                ..Default::default()
+            },
+            warnings: Vec::new(),
+        };
+        for (lock, lock_first, says) in [
+            (true, true, "and before sleep"),
+            (true, false, "but not before sleep"),
+            (false, true, "never"),
+        ] {
+            let summary = summary(&config(lock, lock_first));
+            assert!(summary.contains(says), "{summary}");
+        }
     }
 }

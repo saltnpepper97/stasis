@@ -237,6 +237,18 @@ impl Manager {
         resume(self.clock.restart(self.lock.is_locked(), now))
     }
 
+    /// Follows a new config from now on. The actions still belong to the old
+    /// one. A pause, a lock and a coming sleep stay as they are.
+    pub fn reconfigure(
+        &mut self,
+        steps: Vec<Step>,
+        sleep_rules: SleepRules,
+        now: Instant,
+    ) -> Vec<Action> {
+        self.sleep_rules = sleep_rules;
+        resume(self.clock.replace(steps, self.lock.is_locked(), now))
+    }
+
     /// Takes a coming sleep as far as it can go now.
     fn prepare_sleep(&mut self, now: Instant) -> Vec<Action> {
         let mut actions = Vec::new();
@@ -1131,5 +1143,102 @@ mod tests {
             [(0, Run(ScreenOff)), (60, Run(ScreenOff))]
         );
         assert_eq!(desk.input().done(), [(90, Resume(ScreenOff))]);
+    }
+
+    impl Desk {
+        fn reload(&mut self, steps: &[(StepName, u64)]) {
+            self.reload_with(steps, true, false);
+        }
+
+        fn reload_with(&mut self, steps: &[(StepName, u64)], lock_first: bool, before: bool) {
+            let steps = steps.iter().map(|(name, at)| Step {
+                name: name.clone(),
+                at: Duration::from_secs(*at),
+            });
+            let rules = SleepRules { lock_first, before };
+            let actions = self
+                .manager
+                .reconfigure(steps.collect(), rules, self.at(self.now));
+            self.done
+                .extend(actions.into_iter().map(|action| (self.now, action)));
+        }
+
+        /// The new idle signal, which counts from the reload.
+        fn idle_from(&mut self, second: u64) {
+            let last_input = self.at(second);
+            self.send(Event::Idle { last_input });
+        }
+    }
+
+    #[test]
+    fn new_steps_start_a_full_countdown_after_the_old_ones_resume() {
+        let mut desk = spec_desk();
+        desk.wait_until(250).done();
+        desk.reload(&[(ScreenOff, 60)]);
+        assert_eq!(desk.done(), [(250, Resume(dim()))]);
+        assert_eq!(desk.manager.state(), State::Awake);
+
+        // A signal from before the reload that was still on its way.
+        desk.idle_from(0);
+        desk.wait_until(255).idle_from(250);
+        assert_eq!(desk.wait_until(400).done(), [(310, Run(ScreenOff))]);
+    }
+
+    #[test]
+    fn new_steps_on_the_lock_screen_keep_the_lock() {
+        let mut desk = spec_desk();
+        desk.wait_until(400).done();
+        desk.reload(&[(Lock, 100), (ScreenOff, 130)]);
+        assert_eq!(
+            desk.done(),
+            [(400, Resume(ScreenOff)), (400, Resume(dim()))]
+        );
+        assert_eq!(desk.manager.state(), State::Locked);
+        desk.wait_until(405).idle_from(400);
+        assert_eq!(desk.wait_until(440).done(), [(430, Run(ScreenOff))]);
+        // The lock from before the reload still gets its resume.
+        assert_eq!(
+            desk.lock_exits(true).done(),
+            [(440, Resume(ScreenOff)), (440, Resume(Lock))]
+        );
+    }
+
+    #[test]
+    fn a_reload_during_a_pause_keeps_the_pause() {
+        let mut desk = spec_desk();
+        desk.send(Event::Paused { until: None });
+        desk.reload(&[(ScreenOff, 60)]);
+        desk.idle_from(0);
+        assert_eq!(desk.wait_until(500).done(), []);
+        desk.send(Event::Unpaused);
+        assert_eq!(desk.wait_until(560).done(), [(560, Run(ScreenOff))]);
+    }
+
+    #[test]
+    fn a_reload_on_the_way_into_sleep_does_not_stop_it() {
+        let mut desk = spec_desk();
+        desk.wait_until(100).send(SLEEP);
+        desk.reload(&[(Lock, 60)]);
+        assert_eq!(
+            desk.wait_until(110).done(),
+            [(100, Run(Lock)), (101, ALLOW)]
+        );
+    }
+
+    #[test]
+    fn a_reload_brings_the_new_sleep_rules() {
+        let mut desk = Desk::with_sleep(&[(Lock, 300)], false, false);
+        desk.reload_with(&[(Lock, 300)], true, true);
+        desk.send(SLEEP);
+        desk.send(Event::BeforeSleepExited);
+        assert_eq!(desk.done(), [(0, RunBeforeSleep), (0, Run(Lock))]);
+    }
+
+    #[test]
+    fn a_reload_does_not_make_up_a_lock_that_ran() {
+        let mut desk = spec_desk();
+        desk.wait_until(100).hint(true);
+        desk.reload(&[(Lock, 60)]);
+        assert_eq!(desk.hint(false).done(), []);
     }
 }

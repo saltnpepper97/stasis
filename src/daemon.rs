@@ -22,36 +22,42 @@ const IDLE_SIGNAL: Duration = Duration::from_secs(5);
 #[tokio::main(flavor = "current_thread")]
 pub async fn start() -> Result<(), Box<dyn Error>> {
     let (_claim, listener) = open_socket()?;
-    let path = config::path()?;
-    if !path.exists() {
-        return Err(format!(
-            "there is no config at {}. Copy examples/stasis.kugi there to start",
-            path.display()
-        )
-        .into());
+    let config = load()?;
+    let manager = Manager::new(steps(&config), sleep_rules(&config));
+    let idle = IdleWatch::connect(signal_after(&manager))?;
+    eprintln!("stasis: ready. Steps: {}", config.order());
+    run(config, manager, idle, listener).await
+}
+
+fn load() -> Result<Config, String> {
+    let config = config::load(&config::find()?).map_err(|error| error.to_string())?;
+    for warning in &config.warnings {
+        eprintln!("config: {warning}");
     }
-    let config = config::load(path.to_str().ok_or("the config path isn't valid UTF-8")?)?;
-    let manager = Manager::new(
-        config
-            .steps
-            .iter()
-            .map(|step| Step {
-                name: step.name.clone(),
-                at: step.at,
-            })
-            .collect(),
-        SleepRules {
-            lock_first: config.sleep.lock_first,
-            before: config.sleep.before.is_some(),
-        },
-    );
-    // A step sooner than the usual signal needs the signal sooner too.
-    let signal_after = manager
-        .shortest_wait()
-        .map_or(IDLE_SIGNAL, |wait| wait.min(IDLE_SIGNAL));
-    let idle = IdleWatch::connect(signal_after)?;
-    eprintln!("stasis: ready, {} steps", config.steps.len());
-    run(&config, manager, idle, listener).await
+    Ok(config)
+}
+
+fn steps(config: &Config) -> Vec<Step> {
+    let steps = config.steps.iter();
+    steps
+        .map(|step| Step {
+            name: step.name.clone(),
+            at: step.at,
+        })
+        .collect()
+}
+
+fn sleep_rules(config: &Config) -> SleepRules {
+    SleepRules {
+        lock_first: config.sleep.lock_first,
+        before: config.sleep.before.is_some(),
+    }
+}
+
+/// A step sooner than the usual signal needs the signal sooner too.
+fn signal_after(manager: &Manager) -> Duration {
+    let shortest = manager.shortest_wait();
+    shortest.map_or(IDLE_SIGNAL, |wait| wait.min(IDLE_SIGNAL))
 }
 
 /// Makes sure this is the only Stasis, and opens the socket. Stasis works
@@ -81,7 +87,7 @@ fn open_socket() -> Result<(Option<File>, Option<UnixListener>), &'static str> {
 }
 
 async fn run(
-    config: &Config,
+    mut config: Config,
     mut manager: Manager,
     mut idle: IdleWatch,
     listener: Option<UnixListener>,
@@ -107,6 +113,16 @@ async fn run(
                     eprintln!("stasis: stopped by a command");
                     return Ok(());
                 }
+                if request == (Request::Reload {}) {
+                    let answer =
+                        reload(&mut config, &mut manager, &mut idle, &mut runner, &allow_sleep);
+                    if answer.ok {
+                        shown = manager.status();
+                        states.send_replace(state_line(&manager));
+                    }
+                    let _ = reply.send(answer);
+                    continue;
+                }
                 let (event, answer) = answer(request, &manager, Instant::now());
                 // An error means that the other program left.
                 let _ = reply.send(answer);
@@ -126,12 +142,41 @@ async fn run(
             Some(event) => manager.handle(event, now),
             None => manager.wake(now),
         };
-        carry_out(config, &mut runner, &allow_sleep, actions);
+        carry_out(&config, &mut runner, &allow_sleep, actions);
         let status = manager.status();
         if status != shown || woke {
             shown = status;
             states.send_replace(state_line(&manager));
         }
+    }
+}
+
+/// Starts to use the config as it is now. With a mistake in it, nothing changes.
+fn reload(
+    config: &mut Config,
+    manager: &mut Manager,
+    idle: &mut IdleWatch,
+    runner: &mut Runner,
+    allow_sleep: &mpsc::UnboundedSender<u32>,
+) -> Reply {
+    let new = match load() {
+        Ok(new) => new,
+        Err(error) => {
+            let error = format!("not reloaded, so nothing changed\n{error}");
+            eprintln!("config: {error}");
+            return Reply::error(error);
+        }
+    };
+    let now = Instant::now();
+    let actions = manager.reconfigure(steps(&new), sleep_rules(&new), now);
+    // Whatever the old config started is undone by its own commands.
+    carry_out(config, runner, allow_sleep, actions);
+    *config = new;
+    idle.change(signal_after(manager));
+    eprintln!("stasis: reloaded. Steps: {}", config.order());
+    Reply {
+        warnings: config.warnings.clone(),
+        ..Reply::info(Info::new(manager, now, SystemTime::now()))
     }
 }
 
@@ -174,7 +219,7 @@ fn answer(request: Request, manager: &Manager, now: Instant) -> (Option<Event>, 
             ),
         },
         // The socket and the main loop take care of these.
-        Request::Subscribe {} | Request::Stop {} => (None, Reply::done()),
+        Request::Subscribe {} | Request::Reload {} | Request::Stop {} => (None, Reply::done()),
     }
 }
 
