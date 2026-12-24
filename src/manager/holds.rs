@@ -5,7 +5,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 /// Where Stasis heard about it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Source {
     /// The compositor stops the countdown by itself, and says nothing about the
@@ -56,4 +56,6 @@ pub fn replace(holds: &mut Vec<Hold>, source: Source, holders: Vec<Holder>, now:
             since: now,
         })
     }));
+    // The same list again must not look like news.
+    holds.sort_by_key(|hold| hold.source);
 }

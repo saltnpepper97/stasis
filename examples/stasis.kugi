@@ -57,6 +57,17 @@ sleep {
 }
 
 
+// What keeps your computer awake
+//
+// To see what does so right now, run: stasis blame
+
+keep-awake {
+  // Apps can ask for it, as many video players do. With false, they are ignored.
+  // Programs that ask logind only hold off suspend, so the screen still locks.
+  inhibitors true
+}
+
+
 // On battery
 //
 // Only what differs from the settings above.

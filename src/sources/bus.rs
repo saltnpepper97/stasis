@@ -2,8 +2,10 @@
 
 use std::future::{pending, poll_fn};
 use std::pin::Pin;
+use std::time::Duration;
 
 use futures_core::Stream;
+use tokio::time::{Instant, sleep_until};
 use zbus::message::Type;
 use zbus::{Connection, MatchRule, Message, MessageStream, OwnedVariant};
 
@@ -49,6 +51,17 @@ pub async fn next(signals: &mut MessageStream) -> zbus::Result<Message> {
         .unwrap_or_else(|| Err(zbus::Error::Failure("the bus went away".into())))
 }
 
+/// How long to wait for an answer before that counts as trouble.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+pub enum Heard<T> {
+    Answer(T),
+    /// There is no answer, or not yet. A late one still comes.
+    Trouble(zbus::Error),
+    /// The service stopped.
+    Gone,
+}
+
 /// Asks a service something, and again whenever its properties change or it
 /// starts, until the bus is out of reach.
 pub async fn follow<T, F: Future<Output = zbus::Result<T>>>(
@@ -56,7 +69,7 @@ pub async fn follow<T, F: Future<Output = zbus::Result<T>>>(
     service: &'static str,
     path: &'static str,
     ask: impl Fn() -> F,
-    mut hear: impl FnMut(zbus::Result<T>),
+    mut hear: impl FnMut(Heard<T>),
 ) -> zbus::Result<()> {
     // Listening comes first, so a change in between isn't missed.
     let mut owners = owners(bus, service).await?;
@@ -71,10 +84,12 @@ pub async fn follow<T, F: Future<Output = zbus::Result<T>>>(
 
     let mut question = None;
     let mut again = true;
+    let mut patience = None;
     loop {
         if again && question.is_none() {
             question = Some(Box::pin(ask()));
             again = false;
+            patience = Some(Instant::now() + PATIENCE);
         }
         let answer = async {
             match &mut question {
@@ -86,8 +101,12 @@ pub async fn follow<T, F: Future<Output = zbus::Result<T>>>(
         // reading when too many are left, and then the answer can't come.
         tokio::select! {
             answer = answer => {
-                question = None;
-                hear(answer);
+                (question, patience) = (None, None);
+                hear(answer.map_or_else(Heard::Trouble, Heard::Answer));
+            }
+            () = until(patience) => {
+                patience = None;
+                hear(Heard::Trouble(zbus::Error::Failure("no answer".into())));
             }
             // Any program can send a signal straight to this one, so a signal
             // is only a reason to ask the service itself.
@@ -97,8 +116,19 @@ pub async fn follow<T, F: Future<Output = zbus::Result<T>>>(
             }
             // Asking while it is gone would start it each time it stops.
             change = next(&mut owners) => {
-                again |= !new_owner(&change?)?.is_empty();
+                if new_owner(&change?)?.is_empty() {
+                    hear(Heard::Gone);
+                } else {
+                    again = true;
+                }
             }
         }
+    }
+}
+
+async fn until(time: Option<Instant>) {
+    match time {
+        Some(time) => sleep_until(time).await,
+        None => pending().await,
     }
 }

@@ -43,6 +43,8 @@ pub struct IdleWatch {
     /// The same but only for input, to notice when an app makes the difference.
     /// Needs version 2 of the protocol.
     input: Option<ExtIdleNotificationV1>,
+    /// Whether apps can keep the computer awake.
+    inhibitors: bool,
     queue: EventQueue<State>,
     state: State,
     fd: AsyncFd<OwnedFd>,
@@ -107,6 +109,7 @@ impl IdleWatch {
             seat,
             usual,
             input,
+            inhibitors: when.inhibitors,
             fd,
             queue,
             state: State::default(),
@@ -124,6 +127,7 @@ impl IdleWatch {
         self.state.events.clear();
         self.state.usual_idle = false;
         self.state.input_idle = false;
+        self.inhibitors = when.inhibitors;
         let handle = self.queue.handle();
         (self.usual, self.input) = timers(&self.notifier, &self.seat, &handle, when);
     }
@@ -135,7 +139,13 @@ impl IdleWatch {
             after: SOON,
             signal: Signal::Once,
         };
-        want(&self.notifier, &self.seat, &self.queue.handle(), wanted);
+        // An app that doesn't count must not look like input either.
+        let ask = if self.inhibitors || !can_ignore(&self.notifier) {
+            want
+        } else {
+            want_input
+        };
+        ask(&self.notifier, &self.seat, &self.queue.handle(), wanted);
     }
 
     /// Waits for the next event. Safe to cancel: no event is lost.
@@ -162,6 +172,11 @@ impl IdleWatch {
     }
 }
 
+/// Whether the compositor can tell input from what apps ask for.
+fn can_ignore(notifier: &ExtIdleNotifierV1) -> bool {
+    notifier.version() >= 2
+}
+
 /// The usual timer, and the one to compare it with if that makes sense.
 fn timers(
     notifier: &ExtIdleNotifierV1,
@@ -169,7 +184,7 @@ fn timers(
     handle: &QueueHandle<State>,
     When { after, inhibitors }: When,
 ) -> (ExtIdleNotificationV1, Option<ExtIdleNotificationV1>) {
-    let can_ignore = notifier.version() >= 2;
+    let can_ignore = can_ignore(notifier);
     if !inhibitors && !can_ignore {
         log!(
             "wayland: this compositor always lets apps keep the computer awake, whatever \

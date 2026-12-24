@@ -3,7 +3,7 @@
 use tokio::sync::mpsc::UnboundedSender;
 use zbus::Connection;
 
-use super::bus;
+use super::bus::{self, Heard};
 use super::logind::{LOGIND, LOGIND_PATH, MANAGER};
 use crate::manager::{Event, Holder, Source};
 
@@ -32,15 +32,21 @@ async fn listen(send: &impl Fn(Vec<Holder>)) -> zbus::Result<()> {
     let bus = Connection::system().await?;
     let mut reachable = true;
     let list = || list(bus.clone());
-    bus::follow(&bus, LOGIND, LOGIND_PATH, list, |answer| {
-        if let Err(error) = &answer
-            && reachable
-        {
-            log!("logind: couldn't ask which programs want to hold off suspend: {error}");
-        }
-        reachable = answer.is_ok();
-        // One that nobody can take back must not keep the computer awake.
-        send(answer.unwrap_or_default());
+    bus::follow(&bus, LOGIND, LOGIND_PATH, list, |heard| {
+        // What nobody can take back must not keep the computer awake.
+        send(match heard {
+            Heard::Answer(holders) => {
+                reachable = true;
+                holders
+            }
+            Heard::Trouble(error) => {
+                if std::mem::take(&mut reachable) {
+                    log!("logind: couldn't ask which programs want to hold off suspend: {error}");
+                }
+                Vec::new()
+            }
+            Heard::Gone => Vec::new(),
+        });
     })
     .await
 }
@@ -57,7 +63,8 @@ async fn list(bus: Connection) -> zbus::Result<Vec<Holder>> {
 /// Only what blocks idle matters here. logind itself refuses to suspend while
 /// something blocks sleep.
 fn holder((what, who, why, mode, _, _): Inhibitor) -> Option<Holder> {
-    let blocks_idle = what.split(':').any(|what| what == "idle") && mode.starts_with("block");
+    let blocks_idle =
+        what.split(':').any(|what| what == "idle") && matches!(&*mode, "block" | "block-weak");
     let text = |text: String| (!text.is_empty()).then_some(text);
     blocks_idle.then(|| Holder {
         name: text(who),
@@ -82,6 +89,7 @@ mod tests {
         assert_eq!(named("idle", "block"), app);
         assert_eq!(named("sleep:idle", "block-weak"), app);
         assert_eq!(named("idle", "delay"), None);
+        assert_eq!(named("idle", "blocked"), None);
         assert_eq!(named("sleep", "block"), None);
         assert_eq!(named("handle-lid-switch", "block"), None);
     }

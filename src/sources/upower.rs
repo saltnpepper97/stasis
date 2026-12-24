@@ -3,7 +3,7 @@
 use tokio::sync::mpsc::UnboundedSender;
 use zbus::Connection;
 
-use super::bus;
+use super::bus::{self, Heard};
 use crate::config::Power;
 
 const UPOWER: &str = "org.freedesktop.UPower";
@@ -24,23 +24,24 @@ async fn listen(power: &UnboundedSender<Power>) -> zbus::Result<()> {
     let bus = Connection::system().await?;
     let (mut last, mut reachable) = (None, true);
     let read = || read(bus.clone());
-    bus::follow(&bus, UPOWER, UPOWER_PATH, read, |answer| {
-        if let Err(error) = &answer
-            && reachable
-        {
-            log!(
-                "power: couldn't ask UPower, so Stasis may not notice when you plug in or \
-                 unplug: {error}"
-            );
+    bus::follow(&bus, UPOWER, UPOWER_PATH, read, |heard| match heard {
+        Heard::Answer(now) => {
+            reachable = true;
+            if last != Some(now) {
+                last = Some(now);
+                // The receiver is only gone when Stasis stops.
+                let _ = power.send(now);
+            }
         }
-        reachable = answer.is_ok();
-        if let Ok(now) = answer
-            && last != Some(now)
-        {
-            last = Some(now);
-            // The receiver is only gone when Stasis stops.
-            let _ = power.send(now);
+        Heard::Trouble(error) => {
+            if std::mem::take(&mut reachable) {
+                log!(
+                    "power: couldn't ask UPower, so Stasis may not notice when you plug in or \
+                     unplug: {error}"
+                );
+            }
         }
+        Heard::Gone => {}
     })
     .await
 }

@@ -1653,7 +1653,9 @@ mod tests {
         desk.wait_until(20).send(app(vec![Holder::default()]));
         let holds = desk.manager.status().holds;
         let since: Vec<_> = holds.iter().map(|hold| hold.since).collect();
-        assert_eq!(since, [desk.at(0), desk.at(10)]);
+        assert_eq!(since, [desk.at(10), desk.at(0)]);
+        desk.send(requests(&["render"]));
+        assert_eq!(desk.manager.status().holds, holds, "nothing is new");
         desk.send(app(Vec::new()));
         assert_eq!(desk.manager.state(), State::Awake);
         assert_eq!(desk.manager.status().holds.len(), 1);

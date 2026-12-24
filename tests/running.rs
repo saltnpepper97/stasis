@@ -1197,3 +1197,45 @@ profile "now" { keep-awake { inhibitors false } }
     stasis.tell(&["profile", "now"]);
     stasis.wait_for_log(&["dim", "suspend", "dim", "suspend"]);
 }
+
+#[test]
+fn an_ignored_app_cannot_stop_steps_after_one_run_by_hand() {
+    let stasis = Stasis::start(
+        "ignored-hand",
+        r#"
+step "now" { at 1h, run "true" }
+step "first" { at 1500ms, run "echo first >> $LOG" }
+step "late" { at 2500ms, run "echo late >> $LOG" }
+keep-awake { inhibitors false }
+"#,
+    );
+    stasis.tell(&["run", "now"]);
+    // By now the usual signal came, and the extra one that the step asked for.
+    stasis.wait_for_log(&["first"]);
+    stasis.compositor.inhibit(true);
+    stasis.wait_for_log(&["first", "late"]);
+}
+
+#[test]
+fn a_logind_that_is_gone_or_silent_holds_off_nothing() {
+    let folder = Folder::new("silent");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let logind = Logind::start(&bus);
+    logind.inhibitors(&[["idle", "Blender", "", "block"]]);
+    let stasis = Stasis::start_in(folder, "suspend { at 1h, run \"true\" }");
+    let held = || stasis.tell(&["blame"]).contains("Blender");
+    wait_for("the hold", held);
+
+    logind.answers(false);
+    logind.inhibitors(&[["idle", "Blender", "Still", "block"]]);
+    sleep(ms(3000));
+    assert!(held(), "it gave up too soon");
+    wait_for("the end of patience", || !held());
+    logind.answers(true);
+    wait_for("the late answer", held);
+
+    drop(logind);
+    wait_for("the end of logind", || !held());
+    let _logind = Logind::start(&bus);
+    assert!(!held());
+}

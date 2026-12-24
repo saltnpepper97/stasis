@@ -282,19 +282,29 @@ async fn serve_power(
 }
 
 /// The part of logind that lists inhibitors: what, who, why and mode.
-pub struct Logind(UnboundedSender<Vec<[&'static str; 4]>>);
+/// Stops once it is dropped.
+pub struct Logind {
+    lists: UnboundedSender<Vec<[&'static str; 4]>>,
+    answers: watch::Sender<bool>,
+}
 
 impl Logind {
     pub fn start(bus: &Bus) -> Self {
         let (lists, received) = unbounded_channel();
+        let (answers, may_answer) = watch::channel(true);
         bus.serve(LOGIND, |bus, messages| async move {
-            serve_logind(&bus, messages, received).await
+            serve_logind(&bus, messages, received, may_answer).await
         });
-        Self(lists)
+        Self { lists, answers }
     }
 
     pub fn inhibitors(&self, list: &[[&'static str; 4]]) {
-        self.0.send(list.to_vec()).unwrap();
+        self.lists.send(list.to_vec()).unwrap();
+    }
+
+    /// Whether it answers. Until then, everyone waits.
+    pub fn answers(&self, now: bool) {
+        self.answers.send_replace(now);
     }
 }
 
@@ -302,6 +312,7 @@ async fn serve_logind(
     bus: &Connection,
     mut messages: MessageStream,
     mut lists: UnboundedReceiver<Vec<[&'static str; 4]>>,
+    mut may_answer: watch::Receiver<bool>,
 ) -> zbus::Result<()> {
     let mut list = Vec::new();
     loop {
@@ -313,6 +324,7 @@ async fn serve_logind(
                     continue;
                 }
                 if header.member().is_some_and(|member| member == "ListInhibitors") {
+                    let _ = may_answer.wait_for(|now| *now).await;
                     let full = |&[what, who, why, mode]: &[&'static str; 4]| {
                         (what, who, why, mode, 1000_u32, 1_u32)
                     };
@@ -323,7 +335,8 @@ async fn serve_logind(
                     bus.reply_error(&header, error, &"not here").await?;
                 }
             }
-            Some(new) = lists.recv() => {
+            new = lists.recv() => {
+                let Some(new) = new else { return Ok(()) };
                 list = new;
                 let changed = HashMap::<&str, Variant>::new();
                 let body = ("org.freedesktop.login1.Manager", changed, ["BlockInhibited"]);
@@ -331,7 +344,6 @@ async fn serve_logind(
                 bus.emit_signal(None::<&str>, path, PROPERTIES, "PropertiesChanged", &body)
                     .await?;
             }
-            else => return Ok(()),
         }
     }
 }

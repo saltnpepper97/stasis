@@ -602,3 +602,19 @@ profile "own" { inherit false }
     assert_eq!(settings(&on_battery(Some("tv"))), (true, "battery".into()));
     assert_eq!(settings(&with_profile("own")), (true, "stasis".into()));
 }
+
+#[test]
+fn whether_programs_count_can_change_per_mode() {
+    let text = r#"
+keep-awake { inhibitors false }
+on-battery { keep-awake { inhibitors true } }
+profile "same" {}
+profile "own" { inherit false }
+"#;
+    let config = load("inhibitors", text).unwrap();
+    let count = |mode: &Mode| config.settings(mode).keep_awake.inhibitors;
+    assert!(!count(&Mode::default()));
+    assert!(!count(&with_profile("same")));
+    assert!(count(&on_battery(None)));
+    assert!(count(&with_profile("own")));
+}

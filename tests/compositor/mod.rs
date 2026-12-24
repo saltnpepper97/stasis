@@ -66,7 +66,8 @@ impl Compositor {
         let _ = self.happens.send(Happens::Inhibited(inhibited));
     }
 
-    /// How many idle timers Stasis has, not counting those for input only.
+    /// How many idle timers Stasis has, not counting the one that
+    /// only checks for input.
     pub fn timers(&self) -> usize {
         self.counts.timers.load(Ordering::Relaxed)
     }
@@ -137,14 +138,17 @@ impl Client {
                 let message: Vec<u8> = unread.drain(..length).collect();
                 self.answer(object, header & 0xffff, &message[8..])?;
             }
-            let timers = self.objects.iter().filter_map(|(_, object)| match object {
-                Object::Timer {
-                    idle,
-                    input_only: false,
-                    ..
-                } => Some(*idle),
-                _ => None,
-            });
+            let timers = |only_input: bool| {
+                let objects = self.objects.iter();
+                objects.filter_map(move |(_, object)| match object {
+                    Object::Timer {
+                        idle, input_only, ..
+                    } if *input_only == only_input => Some(*idle),
+                    _ => None,
+                })
+            };
+            // If all of them are for input only, those are the usual ones.
+            let timers = timers(timers(false).next().is_none());
             let idle = timers.clone().filter(|idle| *idle).count();
             counts.timers.store(timers.count(), Ordering::Relaxed);
             counts.idle.store(idle, Ordering::Relaxed);
