@@ -536,6 +536,7 @@ impl Daemon {
                     jobs.push(Job {
                         label: label.into(),
                         work: Work::Command(command.clone()),
+                        only_away: false,
                     });
                 }
             };
@@ -555,6 +556,7 @@ impl Daemon {
                     let job = Job {
                         label: name.to_string(),
                         work,
+                        only_away: name == StepName::Suspend,
                     };
                     if name == StepName::Lock {
                         self.runner.lock.start(job);
@@ -566,10 +568,14 @@ impl Daemon {
                     if name == StepName::ScreenOff {
                         self.screens.on();
                     }
+                    if name == StepName::Suspend {
+                        self.runner.user_is_back();
+                    }
                     if let Some(command) = step(&name).and_then(|step| step.resume.clone()) {
                         jobs.push(Job {
                             label: format!("{name} resume"),
                             work: Work::Command(command),
+                            only_away: false,
                         });
                     }
                 }
@@ -607,6 +613,7 @@ impl Daemon {
                         jobs.push(Job {
                             label: label.into(),
                             work: Work::Command(command.clone()),
+                            only_away: false,
                         });
                     }
                 }
@@ -615,6 +622,7 @@ impl Daemon {
                         self.runner.start_before_sleep(Job {
                             label: "sleep before".into(),
                             work: Work::Command(command),
+                            only_away: false,
                         });
                     }
                 }

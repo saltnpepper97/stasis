@@ -65,7 +65,8 @@ struct Counts {
     silent: AtomicBool,
     lists: AtomicUsize,
     timers: AtomicUsize,
-    idle: AtomicUsize,
+    input_timers: AtomicUsize,
+    idle_input_timers: AtomicUsize,
 }
 
 impl Compositor {
@@ -218,9 +219,14 @@ impl Compositor {
         self.counts.timers.load(Ordering::Relaxed)
     }
 
-    /// How many of them have told Stasis that the user is idle.
-    pub fn idle_timers(&self) -> usize {
-        self.counts.idle.load(Ordering::Relaxed)
+    /// How many timers only check for input.
+    pub fn input_timers(&self) -> usize {
+        self.counts.input_timers.load(Ordering::Relaxed)
+    }
+
+    /// How many of those have told Stasis that there is none.
+    pub fn idle_input_timers(&self) -> usize {
+        self.counts.idle_input_timers.load(Ordering::Relaxed)
     }
 }
 
@@ -345,11 +351,13 @@ impl Client {
                     _ => None,
                 })
             };
+            let input = timers(true);
+            let idle = input.clone().filter(|idle| *idle).count();
+            counts.idle_input_timers.store(idle, Ordering::Relaxed);
+            counts.input_timers.store(input.count(), Ordering::Relaxed);
             // If all of them are for input only, those are the usual ones.
             let timers = timers(timers(false).next().is_none());
-            let idle = timers.clone().filter(|idle| *idle).count();
             counts.timers.store(timers.count(), Ordering::Relaxed);
-            counts.idle.store(idle, Ordering::Relaxed);
         }
     }
 
