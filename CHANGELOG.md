@@ -13,6 +13,7 @@ Bad:  "Refactored SleepManager::prepare()." -->
 - Runs your commands from `stasis.kugi` after you stop using the computer, and their `resume` commands when you come back.
 - Knows the screen is locked while your `lock` command runs. Input on the lock screen turns the screen back on, and then off again after the usual time. The `resume` command of `lock` waits until you unlock.
 - Follows the lock state that logind reports, so lock screens from shells such as Noctalia work when they report it. Locking by hand also turns the screen off at its usual time.
+- Notices when you lock or unlock on Hyprland, even if the locker never tells logind.
 - `loginctl lock-session` runs your `lock` command.
 - Locks the screen before any sleep, whoever started it. `sleep { lock-first false }` turns that off, and `before` and `after` run your own commands around it.
 - `suspend` works without a `run` command.

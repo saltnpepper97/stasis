@@ -2,6 +2,7 @@
 
 pub mod apps;
 pub mod bus;
+mod hyprland;
 pub mod idle;
 pub mod inhibitors;
 pub mod logind;

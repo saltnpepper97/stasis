@@ -5,13 +5,22 @@ use std::error::Error;
 use std::time::{Duration, Instant};
 
 use wayland_client::globals::GlobalListContents;
-use wayland_client::protocol::{wl_registry::WlRegistry, wl_seat::WlSeat};
+use wayland_client::protocol::{
+    wl_registry::{self, WlRegistry},
+    wl_seat::WlSeat,
+};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
 use wayland_protocols::ext::idle_notify::v1::client::{
     ext_idle_notification_v1::{Event, ExtIdleNotificationV1},
     ext_idle_notifier_v1::ExtIdleNotifierV1,
 };
 
+use super::hyprland::{
+    hyprland_lock_notification_v1::{
+        Event as LockEvent, HyprlandLockNotificationV1 as Notification,
+    },
+    hyprland_lock_notifier_v1::HyprlandLockNotifierV1 as LockNotifier,
+};
 use super::wayland::Link;
 use crate::manager::{self, Holder, Source};
 
@@ -62,6 +71,7 @@ enum Signal {
 #[derive(Default)]
 struct State {
     events: VecDeque<manager::Event>,
+    lock: Option<(u32, Notification)>,
     usual_idle: bool,
     input_idle: bool,
     /// Whether the manager thinks that an app keeps the computer awake.
@@ -69,6 +79,20 @@ struct State {
 }
 
 impl State {
+    fn watch_lock(
+        &mut self,
+        registry: &WlRegistry,
+        name: u32,
+        interface: &str,
+        handle: &QueueHandle<Self>,
+    ) {
+        if interface == LockNotifier::interface().name && self.lock.is_none() {
+            let notifier: LockNotifier = registry.bind(name, 1, handle, ());
+            self.lock = Some((name, notifier.get_lock_notification(handle, ())));
+            notifier.destroy();
+        }
+    }
+
     /// Compares the two signals, once all that came together were read.
     fn compare(&mut self) {
         let held = self.input_idle && !self.usual_idle;
@@ -93,6 +117,10 @@ impl IdleWatch {
             .bind(&handle, 1..=1, ())
             .map_err(|error| format!("this compositor has no seat: {error}"))?;
         let (usual, input) = timers(&notifier, &seat, &handle, when);
+        let mut state = State::default();
+        for global in globals.contents().clone_list() {
+            state.watch_lock(globals.registry(), global.name, &global.interface, &handle);
+        }
         Ok(Self {
             notifier,
             seat,
@@ -100,7 +128,7 @@ impl IdleWatch {
             input,
             inhibitors: when.inhibitors,
             link,
-            state: State::default(),
+            state,
         })
     }
 
@@ -112,7 +140,12 @@ impl IdleWatch {
             input.destroy();
         }
         // An idle signal from an old timer would never be followed by input.
-        self.state.events.clear();
+        self.state.events.retain(|event| {
+            matches!(
+                event,
+                manager::Event::LockSignal { .. } | manager::Event::LockNotifierLost
+            )
+        });
         self.state.usual_idle = false;
         self.state.input_idle = false;
         self.inhibitors = when.inhibitors;
@@ -252,15 +285,52 @@ impl Dispatch<ExtIdleNotificationV1, Wanted> for State {
 
 impl Dispatch<WlRegistry, GlobalListContents> for State {
     fn event(
-        _: &mut Self,
-        _: &WlRegistry,
-        _: <WlRegistry as Proxy>::Event,
+        state: &mut Self,
+        registry: &WlRegistry,
+        event: wl_registry::Event,
         _: &GlobalListContents,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        handle: &QueueHandle<Self>,
     ) {
+        match event {
+            wl_registry::Event::Global {
+                name, interface, ..
+            } => {
+                state.watch_lock(registry, name, &interface, handle);
+            }
+            wl_registry::Event::GlobalRemove { name } => {
+                if let Some((_, notification)) = state.lock.take_if(|(id, _)| *id == name) {
+                    notification.destroy();
+                    state.events.push_back(manager::Event::LockNotifierLost);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
+impl Dispatch<Notification, ()> for State {
+    fn event(
+        state: &mut Self,
+        notification: &Notification,
+        event: LockEvent,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if state
+            .lock
+            .as_ref()
+            .is_some_and(|(_, current)| current == notification)
+        {
+            let locked = matches!(event, LockEvent::Locked);
+            state
+                .events
+                .push_back(manager::Event::LockSignal { locked });
+        }
+    }
+}
+
+delegate_noop!(State: LockNotifier);
 delegate_noop!(State: ExtIdleNotifierV1);
 delegate_noop!(State: ignore WlSeat);

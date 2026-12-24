@@ -186,8 +186,8 @@ fn command(folder: &Folder, args: &[&str]) -> Command {
         .env("PATH", path)
         .env("XDG_RUNTIME_DIR", folder)
         .env("HOME", folder)
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("XDG_STATE_HOME")
+        .env("XDG_CONFIG_HOME", folder.join(".config"))
+        .env("XDG_STATE_HOME", folder.join(".local/state"))
         .env("WAYLAND_DISPLAY", folder.join("wayland"))
         .env_remove("WAYLAND_SOCKET")
         // The same goes for sound.
@@ -1730,4 +1730,22 @@ esac"#,
     std::fs::write(path.join("inputs"), playing.replacen("false", "true", 1)).unwrap();
     append(&stasis.folder, "events", "Event 'change' on sink-input #5");
     wait_for("the pause", || blame().starts_with("Nothing"));
+}
+
+#[test]
+fn hyprland_reports_a_lock_that_stasis_did_not_start() {
+    let folder = Folder::new("hypr");
+    folder.write_config(r#"lock { at 5m, run "false", resume "echo back >> $LOG" }"#);
+    let compositor = Compositor::locked(&folder.0.join("wayland"));
+    let stasis = Stasis::launch_with(folder, compositor);
+    stasis.wait_until_ready();
+    let locked = || stasis.tell(&["info"]).starts_with("Locked");
+    wait_for("the lock at the start", locked);
+    stasis.compositor.lock(false);
+    wait_for("the unlock", || !locked());
+    stasis.compositor.lock(true);
+    wait_for("another lock", locked);
+    stasis.compositor.remove_lock();
+    wait_for("the lock signal to go away", || !locked());
+    assert!(stasis.log().is_empty());
 }

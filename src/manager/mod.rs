@@ -31,6 +31,10 @@ pub enum Event {
     LockedHint { locked: bool },
     /// logind can't be heard any more, so its last `LockedHint` means nothing.
     LogindLost,
+    /// The compositor saw the screen lock or unlock.
+    LockSignal { locked: bool },
+    /// The compositor stopped offering lock notifications.
+    LockNotifierLost,
     /// Someone asked for the screen to be locked, as `loginctl lock-session`
     /// does.
     LockRequested,
@@ -229,6 +233,14 @@ impl Manager {
             }
             Event::LockedHint { locked } => {
                 let change = self.lock.hinted(locked);
+                self.lock_changed(change, now)
+            }
+            Event::LockSignal { locked } => {
+                let change = self.lock.reported(locked);
+                self.lock_changed(change, now)
+            }
+            Event::LockNotifierLost => {
+                let change = self.lock.notifier_lost();
                 self.lock_changed(change, now)
             }
             Event::LogindLost => {
@@ -699,6 +711,60 @@ mod tests {
         assert_eq!(
             desk.wait_until(600).done(),
             [(350, Run(Suspend)), (500, Run(ScreenOff))]
+        );
+    }
+
+    const LOCKED: Event = Event::LockSignal { locked: true };
+    const UNLOCKED: Event = Event::LockSignal { locked: false };
+
+    #[test]
+    fn the_compositor_can_confirm_a_quick_command_before_sleep() {
+        let mut desk = spec_desk();
+        desk.wait_until(100).send(SLEEP);
+        desk.lock_exits(true).send(LOCKED);
+        assert_eq!(
+            desk.wait_until(110).done(),
+            [(100, Run(Lock)), (100, ALLOW)]
+        );
+        assert_eq!(desk.manager.state(), State::Locked);
+    }
+
+    #[test]
+    fn the_compositor_outweighs_the_locker_but_not_logind() {
+        let mut desk = spec_desk();
+        desk.wait_until(301).send(LOCKED);
+        desk.hint(false).lock_exits(false).done();
+        assert_eq!(desk.manager.state(), State::Locked);
+        desk.hint(true).send(UNLOCKED);
+        assert_eq!(desk.done(), []);
+        assert_eq!(desk.manager.state(), State::Locked);
+        desk.send(Event::LogindLost);
+        assert_eq!(desk.done(), [(301, Resume(Lock)), (301, Resume(dim()))]);
+    }
+
+    #[test]
+    fn losing_logind_leaves_the_compositor_in_charge_but_unlocking_does_not() {
+        let mut desk = spec_desk();
+        desk.hint(true).send(LOCKED);
+        desk.send(Event::LogindLost);
+        assert_eq!(desk.manager.state(), State::Locked);
+        desk.hint(true).hint(false);
+        assert_ne!(desk.manager.state(), State::Locked);
+        desk.send(Event::LockRequested);
+        desk.send(UNLOCKED);
+        assert_eq!(desk.manager.state(), State::Locked);
+    }
+
+    #[test]
+    fn losing_the_notifier_leaves_a_running_locker_in_charge() {
+        let mut desk = spec_desk();
+        desk.wait_until(310).send(LOCKED);
+        desk.send(Event::LockNotifierLost);
+        assert_eq!(desk.manager.state(), State::Locked);
+        desk.done();
+        assert_eq!(
+            desk.lock_exits(true).done(),
+            [(310, Resume(Lock)), (310, Resume(dim()))]
         );
     }
 

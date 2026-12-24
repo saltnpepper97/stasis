@@ -16,6 +16,9 @@ serde = { version = "1.0.230", features = ["derive"] }
 # Speaks JSON on the socket.
 serde_json = "1.0.157"
 tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
+# Both are already part of wayland-protocols. Generate lock notifications here.
+wayland-backend = "0.3"
+wayland-scanner = "0.31"
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
 # The window list of compositors that don't have the newer protocol.

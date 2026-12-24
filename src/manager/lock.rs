@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 /// A command that runs longer than this was the locker itself.
 const LOCKER_RAN: Duration = Duration::from_secs(2);
 
-/// How long a locker needs to cover the screen after it starts. Only the locker
-/// hears from the compositor when that has happened.
+/// How long a locker needs to cover the screen after it starts, when
+/// nothing else tells us.
 const COVER: Duration = Duration::from_secs(1);
 
 /// How long to wait for something else to confirm the lock.
@@ -18,6 +18,7 @@ const CONFIRM: Duration = Duration::from_secs(5);
 pub struct Lock {
     /// logind says the screen is locked. Then only logind can say otherwise.
     hint: bool,
+    compositor: bool,
     command: Command,
 }
 
@@ -47,7 +48,7 @@ pub enum Change {
 /// The methods return `None` when the screen is still locked or still unlocked.
 impl Lock {
     pub fn is_locked(&self) -> bool {
-        self.hint || !matches!(self.command, Command::None)
+        self.hint || self.compositor || !matches!(self.command, Command::None)
     }
 
     pub fn command_started(&mut self, now: Instant) {
@@ -59,7 +60,7 @@ impl Lock {
             return None;
         };
         self.command = Command::None;
-        if self.hint {
+        if self.hint || self.compositor {
             return None;
         }
         if now.saturating_duration_since(since) > LOCKER_RAN {
@@ -79,12 +80,10 @@ impl Lock {
         let was_locked = self.is_locked();
         let had_hint = std::mem::replace(&mut self.hint, locked);
         if locked {
-            if let Command::Unconfirmed { .. } = self.command {
-                self.command = Command::None;
-            }
-            (!was_locked).then_some(Change::Locked)
+            self.confirm(was_locked)
         } else if had_hint {
-            // The locker may take a moment to exit after the unlock.
+            // Both weaker sources can be slow to notice the unlock.
+            self.compositor = false;
             self.command = Command::None;
             Some(Change::Unlocked)
         } else {
@@ -92,15 +91,39 @@ impl Lock {
         }
     }
 
-    /// Goes back to what the command says.
+    pub fn reported(&mut self, locked: bool) -> Option<Change> {
+        let was_locked = self.is_locked();
+        let had_lock = std::mem::replace(&mut self.compositor, locked);
+        if locked {
+            self.confirm(was_locked)
+        } else if had_lock && !self.hint {
+            self.command = Command::None;
+            Some(Change::Unlocked)
+        } else {
+            None
+        }
+    }
+
+    fn confirm(&mut self, was_locked: bool) -> Option<Change> {
+        if let Command::Unconfirmed { .. } = self.command {
+            self.command = Command::None;
+        }
+        (!was_locked).then_some(Change::Locked)
+    }
+
     pub fn hint_lost(&mut self) -> Option<Change> {
         let had_hint = std::mem::take(&mut self.hint);
         (had_hint && !self.is_locked()).then_some(Change::Unlocked)
     }
 
+    pub fn notifier_lost(&mut self) -> Option<Change> {
+        let had_lock = std::mem::take(&mut self.compositor);
+        (had_lock && !self.is_locked()).then_some(Change::Unlocked)
+    }
+
     /// Whether the screen no longer shows what was on it.
     pub fn is_covered(&self, now: Instant) -> bool {
-        self.hint || self.covered_at().is_some_and(|at| at <= now)
+        self.hint || self.compositor || self.covered_at().is_some_and(|at| at <= now)
     }
 
     /// When a running locker should have covered the screen.

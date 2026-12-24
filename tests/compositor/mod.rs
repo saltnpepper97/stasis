@@ -36,6 +36,8 @@ const MADE_HERE: u32 = 0xff00_0000;
 #[derive(Clone, Copy)]
 enum Happens {
     Input,
+    Locked(bool),
+    RemoveLock,
     /// An app asks for the computer to stay awake, or no longer does.
     Inhibited(bool),
 }
@@ -56,6 +58,27 @@ impl Compositor {
     /// Only from version 2 on can Stasis tell input from what apps ask for. The
     /// windows are what the list of them is called, if there is one.
     pub fn with(socket: &Path, version: u32, window_list: Option<&'static str>) -> Self {
+        Self::serve(socket, version, window_list, false)
+    }
+
+    pub fn locked(socket: &Path) -> Self {
+        Self::serve(socket, 2, Some(EXT_WINDOWS), true)
+    }
+
+    pub fn lock(&self, locked: bool) {
+        self.tell(Happens::Locked(locked));
+    }
+
+    pub fn remove_lock(&self) {
+        self.tell(Happens::RemoveLock);
+    }
+
+    fn serve(
+        socket: &Path,
+        version: u32,
+        window_list: Option<&'static str>,
+        lock_notify: bool,
+    ) -> Self {
         let listener = UnixListener::bind(socket).unwrap();
         let new = Self {
             happens: Arc::default(),
@@ -77,6 +100,7 @@ impl Compositor {
                     inhibited: false,
                     version,
                     window_list,
+                    lock_notify,
                     windows: windows.clone(),
                     told: 0,
                 };
@@ -161,6 +185,8 @@ enum Object {
     Registry,
     Seat,
     Notifier,
+    LockNotifier,
+    LockNotification,
     WindowList,
     /// As this connection knows it.
     Window(Window),
@@ -180,6 +206,7 @@ struct Client {
     inhibited: bool,
     version: u32,
     window_list: Option<&'static str>,
+    lock_notify: bool,
     windows: Windows,
     /// How many windows this connection was told about.
     told: u32,
@@ -190,6 +217,20 @@ impl Client {
         let mut unread = Vec::new();
         loop {
             match news.try_recv() {
+                Ok(Happens::Locked(locked)) => {
+                    for (id, object) in &self.objects {
+                        if matches!(object, Object::LockNotification) {
+                            send(&mut self.stream, *id, u32::from(!locked), &[])?;
+                        }
+                    }
+                }
+                Ok(Happens::RemoveLock) => {
+                    for (id, object) in &self.objects {
+                        if matches!(object, Object::Registry) {
+                            send(&mut self.stream, *id, 1, &4u32.to_ne_bytes())?;
+                        }
+                    }
+                }
                 Ok(Happens::Input) => {
                     self.last_input = Instant::now();
                     self.tell_timers(false)?;
@@ -377,6 +418,9 @@ impl Client {
                 let registry = number(body, 0);
                 let mut globals =
                     vec![(1, "wl_seat", 1), (2, "ext_idle_notifier_v1", self.version)];
+                if self.lock_notify {
+                    globals.push((4, "hyprland_lock_notifier_v1", 1));
+                }
                 globals.extend(self.window_list.map(|list| (3, list, 1)));
                 for (name, interface, version) in globals {
                     let global = global(name, interface, version);
@@ -388,6 +432,7 @@ impl Client {
             (Object::Registry, _) => {
                 let object = match number(body, 0) {
                     1 => Object::Seat,
+                    4 => Object::LockNotifier,
                     3 => {
                         counts.lists.fetch_add(1, Ordering::Relaxed);
                         Object::WindowList
@@ -395,6 +440,11 @@ impl Client {
                     _ => Object::Notifier,
                 };
                 (number(body, body.len() / 4 - 1), object)
+            }
+            (Object::LockNotifier, 1) => {
+                let notification = number(body, 0);
+                send(&mut self.stream, notification, 0, &[])?;
+                (notification, Object::LockNotification)
             }
             // ext_idle_notifier_v1.get_idle_notification, or the one for input
             (Object::Notifier, 1 | 2) => {

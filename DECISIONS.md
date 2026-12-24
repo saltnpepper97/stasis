@@ -15,6 +15,13 @@ When a decision changes, add a new entry and mark the old one "Replaced by" with
 
 -->
 
+## 2026-12-24: Follow the compositor until logind says locked
+
+- **Why:** an initial false hint says nothing about a locker that never tells logind. After a true hint, a false one ends that lock even if the compositor is late
+- **If a source goes away:** fall back to the others. Losing a signal is no proof of an unlock
+- **Cost:** generate the BSD-3-Clause protocol with the same MIT crates as our other Wayland protocols. No extra crates to build or keep up to date, and no hand-written wire code
+- **Decided by:** agent with the owner's yes
+
 ## 2026-12-24: App lists need a compositor that shares its windows
 
 - **Why:** the spec checks running programs every 30 seconds elsewhere, as on KDE. That is a timer that polls, which this project doesn't do
