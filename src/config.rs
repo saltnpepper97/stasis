@@ -43,6 +43,7 @@ impl Config {
                 after: None,
             },
             keep_awake: KeepAwake::default(),
+            no_suspend: NoSuspend::default(),
             notifications: Notifications::default(),
         };
         Self {
@@ -117,9 +118,11 @@ pub struct Settings {
     /// In file order.
     pub steps: Vec<StepConfig>,
     pub sleep: Sleep,
-    /// Copies from before this setting don't have it, nor the next.
+    /// Copies from before this setting don't have it, nor the next ones.
     #[serde(default)]
     pub keep_awake: KeepAwake,
+    #[serde(default)]
+    pub no_suspend: NoSuspend,
     #[serde(default)]
     pub notifications: Notifications,
 }
@@ -156,12 +159,26 @@ impl Default for Notifications {
 pub struct KeepAwake {
     /// Whether other programs can ask for it.
     pub inhibitors: bool,
+    /// Patterns for the ids of apps that do so while they have a window open.
+    #[serde(default)]
+    pub apps: Vec<String>,
 }
 
 impl Default for KeepAwake {
     fn default() -> Self {
-        Self { inhibitors: true }
+        Self {
+            inhibitors: true,
+            apps: Vec::new(),
+        }
     }
+}
+
+/// What holds off only `suspend`.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoSuspend {
+    /// The same as for `KeepAwake`.
+    pub apps: Vec<String>,
 }
 
 /// What to do around any sleep, whoever started it.
@@ -206,6 +223,7 @@ struct Layer {
     step: Vec<(String, Block)>,
     sleep: SleepBlock,
     keep_awake: KeepAwakeBlock,
+    no_suspend: NoSuspendBlock,
     notifications: NotificationsBlock,
     /// Only in the file itself, as is `profile`.
     on_battery: Option<Box<Layer>>,
@@ -246,6 +264,15 @@ struct SleepBlock {
 #[serde(deny_unknown_fields, default)]
 struct KeepAwakeBlock {
     inhibitors: Option<bool>,
+    #[serde(deserialize_with = "patterns")]
+    apps: Option<Vec<String>>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct NoSuspendBlock {
+    #[serde(deserialize_with = "patterns")]
+    apps: Option<Vec<String>>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -364,6 +391,15 @@ fn some_time<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Duration>, D:
     Ok(Some(time))
 }
 
+/// Reads patterns for app ids.
+fn patterns<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Vec<String>>, D::Error> {
+    let patterns = Vec::<String>::deserialize(value)?;
+    if patterns.iter().any(|pattern| pattern.trim().is_empty()) {
+        return Err(D::Error::custom("an app can't be empty"));
+    }
+    Ok(Some(patterns))
+}
+
 pub fn load(path: &str) -> Result<Config, kugi::LoadError> {
     let loaded = kugi::load_file(path)?;
     let file: Layer = loaded.deserialize()?;
@@ -454,6 +490,7 @@ struct Draft {
     steps: Vec<Written>,
     sleep: SleepBlock,
     keep_awake: KeepAwakeBlock,
+    no_suspend: NoSuspendBlock,
     notifications: NotificationsBlock,
 }
 
@@ -462,6 +499,7 @@ impl Draft {
         Ok(Self {
             sleep: layer.sleep.clone(),
             keep_awake: layer.keep_awake.clone(),
+            no_suspend: layer.no_suspend.clone(),
             notifications: layer.notifications.clone(),
             steps: written(layer, table)?,
         })
@@ -473,8 +511,11 @@ impl Draft {
         sleep.lock_first = later.sleep.lock_first.or(sleep.lock_first);
         sleep.before = later.sleep.before.or(sleep.before.take());
         sleep.after = later.sleep.after.or(sleep.after.take());
-        let inhibitors = &mut self.keep_awake.inhibitors;
-        *inhibitors = later.keep_awake.inhibitors.or(*inhibitors);
+        let (old, later_on) = (&mut self.keep_awake, later.keep_awake);
+        old.inhibitors = later_on.inhibitors.or(old.inhibitors);
+        old.apps = later_on.apps.or(old.apps.take());
+        let apps = &mut self.no_suspend.apps;
+        *apps = later.no_suspend.apps.or(apps.take());
         let (old, later_on) = (&mut self.notifications, later.notifications);
         old.resume = later_on.resume.or(old.resume);
         old.icon = later_on.icon.or(old.icon.take());
@@ -498,6 +539,10 @@ impl Draft {
             },
             keep_awake: KeepAwake {
                 inhibitors: self.keep_awake.inhibitors.unwrap_or(true),
+                apps: self.keep_awake.apps.unwrap_or_default(),
+            },
+            no_suspend: NoSuspend {
+                apps: self.no_suspend.apps.unwrap_or_default(),
             },
             notifications: Notifications {
                 resume: self.notifications.resume.unwrap_or(usual.resume),

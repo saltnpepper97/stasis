@@ -143,7 +143,14 @@ profile "tv" { inherit false, sleep { before "h" } }
             let before = now
                 .replace(r#","notifications":{"resume":false,"icon":"j"}"#, "")
                 .replace(r#","notifications":{"resume":true,"icon":"stasis"}"#, "");
-            let before = before.replace(r#","keep_awake":{"inhibitors":true}"#, "");
+            // The one in between had no apps yet.
+            let between = before
+                .replace(r#","apps":[]}"#, "}")
+                .replace(r#","no_suspend":{"apps":[]}"#, "");
+            assert!(!between.contains("apps"), "{between}");
+            fs::write(&path, &between).unwrap();
+            read(&path).unwrap().unwrap();
+            let before = between.replace(r#","keep_awake":{"inhibitors":true}"#, "");
             assert!(!before.contains("notifications"), "{before}");
             assert!(!before.contains("keep_awake"), "{before}");
             fs::write(&path, before).unwrap();

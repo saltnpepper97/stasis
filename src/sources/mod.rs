@@ -7,3 +7,4 @@ pub mod inhibitors;
 pub mod logind;
 pub mod upower;
 mod wayland;
+pub mod windows;

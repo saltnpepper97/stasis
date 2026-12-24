@@ -11,6 +11,7 @@ pub mod daemon;
 mod first;
 pub mod manager;
 mod notify;
+mod pattern;
 pub mod protocol;
 mod saved;
 pub mod socket;

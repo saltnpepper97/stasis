@@ -41,3 +41,4 @@ Bad:  "Refactored SleepManager::prepare()." -->
 - `keep-awake { inhibitors false }` ignores what other programs ask for.
 - Apps can ask Stasis to keep the computer awake through `org.freedesktop.ScreenSaver`, as some browsers and video players do. When the app is done, or is gone, a full countdown follows. If your desktop already offers this, Stasis listens to what apps ask there.
 - Apps that ask the desktop portal, as many Flatpak apps do, keep the computer awake too. If one only asks not to suspend, only `suspend` waits. If one only asks not to log out, nothing does.
+- `keep-awake { apps ["mpv", "steam_app_*"] }` keeps the computer awake while such an app has a window open. `no-suspend { apps [...] }` only holds off `suspend`. Your compositor has to share its list of windows, and Stasis logs it if it doesn't.

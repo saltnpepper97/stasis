@@ -158,7 +158,9 @@ impl Manager {
 
     /// What other programs keep the computer awake for.
     fn holds(&self) -> impl Iterator<Item = &Hold> {
-        self.holds.iter().filter(|_| self.rules.inhibitors)
+        // Apps in the config didn't ask, so that setting isn't about them.
+        let counts = |hold: &&Hold| self.rules.inhibitors || hold.source == Source::Window;
+        self.holds.iter().filter(counts)
     }
 
     fn is_held(&self, blocks: Blocks) -> bool {
@@ -1690,6 +1692,21 @@ mod tests {
             desk.wait_until(5300).done(),
             [(5240, Run(dim())), (5300, Run(Lock))]
         );
+    }
+
+    #[test]
+    fn an_app_in_the_config_counts_even_if_requests_do_not() {
+        let mut desk = spec_desk();
+        desk.manager.rules.inhibitors = false;
+        let window = |holders| Event::Holds {
+            source: Source::Window,
+            holders,
+        };
+        desk.send(window(vec![Holder::default()]));
+        assert_eq!(desk.manager.state(), State::Held);
+        assert_eq!(desk.wait_until(1000).done(), []);
+        desk.send(window(Vec::new()));
+        assert_eq!(desk.wait_until(1240).done(), [(1240, Run(dim()))]);
     }
 
     #[test]

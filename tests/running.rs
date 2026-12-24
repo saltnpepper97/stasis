@@ -14,7 +14,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use bus::{App, Bus, Desktop, Logind, Notice, Notifications, Order, Portal, UPower};
-use compositor::Compositor;
+use compositor::{Compositor, EXT_WINDOWS, WLR_WINDOWS};
 
 /// How long to wait for something that should happen right away. Only a slow
 /// computer or a bug takes this long.
@@ -86,6 +86,17 @@ impl Stasis {
         };
         stasis.wait_until_ready();
         stasis
+    }
+
+    /// Doesn't wait until it is ready.
+    fn launch_with(folder: Folder, compositor: Compositor) -> Self {
+        let messages = std::fs::File::create(folder.0.join("messages")).unwrap();
+        let daemon = command(&folder, &[]).stderr(messages).spawn().unwrap();
+        Self {
+            folder,
+            compositor,
+            daemon,
+        }
     }
 
     fn restart(&mut self) {
@@ -1144,14 +1155,8 @@ fn apps_can_be_ignored() {
     // An older compositor decides by itself, and Stasis says so.
     let folder = Folder::new("old");
     folder.write_config(&format!("{step}\n{ignore}"));
-    let compositor = Compositor::with_version(&folder.0.join("wayland"), 1);
-    let messages = std::fs::File::create(folder.0.join("messages")).unwrap();
-    let daemon = command(&folder, &[]).stderr(messages).spawn().unwrap();
-    let stasis = Stasis {
-        folder,
-        compositor,
-        daemon,
-    };
+    let compositor = Compositor::with(&folder.0.join("wayland"), 1, None);
+    let stasis = Stasis::launch_with(folder, compositor);
     wait_for("Stasis to answer", || {
         stasis.ask(&["info"]).status.success()
     });
@@ -1510,4 +1515,87 @@ fn stasis_hears_what_apps_ask_the_portal() {
     wait_for("the hold", || blame().contains("Again"));
     drop(portal);
     wait_for("the end of the portal", || blame().starts_with("Nothing"));
+}
+
+#[test]
+fn an_app_in_the_config_counts_while_it_has_a_window() {
+    let config = r#"
+step "dim" { at 1s, run "echo dim >> $LOG" }
+keep-awake { inhibitors false, apps ["mpv"] }
+no-suspend { apps ["*handbrake*"] }
+profile "quiet" {
+  keep-awake { apps [] }
+  no-suspend { apps [] }
+}
+profile "terminal" { keep-awake { apps ["FOOT"] } }
+"#;
+    for list in [EXT_WINDOWS, WLR_WINDOWS] {
+        let folder = Folder::new(if list == EXT_WINDOWS { "ext" } else { "wlr" });
+        folder.write_config(config);
+        let compositor = Compositor::with(&folder.0.join("wayland"), 2, Some(list));
+        let film = compositor.open("mpv");
+        compositor.open("foot");
+        let stasis = Stasis::launch_with(folder, compositor);
+        stasis.wait_until_ready();
+        let blame = || stasis.tell(&["blame"]);
+        wait_for("the film", || blame().contains("  mpv, for"));
+        // A second window is the same app.
+        let second = stasis.compositor.open("mpv");
+        sleep(ms(200));
+        assert_eq!(blame().matches("mpv").count(), 1, "{}", blame());
+        stasis.compositor.close(film);
+        sleep(ms(1500));
+        assert_eq!(blame().matches("mpv").count(), 1, "{}", blame());
+        assert!(!blame().contains("foot"), "{}", blame());
+        let before = stasis.log().len();
+        assert_eq!(before, 0, "{list}");
+
+        stasis.compositor.close(second);
+        wait_for("the end", || blame().starts_with("Nothing"));
+        stasis.wait_for_log(&["dim"]);
+        let encoder = stasis.compositor.open("fr.handbrake.ghb");
+        let render =
+            || blame().contains("  fr.handbrake.ghb, for") && blame().contains("suspend only");
+        wait_for("the render", render);
+
+        // Without apps in the settings, there is no reason to listen.
+        assert_eq!(stasis.compositor.window_lists(), 1);
+        stasis.tell(&["profile", "quiet"]);
+        assert!(blame().starts_with("Nothing"), "{}", blame());
+        wait_for("the end of listening", || {
+            stasis.compositor.window_lists() == 0
+        });
+        stasis.tell(&["profile", "none"]);
+        wait_for("the render again", render);
+        // Other apps count at once, as their windows are known.
+        stasis.tell(&["profile", "terminal"]);
+        assert!(blame().contains("  foot, for"), "{}", blame());
+
+        // What closes while nobody listens is gone too.
+        stasis.tell(&["profile", "quiet"]);
+        wait_for("the end of listening", || {
+            stasis.compositor.window_lists() == 0
+        });
+        stasis.compositor.close(encoder);
+        stasis.tell(&["profile", "none"]);
+        wait_for("listening", || stasis.compositor.window_lists() == 1);
+        sleep(ms(200));
+        assert!(blame().starts_with("Nothing"), "{}", blame());
+    }
+}
+
+#[test]
+fn stasis_says_if_it_cannot_see_windows() {
+    let folder = Folder::new("no-list");
+    folder.write_config(r#"keep-awake { apps ["mpv"] }"#);
+    let compositor = Compositor::with(&folder.0.join("wayland"), 2, None);
+    let stasis = Stasis::launch_with(folder, compositor);
+    stasis.wait_until_ready();
+    wait_for("the message", || {
+        stasis
+            .folder
+            .messages()
+            .contains("doesn't say which windows are open")
+    });
+    assert!(stasis.tell(&["blame"]).starts_with("Nothing"));
 }

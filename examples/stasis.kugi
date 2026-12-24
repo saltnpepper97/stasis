@@ -25,6 +25,15 @@ keep-awake {
   // Apps can ask for it, as many video players do. With false, they are ignored.
   // Programs that ask logind only hold off suspend, so the screen still locks.
   inhibitors true
+  // And these do while they have a window open, without asking. "*" stands for
+  // any text. The names are app ids, which your compositor can list. On niri,
+  // run: niri msg windows
+  ! apps ["mpv", "steam_app_*"]
+}
+
+// These only hold off suspend, for work that shouldn't be cut short.
+! no-suspend {
+  apps ["*handbrake*"]
 }
 
 
