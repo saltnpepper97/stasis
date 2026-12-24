@@ -37,6 +37,17 @@ keep-awake {
 }
 
 
+// Closing the lid pauses the countdown by default, even without this block.
+// Use "run" to start a fresh countdown instead. Opening cancels it.
+// A lid already closed at startup does nothing. logind still decides about sleep.
+
+! lid {
+  on-close "echo closed"
+  on-open "echo open"
+  when-closed "pause"
+}
+
+
 // Around sleep, also when you close the lid or suspend by hand
 
 sleep {

@@ -39,6 +39,7 @@ const CONFIG: &str = r#"<busconfig>
 pub enum Order {
     /// Changes the power source and says so.
     Battery(bool),
+    Lid(Option<bool>),
     /// Answers the next question with an error, after saying something changed.
     Fail,
     /// Says that something changed, this many times in a row.
@@ -120,9 +121,13 @@ pub struct UPower(UnboundedSender<Order>);
 impl UPower {
     /// Starts plugged in.
     pub fn start(bus: &Bus) -> Self {
+        Self::with_lid(bus, None)
+    }
+
+    pub fn with_lid(bus: &Bus, closed: Option<bool>) -> Self {
         let (orders, received) = unbounded_channel();
-        bus.serve(UPOWER, |bus, messages| async move {
-            serve_power(&bus, messages, received).await
+        bus.serve(UPOWER, move |bus, messages| async move {
+            serve_power(&bus, messages, received, closed).await
         });
         Self(orders)
     }
@@ -233,13 +238,18 @@ async fn serve_power(
     bus: &Connection,
     mut messages: MessageStream,
     mut orders: UnboundedReceiver<Order>,
+    mut closed: Option<bool>,
 ) -> zbus::Result<()> {
     let mut on_battery = false;
     let mut fail = false;
     let mut restart = false;
     let changed = async || {
         let changed = HashMap::<&str, Variant>::new();
-        let body = (UPOWER, changed, ["OnBattery"]);
+        let body = (
+            UPOWER,
+            changed,
+            ["OnBattery", "LidIsPresent", "LidIsClosed"],
+        );
         bus.emit_signal(None::<&str>, PATH, PROPERTIES, "PropertiesChanged", &body)
             .await
     };
@@ -262,10 +272,22 @@ async fn serve_power(
                     let error = "org.freedesktop.DBus.Error.Failed";
                     bus.reply_error(&header, error, &"not now").await?;
                 } else {
-                    bus.reply(&header, &Variant::from(on_battery)).await?;
+                    assert_eq!(header.member().unwrap().as_str(), "GetAll");
+                    let (interface,): (String,) = message.body().deserialize()?;
+                    assert_eq!(interface, UPOWER);
+                    let properties = HashMap::from([
+                        ("OnBattery", Variant::from(on_battery)),
+                        ("LidIsPresent", Variant::from(closed.is_some())),
+                        ("LidIsClosed", Variant::from(closed.unwrap_or(false))),
+                    ]);
+                    bus.reply(&header, &properties).await?;
                 }
             }
             Some(order) = orders.recv() => match order {
+                Order::Lid(now) => {
+                    closed = now;
+                    changed().await?;
+                }
                 Order::Battery(on) => {
                     on_battery = on;
                     changed().await?;

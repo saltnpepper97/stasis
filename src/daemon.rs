@@ -200,19 +200,29 @@ fn rules(settings: &Settings) -> Rules {
         lock_first: settings.sleep.lock_first,
         before: settings.sleep.before.is_some(),
         inhibitors: settings.keep_awake.inhibitors,
+        pause_on_close: settings.lid.when_closed == config::WhenClosed::Pause,
     }
 }
 
 /// All but how notifications look.
-fn what_runs(settings: &Settings) -> (&[StepConfig], &config::Sleep, &KeepAwake, &NoSuspend) {
+fn what_runs(
+    settings: &Settings,
+) -> (
+    &[StepConfig],
+    &config::Sleep,
+    &config::Lid,
+    &KeepAwake,
+    &NoSuspend,
+) {
     let Settings {
         steps,
         sleep,
+        lid,
         keep_awake,
         no_suspend,
         notifications: _,
     } = settings;
-    (steps, sleep, keep_awake, no_suspend)
+    (steps, sleep, lid, keep_awake, no_suspend)
 }
 
 /// What the open windows of these apps hold off. In both lists, everything
@@ -299,7 +309,7 @@ impl Daemon {
     async fn run(
         &mut self,
         mut events: mpsc::UnboundedReceiver<Event>,
-        mut power: mpsc::UnboundedReceiver<Power>,
+        mut power: mpsc::UnboundedReceiver<upower::Reading>,
         mut open_apps: mpsc::UnboundedReceiver<Vec<String>>,
         mut requests: mpsc::UnboundedReceiver<Asked>,
     ) -> Result<&'static str, Box<dyn Error>> {
@@ -307,9 +317,11 @@ impl Daemon {
             let event = tokio::select! {
                 event = self.idle.next() => Some(event?),
                 Some(event) = events.recv() => Some(event),
-                Some(power) = power.recv() => {
-                    self.power(power);
-                    continue;
+                Some(reading) = power.recv() => {
+                    if let Some(power) = reading.power && self.mode.power != Some(power) {
+                        self.power(power);
+                    }
+                    Some(Event::Lid(reading.closed))
                 }
                 Some(apps) = open_apps.recv() => {
                     self.open_apps = apps;
@@ -576,6 +588,19 @@ impl Daemon {
                         self.notifier.show("pause".into(), notification);
                     }
                 }
+                Action::RunOnClose | Action::RunOnOpen => {
+                    let (label, command) = if action == Action::RunOnClose {
+                        ("lid on-close", &settings.lid.on_close)
+                    } else {
+                        ("lid on-open", &settings.lid.on_open)
+                    };
+                    if let Some(command) = command {
+                        jobs.push(Job {
+                            label: label.into(),
+                            work: Work::Command(command.clone()),
+                        });
+                    }
+                }
                 Action::RunBeforeSleep => {
                     if let Some(command) = settings.sleep.before.clone() {
                         self.runner.start_before_sleep(Job {
@@ -709,6 +734,7 @@ mod tests {
             lock_first: true,
             before: false,
             inhibitors: true,
+            pause_on_close: true,
         };
         let lock = Step {
             name: StepName::Lock,

@@ -42,6 +42,7 @@ impl Config {
                 before: None,
                 after: None,
             },
+            lid: Lid::default(),
             keep_awake: KeepAwake::default(),
             no_suspend: NoSuspend::default(),
             notifications: Notifications::default(),
@@ -125,6 +126,8 @@ pub struct Settings {
     pub no_suspend: NoSuspend,
     #[serde(default)]
     pub notifications: Notifications,
+    #[serde(default)]
+    pub lid: Lid,
 }
 
 impl Settings {
@@ -181,6 +184,22 @@ pub struct NoSuspend {
     pub apps: Vec<String>,
 }
 
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lid {
+    pub on_close: Option<String>,
+    pub on_open: Option<String>,
+    pub when_closed: WhenClosed,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WhenClosed {
+    #[default]
+    Pause,
+    Run,
+}
+
 /// What to do around any sleep, whoever started it.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -222,6 +241,7 @@ struct Layer {
     suspend: Option<Block>,
     step: Vec<(String, Block)>,
     sleep: SleepBlock,
+    lid: LidBlock,
     keep_awake: KeepAwakeBlock,
     no_suspend: NoSuspendBlock,
     notifications: NotificationsBlock,
@@ -250,6 +270,23 @@ struct WarnBlock {
     before: Option<Duration>,
     message: Option<String>,
     icon: Option<String>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields, default)]
+struct LidBlock {
+    on_close: Option<String>,
+    on_open: Option<String>,
+    #[serde(deserialize_with = "when_closed")]
+    when_closed: Option<WhenClosed>,
+}
+
+fn when_closed<'de, D: Deserializer<'de>>(value: D) -> Result<Option<WhenClosed>, D::Error> {
+    match String::deserialize(value).as_deref() {
+        Ok("pause") => Ok(Some(WhenClosed::Pause)),
+        Ok("run") => Ok(Some(WhenClosed::Run)),
+        _ => Err(D::Error::custom(r#"when-closed must be "pause" or "run""#)),
+    }
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -489,6 +526,7 @@ fn refuse(table: &Table, key: &str, message: &str) -> Result<(), kugi::Error> {
 struct Draft {
     steps: Vec<Written>,
     sleep: SleepBlock,
+    lid: LidBlock,
     keep_awake: KeepAwakeBlock,
     no_suspend: NoSuspendBlock,
     notifications: NotificationsBlock,
@@ -498,6 +536,7 @@ impl Draft {
     fn read(layer: Layer, table: &Table) -> Result<Self, kugi::Error> {
         Ok(Self {
             sleep: layer.sleep.clone(),
+            lid: layer.lid.clone(),
             keep_awake: layer.keep_awake.clone(),
             no_suspend: layer.no_suspend.clone(),
             notifications: layer.notifications.clone(),
@@ -507,6 +546,10 @@ impl Draft {
 
     /// Changes what a later layer mentions.
     fn change(&mut self, later: Draft) {
+        let lid = &mut self.lid;
+        lid.on_close = later.lid.on_close.or(lid.on_close.take());
+        lid.on_open = later.lid.on_open.or(lid.on_open.take());
+        lid.when_closed = later.lid.when_closed.or(lid.when_closed);
         let sleep = &mut self.sleep;
         sleep.lock_first = later.sleep.lock_first.or(sleep.lock_first);
         sleep.before = later.sleep.before.or(sleep.before.take());
@@ -536,6 +579,11 @@ impl Draft {
                 lock_first: self.sleep.lock_first.unwrap_or(true),
                 before: self.sleep.before,
                 after: self.sleep.after,
+            },
+            lid: Lid {
+                on_close: self.lid.on_close,
+                on_open: self.lid.on_open,
+                when_closed: self.lid.when_closed.unwrap_or_default(),
             },
             keep_awake: KeepAwake {
                 inhibitors: self.keep_awake.inhibitors.unwrap_or(true),

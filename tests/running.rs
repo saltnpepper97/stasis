@@ -1629,3 +1629,101 @@ fn a_restarted_upower_answers_even_if_the_old_one_never_did() {
         stasis.tell(&["info"]).contains("On battery")
     });
 }
+
+#[test]
+fn the_lid_follows_the_current_settings() {
+    let folder = Folder::new("lid");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let upower = UPower::with_lid(&bus, Some(false));
+    let stasis = Stasis::start_in(
+        folder,
+        r#"
+keep-awake { inhibitors false }
+lid { on-close "echo close >> $LOG", on-open "echo open >> $LOG" }
+step "dim" { at 1h, run "echo dim >> $LOG", resume "echo back >> $LOG" }
+on-battery { lid { when-closed "run" } }
+profile "desk" { lid { when-closed "pause" } }
+"#,
+    );
+    wait_for("the power source", || {
+        stasis.tell(&["info", "--json"]).contains(r#""power":"ac""#)
+    });
+    let held = || stasis.tell(&["blame"]).contains("the lid is closed");
+    upower.order(Order::Lid(Some(true)));
+    wait_for("the lid", held);
+    stasis.wait_for_log(&["close"]);
+    assert!(
+        stasis
+            .tell(&["blame", "--json"])
+            .contains(r#""source":"lid","blocks":"everything""#)
+    );
+    upower.order(Order::Battery(true));
+    wait_for("the countdown", || !held());
+    stasis.tell(&["profile", "desk"]);
+    assert!(held());
+    stasis.tell(&["profile", "none"]);
+    assert!(!held());
+    stasis.folder.write_config(
+        r#"
+lid { on-open "echo open >> $LOG" }
+step "dim" { at 500ms, run "echo dim >> $LOG", resume "echo back >> $LOG" }
+lock { at 1h, run "echo lock >> $LOG; false" }
+"#,
+    );
+    stasis.tell(&["reload"]);
+    assert!(held());
+    stasis.tell(&["run", "lock"]);
+    stasis.wait_for_log(&["close", "lock"]);
+    let config = r#"
+lid { when-closed "run", on-open "echo open >> $LOG" }
+step "dim" { at 500ms, run "echo dim >> $LOG", resume "echo back >> $LOG" }
+"#;
+    stasis.folder.write_config(config);
+    stasis.tell(&["reload"]);
+    assert!(!held());
+    stasis.wait_for_log(&["close", "lock", "dim"]);
+    upower.order(Order::Lid(Some(false)));
+    stasis.wait_for_log(&["close", "lock", "dim", "open", "back"]);
+}
+
+#[test]
+fn the_first_lid_reading_counts_only_as_a_starting_point() {
+    let folder = Folder::new("dock");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let upower = UPower::with_lid(&bus, Some(true));
+    let stasis = Stasis::start_in(
+        folder,
+        r#"
+lid { on-close "echo close >> $LOG", on-open "echo open >> $LOG" }
+"#,
+    );
+    wait_for("the power source", || {
+        stasis.tell(&["info", "--json"]).contains(r#""power":"ac""#)
+    });
+    let held = || stasis.tell(&["blame"]).contains("the lid is closed");
+    assert!(!held());
+    upower.order(Order::Lid(Some(false)));
+    stasis.wait_for_log(&["open"]);
+    upower.order(Order::Lid(Some(true)));
+    wait_for("the lid", held);
+    upower.order(Order::Stop);
+    wait_for("UPower to leave", || !held());
+    upower.order(Order::Start(true));
+    wait_for("UPower to return", || {
+        stasis.tell(&["info"]).contains("On battery")
+    });
+    assert!(!held());
+    upower.order(Order::Lid(None));
+    upower.order(Order::Battery(false));
+    wait_for("the plug", || {
+        !stasis.tell(&["info"]).contains("On battery")
+    });
+    upower.order(Order::Lid(Some(true)));
+    upower.order(Order::Battery(true));
+    wait_for("the battery", || {
+        stasis.tell(&["info"]).contains("On battery")
+    });
+    assert!(!held());
+    upower.order(Order::Lid(Some(false)));
+    stasis.wait_for_log(&["open", "close", "open"]);
+}
