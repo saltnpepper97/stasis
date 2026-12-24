@@ -19,6 +19,7 @@ Usage:
   stasis toggle           Pause, or end a pause
   stasis run <step>       Run a step now, such as lock or dim
   stasis watch            Print a line of JSON on every change
+  stasis reload           Use the config as it is now
   stasis check [file]     Look for mistakes in a config without using it
   stasis stop             Stop Stasis";
 
@@ -34,6 +35,7 @@ pub enum Command {
     Toggle,
     Run { step: String },
     Watch,
+    Reload,
     Check { file: Option<String> },
     Stop,
 }
@@ -58,6 +60,7 @@ pub fn parse(args: &[&str]) -> Result<Command, String> {
             step: (*step).into(),
         }),
         ["watch"] => Ok(Command::Watch),
+        ["reload"] => Ok(Command::Reload),
         ["check"] => Ok(Command::Check { file: None }),
         ["check", file] => Ok(Command::Check {
             file: Some((*file).into()),
@@ -98,6 +101,7 @@ fn request(command: &Command) -> Option<Request> {
         Command::Toggle => Some(Request::Toggle {}),
         Command::Run { step } => Some(Request::Run { step: step.clone() }),
         Command::Watch => Some(Request::Subscribe {}),
+        Command::Reload => Some(Request::Reload {}),
         Command::Stop => Some(Request::Stop {}),
     }
 }
@@ -158,9 +162,21 @@ pub fn ask(command: &Command) -> Result<String, String> {
         Command::Pause { time: None } => PAUSED.into(),
         Command::Toggle if reply.paused == Some(true) => PAUSED.into(),
         Command::Run { step } => format!("Running {step}"),
+        Command::Reload => {
+            let info = reply.info.ok_or("the answer from Stasis has no state")?;
+            let mut lines = reply.warnings;
+            lines.push(format!("Reloaded. {}", steps_line(&info)));
+            lines.join("\n\n")
+        }
         Command::Stop => "Stopped".into(),
         _ => "Not paused".into(),
     })
+}
+
+fn steps_line(info: &Info) -> String {
+    let steps = info.steps.iter();
+    let steps = steps.map(|step| (step.step.as_str(), Duration::from_millis(step.after_ms)));
+    format!("Steps: {}", show_steps(steps))
 }
 
 fn describe(info: &Info, now_ms: u64) -> String {
@@ -184,9 +200,7 @@ fn describe(info: &Info, now_ms: u64) -> String {
     if info.state == State::Locked && info.holds.iter().any(|hold| hold.kind == "pause") {
         lines.push(pause);
     }
-    let steps = info.steps.iter();
-    let steps = steps.map(|step| (step.step.as_str(), Duration::from_millis(step.after_ms)));
-    lines.push(format!("Steps: {}", show_steps(steps)));
+    lines.push(steps_line(info));
     lines.join("\n")
 }
 
@@ -216,6 +230,7 @@ mod tests {
                 },
             ),
             (&["watch"], Command::Watch),
+            (&["reload"], Command::Reload),
             (&["check"], Command::Check { file: None }),
             (
                 &["check", "a.kugi"],

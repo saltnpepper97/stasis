@@ -79,6 +79,21 @@ impl Clock {
         self.start_over(locked)
     }
 
+    /// Counts for other steps from now on. Returns the old steps to resume, and
+    /// waits to hear again that the computer is idle.
+    pub fn replace(&mut self, steps: Vec<Step>, locked: bool, now: Instant) -> Vec<StepName> {
+        let resume = self.start_over(locked);
+        // On the lock screen, only `lock` can be left. It waits for the unlock.
+        let lock_ran = !self.ran.is_empty();
+        *self = Self::new(steps);
+        self.on_lock_screen = locked;
+        self.not_before = Some(now);
+        if lock_ran {
+            self.ran.extend(self.lock_step());
+        }
+        resume
+    }
+
     /// The screen turned out not to be locked. That doesn't mean the user is
     /// back, so the usual countdown carries on. The one for the lock screen
     /// can't, so it gives way to a full countdown.
