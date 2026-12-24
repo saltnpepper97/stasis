@@ -7,9 +7,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::commands::{Job, Runner, Work};
 use crate::config::{self, Config, StepConfig};
-use crate::manager::{Action, Event, Manager, SleepRules, State};
+use crate::manager::{Action, Event, Manager, SleepRules, State, Status};
 use crate::protocol::{Info, Reply, Request};
-use crate::socket::{self, OpenError};
+use crate::socket::{self, Asked, OpenError};
 use crate::sources::logind;
 use crate::sources::wayland::IdleWatch;
 use crate::step::{Step, StepName};
@@ -26,7 +26,25 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
     let manager = Manager::new(steps(&config), sleep_rules(&config));
     let idle = IdleWatch::connect(signal_after(&manager))?;
     eprintln!("stasis: ready. Steps: {}", config.order());
-    run(config, manager, idle, listener).await
+
+    let (sender, events) = mpsc::unbounded_channel();
+    let (allow_sleep, sleep_allowed) = mpsc::unbounded_channel();
+    tokio::spawn(logind::watch(sender, sleep_allowed));
+    let (asked, requests) = mpsc::unbounded_channel();
+    let (states, state) = watch::channel(state_line(&manager));
+    if let Some(listener) = listener {
+        tokio::spawn(socket::serve(listener, asked, state));
+    }
+    let daemon = Daemon {
+        shown: manager.status(),
+        config,
+        manager,
+        idle,
+        runner: Runner::default(),
+        allow_sleep,
+        states,
+    };
+    daemon.run(events, requests).await
 }
 
 fn load() -> Result<Config, String> {
@@ -87,97 +105,159 @@ fn open_socket() -> Result<(Option<File>, Option<UnixListener>), &'static str> {
     }
 }
 
-async fn run(
-    mut config: Config,
-    mut manager: Manager,
-    mut idle: IdleWatch,
-    listener: Option<UnixListener>,
-) -> Result<(), Box<dyn Error>> {
-    let (sender, mut events) = mpsc::unbounded_channel();
-    let (allow_sleep, sleep_allowed) = mpsc::unbounded_channel();
-    tokio::spawn(logind::watch(sender, sleep_allowed));
-    let (asked, mut requests) = mpsc::unbounded_channel();
-    let mut shown = manager.status();
-    let (states, state) = watch::channel(state_line(&manager));
-    if let Some(listener) = listener {
-        tokio::spawn(socket::serve(listener, asked, state));
-    }
-    let mut runner = Runner::default();
-    loop {
-        let event = tokio::select! {
-            event = idle.next() => Some(event?),
-            Some(event) = events.recv() => Some(event),
-            succeeded = runner.lock.exited() => Some(Event::LockCommandExited { succeeded }),
-            _ = runner.before_sleep.exited() => Some(Event::BeforeSleepExited),
-            Some((request, reply)) = requests.recv() => {
-                if request == (Request::Stop {}) {
-                    eprintln!("stasis: stopped by a command");
-                    return Ok(());
-                }
-                if request == (Request::Reload {}) {
-                    let answer =
-                        reload(&mut config, &mut manager, &mut idle, &mut runner, &allow_sleep);
-                    if answer.ok {
-                        shown = manager.status();
-                        states.send_replace(state_line(&manager));
-                    }
-                    let _ = reply.send(answer);
-                    continue;
-                }
-                let (event, answer) = answer(request, &manager, Instant::now());
-                // An error means that the other program left.
-                let _ = reply.send(answer);
-                let Some(event) = event else { continue };
-                Some(event)
-            }
-            () = until(manager.next_wake()) => None,
-        };
-        // The clock that counts stops during sleep, so all times shown before
-        // are too early now.
-        let woke = event == Some(Event::Woke);
-        if let Some(Event::StepRequested(_)) = event {
-            idle.watch_soon();
-        }
-        let now = Instant::now();
-        let actions = match event {
-            Some(event) => manager.handle(event, now),
-            None => manager.wake(now),
-        };
-        carry_out(&config, &mut runner, &allow_sleep, actions);
-        let status = manager.status();
-        if status != shown || woke {
-            shown = status;
-            states.send_replace(state_line(&manager));
-        }
-    }
+/// Everything that changes while Stasis runs.
+struct Daemon {
+    config: Config,
+    manager: Manager,
+    idle: IdleWatch,
+    runner: Runner,
+    /// Tells logind which sleep may go ahead.
+    allow_sleep: mpsc::UnboundedSender<u32>,
+    /// The state as subscribers get it, and what it was made from.
+    states: watch::Sender<String>,
+    shown: Status,
 }
 
-/// Starts to use the config as it is now. With a mistake in it, nothing changes.
-fn reload(
-    config: &mut Config,
-    manager: &mut Manager,
-    idle: &mut IdleWatch,
-    runner: &mut Runner,
-    allow_sleep: &mpsc::UnboundedSender<u32>,
-) -> Reply {
-    let new = match load() {
-        Ok(new) => new,
-        Err(error) => {
-            let error = format!("not reloaded, so nothing changed\n{error}");
-            eprintln!("config: {error}");
-            return Reply::error(error);
+impl Daemon {
+    async fn run(
+        mut self,
+        mut events: mpsc::UnboundedReceiver<Event>,
+        mut requests: mpsc::UnboundedReceiver<Asked>,
+    ) -> Result<(), Box<dyn Error>> {
+        loop {
+            let event = tokio::select! {
+                event = self.idle.next() => Some(event?),
+                Some(event) = events.recv() => Some(event),
+                succeeded = self.runner.lock.exited() => {
+                    Some(Event::LockCommandExited { succeeded })
+                }
+                _ = self.runner.before_sleep.exited() => Some(Event::BeforeSleepExited),
+                Some((request, reply)) = requests.recv() => {
+                    if request == (Request::Stop {}) {
+                        eprintln!("stasis: stopped by a command");
+                        return Ok(());
+                    }
+                    if request == (Request::Reload {}) {
+                        let _ = reply.send(self.reload());
+                        continue;
+                    }
+                    let (event, answer) = answer(request, &self.manager, Instant::now());
+                    // An error means that the other program left.
+                    let _ = reply.send(answer);
+                    let Some(event) = event else { continue };
+                    Some(event)
+                }
+                () = until(self.manager.next_wake()) => None,
+            };
+            // The clock that counts stops during sleep, so all times shown
+            // before are too early now.
+            let woke = event == Some(Event::Woke);
+            if let Some(Event::StepRequested(_)) = event {
+                self.idle.watch_soon();
+            }
+            let now = Instant::now();
+            let actions = match event {
+                Some(event) => self.manager.handle(event, now),
+                None => self.manager.wake(now),
+            };
+            self.carry_out(actions);
+            if self.manager.status() != self.shown || woke {
+                self.publish();
+            }
         }
-    };
-    let now = Instant::now();
-    let actions = manager.reconfigure(steps(&new), sleep_rules(&new), now);
-    // Whatever the old config started is undone by its own commands.
-    carry_out(config, runner, allow_sleep, actions);
-    *config = new;
-    idle.change(signal_after(manager));
-    eprintln!("stasis: reloaded. Steps: {}", config.order());
-    Reply {
-        warnings: config.warnings.clone(),
-        ..Reply::info(Info::new(manager, now, SystemTime::now()))
+    }
+
+    /// Tells subscribers the state.
+    fn publish(&mut self) {
+        self.shown = self.manager.status();
+        self.states.send_replace(state_line(&self.manager));
+    }
+
+    /// Starts to use the config as it is now. With a mistake in it, nothing
+    /// changes.
+    fn reload(&mut self) -> Reply {
+        let new = match load() {
+            Ok(new) => new,
+            Err(error) => {
+                let error = format!("not reloaded, so nothing changed\n{error}");
+                eprintln!("config: {error}");
+                return Reply::error(error);
+            }
+        };
+        let now = Instant::now();
+        let actions = self
+            .manager
+            .reconfigure(steps(&new), sleep_rules(&new), now);
+        // Whatever the old config started is undone by its own commands.
+        self.carry_out(actions);
+        self.config = new;
+        self.idle.change(signal_after(&self.manager));
+        eprintln!("stasis: reloaded. Steps: {}", self.config.order());
+        self.publish();
+        Reply {
+            warnings: self.config.warnings.clone(),
+            ..Reply::info(Info::new(&self.manager, now, SystemTime::now()))
+        }
+    }
+
+    fn carry_out(&mut self, actions: Vec<Action>) {
+        let step = |name: &StepName| self.config.steps.iter().find(|step| step.name == *name);
+        let mut jobs = Vec::new();
+        for action in actions {
+            match action {
+                Action::Run(name) => {
+                    let Some(step) = step(&name) else { continue };
+                    let Some(work) = work(step) else { continue };
+                    let job = Job {
+                        label: name.to_string(),
+                        work,
+                    };
+                    if name == StepName::Lock {
+                        self.runner.lock.start(job);
+                    } else {
+                        jobs.push(job);
+                    }
+                }
+                Action::Resume(name) => {
+                    if let Some(command) = step(&name).and_then(|step| step.resume.clone()) {
+                        jobs.push(Job {
+                            label: format!("{name} resume"),
+                            work: Work::Command(command),
+                        });
+                    }
+                }
+                Action::RunBeforeSleep => {
+                    if let Some(command) = self.config.sleep.before.clone() {
+                        self.runner.start_before_sleep(Job {
+                            label: "sleep before".into(),
+                            work: Work::Command(command),
+                        });
+                    }
+                }
+                Action::RunAfterSleep => {
+                    if let Some(command) = self.config.sleep.after.clone() {
+                        jobs.push(Job {
+                            label: "sleep after".into(),
+                            work: Work::Command(command),
+                        });
+                    }
+                }
+                Action::AllowSleep { id } => {
+                    // Without logind there is nobody to tell.
+                    let _ = self.allow_sleep.send(id);
+                }
+                Action::ExplainUnsureSleep => eprintln!(
+                    "sleep: nothing confirmed the lock in time, so your screen may be visible after \
+                 waking"
+                ),
+                Action::ExplainUnconfirmedLock => eprintln!(
+                    "lock: the command finished within 2 seconds and nothing confirmed the lock, so \
+                 the screen counts as unlocked. If you didn't unlock it yourself, use a command \
+                 that runs until you do, without \"&\" or a daemon option"
+                ),
+            }
+        }
+        self.runner.start(jobs);
     }
 }
 
@@ -222,71 +302,6 @@ fn answer(request: Request, manager: &Manager, now: Instant) -> (Option<Event>, 
         // The socket and the main loop take care of these.
         Request::Subscribe {} | Request::Reload {} | Request::Stop {} => (None, Reply::done()),
     }
-}
-
-fn carry_out(
-    config: &Config,
-    runner: &mut Runner,
-    allow_sleep: &mpsc::UnboundedSender<u32>,
-    actions: Vec<Action>,
-) {
-    let step = |name: &StepName| config.steps.iter().find(|step| step.name == *name);
-    let mut jobs = Vec::new();
-    for action in actions {
-        match action {
-            Action::Run(name) => {
-                let Some(step) = step(&name) else { continue };
-                let Some(work) = work(step) else { continue };
-                let job = Job {
-                    label: name.to_string(),
-                    work,
-                };
-                if name == StepName::Lock {
-                    runner.lock.start(job);
-                } else {
-                    jobs.push(job);
-                }
-            }
-            Action::Resume(name) => {
-                if let Some(command) = step(&name).and_then(|step| step.resume.clone()) {
-                    jobs.push(Job {
-                        label: format!("{name} resume"),
-                        work: Work::Command(command),
-                    });
-                }
-            }
-            Action::RunBeforeSleep => {
-                if let Some(command) = config.sleep.before.clone() {
-                    runner.start_before_sleep(Job {
-                        label: "sleep before".into(),
-                        work: Work::Command(command),
-                    });
-                }
-            }
-            Action::RunAfterSleep => {
-                if let Some(command) = config.sleep.after.clone() {
-                    jobs.push(Job {
-                        label: "sleep after".into(),
-                        work: Work::Command(command),
-                    });
-                }
-            }
-            Action::AllowSleep { id } => {
-                // Without logind there is nobody to tell.
-                let _ = allow_sleep.send(id);
-            }
-            Action::ExplainUnsureSleep => eprintln!(
-                "sleep: nothing confirmed the lock in time, so your screen may be visible after \
-                 waking"
-            ),
-            Action::ExplainUnconfirmedLock => eprintln!(
-                "lock: the command finished within 2 seconds and nothing confirmed the lock, so \
-                 the screen counts as unlocked. If you didn't unlock it yourself, use a command \
-                 that runs until you do, without \"&\" or a daemon option"
-            ),
-        }
-    }
-    runner.start(jobs);
 }
 
 /// What a step does: its own command, or what Stasis can do without one.
