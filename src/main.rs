@@ -1,190 +1,28 @@
-use std::error::Error;
-use std::future::pending;
+use std::io::Write;
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
 
-use stasis::commands::{Job, Runner, Work};
-use stasis::config::{self, Config, StepConfig};
-use stasis::manager::{Action, Event, Manager, SleepRules};
-use stasis::sources::logind;
-use stasis::sources::wayland::IdleWatch;
-use stasis::step::{Step, StepName};
-use tokio::sync::mpsc;
+use stasis::cli::{self, Command};
+use stasis::daemon;
 
-/// Long enough not to fire between keystrokes.
-const IDLE_SIGNAL: Duration = Duration::from_secs(5);
-
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
-    match start().await {
+fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let result = match cli::parse(&args) {
+        Ok(Command::Start) => daemon::start().map_err(|error| error.to_string()),
+        Ok(command) => cli::ask(&command).map(|text| {
+            // Nobody has to read it to the end, as with `stasis info | head -1`.
+            let _ = writeln!(std::io::stdout(), "{text}");
+        }),
+        Err(error) => Err(error),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("stasis: {error}");
             ExitCode::FAILURE
         }
-    }
-}
-
-async fn start() -> Result<(), Box<dyn Error>> {
-    let path = config::path()?;
-    if !path.exists() {
-        return Err(format!(
-            "there is no config at {}. Copy examples/stasis.kugi there to start",
-            path.display()
-        )
-        .into());
-    }
-    let config = config::load(path.to_str().ok_or("the config path isn't valid UTF-8")?)?;
-    let manager = Manager::new(
-        config
-            .steps
-            .iter()
-            .map(|step| Step {
-                name: step.name.clone(),
-                at: step.at,
-            })
-            .collect(),
-        SleepRules {
-            lock_first: config.sleep.lock_first,
-            before: config.sleep.before.is_some(),
-        },
-    );
-    // A step sooner than the usual signal needs the signal sooner too.
-    let signal_after = manager
-        .shortest_wait()
-        .map_or(IDLE_SIGNAL, |wait| wait.min(IDLE_SIGNAL));
-    let idle = IdleWatch::connect(signal_after)?;
-    eprintln!("stasis: ready, {} steps", config.steps.len());
-    run(&config, manager, idle).await
-}
-
-async fn run(
-    config: &Config,
-    mut manager: Manager,
-    mut idle: IdleWatch,
-) -> Result<(), Box<dyn Error>> {
-    let (sender, mut events) = mpsc::unbounded_channel();
-    let (allow_sleep, sleep_allowed) = mpsc::unbounded_channel();
-    tokio::spawn(logind::watch(sender, sleep_allowed));
-    let mut runner = Runner::default();
-    loop {
-        let event = tokio::select! {
-            event = idle.next() => Some(event?),
-            Some(event) = events.recv() => Some(event),
-            succeeded = runner.lock.exited() => Some(Event::LockCommandExited { succeeded }),
-            _ = runner.before_sleep.exited() => Some(Event::BeforeSleepExited),
-            () = until(manager.next_wake()) => None,
-        };
-        let now = Instant::now();
-        let actions = match event {
-            Some(event) => manager.handle(event, now),
-            None => manager.wake(now),
-        };
-        carry_out(config, &mut runner, &allow_sleep, actions);
-    }
-}
-
-fn carry_out(
-    config: &Config,
-    runner: &mut Runner,
-    allow_sleep: &mpsc::UnboundedSender<u32>,
-    actions: Vec<Action>,
-) {
-    let step = |name: &StepName| config.steps.iter().find(|step| step.name == *name);
-    let mut jobs = Vec::new();
-    for action in actions {
-        match action {
-            Action::Run(name) => {
-                let Some(step) = step(&name) else { continue };
-                let Some(work) = work(step) else { continue };
-                let job = Job {
-                    label: name.to_string(),
-                    work,
-                };
-                if name == StepName::Lock {
-                    runner.lock.start(job);
-                } else {
-                    jobs.push(job);
-                }
-            }
-            Action::Resume(name) => {
-                if let Some(command) = step(&name).and_then(|step| step.resume.clone()) {
-                    jobs.push(Job {
-                        label: format!("{name} resume"),
-                        work: Work::Command(command),
-                    });
-                }
-            }
-            Action::RunBeforeSleep => {
-                if let Some(command) = config.sleep.before.clone() {
-                    runner.start_before_sleep(Job {
-                        label: "sleep before".into(),
-                        work: Work::Command(command),
-                    });
-                }
-            }
-            Action::RunAfterSleep => {
-                if let Some(command) = config.sleep.after.clone() {
-                    jobs.push(Job {
-                        label: "sleep after".into(),
-                        work: Work::Command(command),
-                    });
-                }
-            }
-            Action::AllowSleep { id } => {
-                // Without logind there is nobody to tell.
-                let _ = allow_sleep.send(id);
-            }
-            Action::ExplainUnsureSleep => eprintln!(
-                "sleep: nothing confirmed the lock in time, so your screen may be visible after \
-                 waking"
-            ),
-            Action::ExplainUnconfirmedLock => eprintln!(
-                "lock: the command finished within 2 seconds and nothing confirmed the lock, so \
-                 the screen counts as unlocked. If you didn't unlock it yourself, use a command \
-                 that runs until you do, without \"&\" or a daemon option"
-            ),
-        }
-    }
-    runner.start(jobs);
-}
-
-/// What a step does: its own command, or what Stasis can do without one.
-fn work(step: &StepConfig) -> Option<Work> {
-    match (&step.run, &step.name) {
-        (Some(command), _) => Some(Work::Command(command.clone())),
-        (None, StepName::Suspend) => Some(Work::Suspend),
-        (None, _) => None,
-    }
-}
-
-async fn until(due: Option<Instant>) {
-    match due {
-        Some(due) => tokio::time::sleep_until(due.into()).await,
-        None => pending().await,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_suspend_does_something_without_a_command() {
-        let step = |name, run: Option<&str>| StepConfig {
-            name,
-            at: Duration::from_secs(1),
-            run: run.map(Into::into),
-            resume: None,
-        };
-        let custom = StepName::Custom("suspend".into());
-        for name in [StepName::Lock, StepName::ScreenOff, custom] {
-            assert_eq!(work(&step(name, None)), None);
-        }
-        assert_eq!(work(&step(StepName::Suspend, None)), Some(Work::Suspend));
-        assert_eq!(
-            work(&step(StepName::Suspend, Some("zzz"))),
-            Some(Work::Command("zzz".into()))
-        );
     }
 }

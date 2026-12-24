@@ -1,5 +1,9 @@
+pub mod cli;
 pub mod commands;
 pub mod config;
+pub mod daemon;
 pub mod manager;
+pub mod protocol;
+pub mod socket;
 pub mod sources;
 pub mod step;

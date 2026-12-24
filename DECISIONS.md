@@ -15,6 +15,19 @@ When a decision changes, add a new entry and mark the old one "Replaced by" with
 
 -->
 
+## 2026-12-24: A pause stops the countdown and nothing else
+
+- **Why:** a forgotten pause shouldn't leave a sleeping laptop unlocked. Going to sleep and `loginctl lock-session` still lock the screen
+- **Also:** pausing counts as being back, so a dimmed screen recovers, and the end of a pause starts a full countdown. Paused and locked at once shows as `locked`, with the pause in `holds`
+- **Cost:** a pause can't be used to stop the lock before sleep. `lock-first false` does that
+- **Decided by:** owner
+
+## 2026-12-24: The socket adds `info` and a list of steps to the spec
+
+- **Why:** a command that only wants the state once shouldn't have to subscribe, and `stasis info` shows the order the steps run in
+- **Also:** unknown fields in a request are errors, so a typo can't turn a short pause into an endless one. `profile` and `power` stay out until Stasis knows them
+- **Decided by:** agent with the owner's yes
+
 ## 2026-12-23: Before sleep, a locker counts as covering the screen after 1 second
 
 - **Why:** the compositor tells only the locker when the screen is covered, and `hyprlock` or `swaylock` keep running until you unlock. If logind says locked, there is no wait at all. Otherwise a locker still running after a second is taken as good
