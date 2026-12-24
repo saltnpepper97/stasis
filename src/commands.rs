@@ -135,12 +135,9 @@ async fn run(job: Job) -> bool {
 
 async fn suspend() -> Result<(), String> {
     match timeout(LIMIT, logind::suspend()).await {
-        Ok(result) => result.map_err(|error| {
-            format!(
-                "logind didn't suspend the computer: {}",
-                crate::log::bus_error(&error)
-            )
-        }),
+        Ok(result) => {
+            result.map_err(|error| format!("logind didn't suspend the computer: {}", error))
+        }
         Err(_) => Err("logind didn't answer in time".into()),
     }
 }

@@ -35,7 +35,7 @@ pub async fn watch(events: UnboundedSender<Event>) {
         log!(
             Warn,
             "apps: the session bus isn't available, so apps can't ask Stasis to wait: {}",
-            crate::log::bus_error(&error)
+            error
         );
     }
     send(Vec::new());
@@ -59,7 +59,7 @@ async fn serve(send: &impl Fn(Vec<Holder>)) -> zbus::Result<()> {
             log!(
                 Warn,
                 "apps: can't hear what apps ask of other programs: {}",
-                crate::log::bus_error(&error)
+                error
             );
             None
         }
@@ -120,7 +120,7 @@ async fn serve(send: &impl Fn(Vec<Holder>)) -> zbus::Result<()> {
                     requests.end_elsewhere(&client, &id, &told)
                 }
                 Err(error) => {
-                    log!(Warn, "apps: no longer hears what apps ask of other programs: {}", crate::log::bus_error(&error));
+                    log!(Warn, "apps: no longer hears what apps ask of other programs: {}", error);
                     listener = None;
                     let saver = requests.answered_only_by(SERVICE, "", u64::MAX);
                     requests.answered_only_by(PORTAL, "", u64::MAX) || saver
@@ -167,7 +167,7 @@ async fn serve(send: &impl Fn(Vec<Holder>)) -> zbus::Result<()> {
                         log!(
                             Warn,
                             "apps: dropped a request, as its end could be missed: {}",
-                            crate::log::bus_error(&error)
+                            error
                         );
                         true
                     });

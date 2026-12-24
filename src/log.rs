@@ -2,7 +2,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::fmt;
 use std::io::Write;
 
 use serde::{Deserialize, Serialize};
@@ -31,16 +30,6 @@ pub fn enabled(level: Level) -> bool {
     level <= LEVEL.get()
 }
 
-/// A connection error includes the address from the environment. A reply
-/// can contain anything the other program sent.
-pub fn bus_error(error: &zbus::Error) -> &str {
-    match error {
-        zbus::Error::Address(_) => "invalid bus address",
-        zbus::Error::MethodError(name, ..) => name.as_str(),
-        _ => error.description().unwrap_or("no answer"),
-    }
-}
-
 // At most 500 KiB of text, even if every line is as long as it can be.
 const KEEP: usize = 500;
 const LONGEST: usize = 1024;
@@ -49,31 +38,26 @@ pub fn recent() -> Vec<String> {
     LINES.with_borrow(|lines| lines.iter().map(ToString::to_string).collect())
 }
 
-/// Stop formatting as soon as the line is full. A step name can be as long
-/// as the config, and can even have line breaks in it.
-#[derive(Default)]
-struct Line(String);
-
-impl fmt::Write for Line {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        for c in text.chars() {
-            let c = if c.is_control() { ' ' } else { c };
-            if self.0.len() + c.len_utf8() > LONGEST {
-                return Err(fmt::Error);
-            }
-            self.0.push(c);
-        }
-        Ok(())
+/// Writes a message, which can have several lines, such as a config mistake.
+pub fn write(message: &str) {
+    for line in message.lines() {
+        let line = short(line);
+        // There is nowhere left to say that this failed.
+        let _ = writeln!(std::io::stderr(), "{line}");
+        remember(line);
     }
 }
 
-pub fn write(message: fmt::Arguments<'_>) {
-    let mut line = Line::default();
-    // A long line still has a useful beginning.
-    let _ = fmt::write(&mut line, message);
-    // There is nowhere left to say that this failed.
-    let _ = writeln!(std::io::stderr(), "{}", line.0);
-    remember(line.0);
+/// Other programs can send any text.
+fn short(line: &str) -> String {
+    let mut short = String::new();
+    for c in line.chars() {
+        if short.len() + c.len_utf8() > LONGEST {
+            break;
+        }
+        short.push(if c.is_control() { ' ' } else { c });
+    }
+    short
 }
 
 fn remember(line: String) {
@@ -90,7 +74,7 @@ fn remember(line: String) {
 macro_rules! log {
     ($level:ident, $($line:tt)*) => {{
         if crate::log::enabled(crate::log::Level::$level) {
-            crate::log::write(format_args!($($line)*));
+            crate::log::write(&format!($($line)*));
         }
     }};
 }
@@ -109,10 +93,9 @@ mod tests {
     }
 
     #[test]
-    fn even_a_long_message_fits_on_one_line() {
-        let mut line = Line::default();
-        let text = "é".repeat(1024);
-        let _ = fmt::write(&mut line, format_args!("a\nb{text}"));
-        assert_eq!(line.0, format!("a b{}", "é".repeat(510)));
+    fn a_line_stays_short_and_harmless() {
+        assert_eq!(short("a\x1b[31mb"), "a [31mb");
+        let long = short(&format!("a{}", "é".repeat(LONGEST)));
+        assert_eq!(long, format!("a{}", "é".repeat(511)));
     }
 }

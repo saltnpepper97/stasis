@@ -24,7 +24,7 @@ pub async fn watch(events: UnboundedSender<Event>, mut allow_sleep: UnboundedRec
             Warn,
             "logind: not available, so Stasis can't lock before sleep, and only the lock \
              command shows whether the screen is locked: {}",
-            crate::log::bus_error(&error)
+            error
         );
     }
     // The receiver is only gone when Stasis stops.
@@ -183,7 +183,7 @@ async fn delay_sleep(bus: &Connection) -> Option<OwnedFd> {
                 Warn,
                 "logind: won't wait for Stasis before sleep, so the screen may lock too late: \
                  {}",
-                crate::log::bus_error(&error)
+                error
             );
             None
         }

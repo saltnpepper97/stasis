@@ -17,7 +17,7 @@ pub async fn watch(power: UnboundedSender<Power>) {
             Warn,
             "power: the system bus isn't available, so Stasis doesn't notice when you plug in \
              or unplug: {}",
-            crate::log::bus_error(&error)
+            error
         );
     }
 }
@@ -41,7 +41,7 @@ async fn listen(power: &UnboundedSender<Power>) -> zbus::Result<()> {
                     Warn,
                     "power: couldn't ask UPower, so Stasis may not notice when you plug in or \
                      unplug: {}",
-                    crate::log::bus_error(&error)
+                    error
                 );
             }
         }

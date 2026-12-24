@@ -54,11 +54,7 @@ impl Notifier {
         self.open.insert(name.clone(), open);
         self.tasks.spawn(async move {
             if let Err(error) = look_after(&name, notification, closed).await {
-                log!(
-                    Warn,
-                    "{name}: trouble with the notification: {}",
-                    crate::log::bus_error(&error)
-                );
+                log!(Warn, "{name}: trouble with the notification: {}", error);
             }
         });
     }
@@ -99,11 +95,7 @@ async fn look_after(
     loop {
         let shown = show_patiently(name, &bus, &service, &notification).await;
         if let Err(error) = &shown {
-            log!(
-                Warn,
-                "{name}: can't show a notification yet: {}",
-                crate::log::bus_error(error)
-            );
+            log!(Warn, "{name}: can't show a notification yet: {}", error);
         }
         // Another service knows nothing of this notification. From here on it
         // is asked directly: by name, one that crashes would start forever.

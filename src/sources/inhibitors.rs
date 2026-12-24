@@ -24,7 +24,7 @@ pub async fn watch(events: UnboundedSender<Event>) {
             Warn,
             "logind: not available, so Stasis can't tell which programs want to hold off \
              suspend: {}",
-            crate::log::bus_error(&error)
+            error
         );
     }
     send(Vec::new());
@@ -46,7 +46,7 @@ async fn listen(send: &impl Fn(Vec<Holder>)) -> zbus::Result<()> {
                     log!(
                         Warn,
                         "logind: couldn't ask which programs want to hold off suspend: {}",
-                        crate::log::bus_error(&error)
+                        error
                     );
                 }
                 Vec::new()

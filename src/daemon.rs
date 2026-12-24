@@ -118,7 +118,7 @@ fn first_load() -> (Config, Option<Problem>) {
         log::set(config.settings(&Mode::default()).log);
         log!(
             Error,
-            "config: using the last one that worked, as this one can't be used. Run stasis check"
+            "config: using the last one that worked, as this one can't be used\n{error}"
         );
         let title = "Your config can't be used, so Stasis uses the last one that worked";
         return (
@@ -164,14 +164,14 @@ fn first_load() -> (Config, Option<Problem>) {
         Some(locker) => {
             log!(
                 Error,
-                "config: only locking the screen, with {locker}, as your config can't be used. Run stasis check"
+                "config: only locking the screen, with {locker}, as your config can't be used\n{error}"
             );
             "Your config can't be used, so Stasis only locks the screen"
         }
         None => {
             log!(
                 Error,
-                "config: yours can't be used. Run stasis check\n{}",
+                "config: yours can't be used\n{error}\n{}",
                 first::no_locker()
             );
             "Your config can't be used and there is no locker, so the screen won't lock"
@@ -190,13 +190,8 @@ fn first_load() -> (Config, Option<Problem>) {
 fn load(mode: &Mode) -> Result<Config, String> {
     let config = config::load(&config::find()?).map_err(|error| error.to_string())?;
     log::set(config.settings(mode).log);
-    // The source lines in a report can contain private commands.
     for warning in &config.warnings {
-        log!(
-            Warn,
-            "config: {}",
-            warning.lines().next().unwrap_or_default()
-        );
+        log!(Warn, "config: {warning}");
     }
     Ok(config)
 }
@@ -404,10 +399,7 @@ impl Daemon {
                 }
                 self.show_mistake("Not reloaded, so nothing changed", &error);
                 let error = format!("not reloaded, so nothing changed\n{error}");
-                log!(
-                    Error,
-                    "config: not reloaded, so nothing changed. Run stasis check"
-                );
+                log!(Error, "config: {error}");
                 return Reply::error(error);
             }
         };

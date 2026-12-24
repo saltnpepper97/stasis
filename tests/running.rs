@@ -1652,7 +1652,7 @@ profile "more" { log "debug" }
 }
 
 #[test]
-fn the_log_shows_what_stasis_said_without_private_commands() {
+fn the_log_shows_what_stasis_said_but_not_what_it_ran() {
     let stasis = Stasis::start(
         "recent",
         r#"
@@ -1669,7 +1669,9 @@ step "test" { at 1h, run "false private" }
     assert!(log.contains("defined twice"));
     assert!(log.contains("stasis: ready"));
     assert!(log.contains("the command failed"));
-    assert!(!log.contains("private") && !log.contains("secret") && !log.contains("unix:path="));
+    // A mistake comes with its place.
+    assert!(log.contains("stasis.kugi:"), "{log}");
+    assert!(!log.contains("private"), "{log}");
     assert_eq!(stasis.tell(&["log"]), log);
     assert_eq!(log, stasis.folder.messages().trim());
 }
