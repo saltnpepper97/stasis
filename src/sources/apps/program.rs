@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
+use tokio::sync::oneshot;
 use zbus::Connection;
 
 use crate::sources::bus::{BUS, BUS_PATH};
@@ -22,7 +23,12 @@ pub async fn name(bus: &Connection, client: &str) -> Option<String> {
         .await;
     // It may be gone already, and then its request ends too.
     let id: u32 = reply.ok()?.body().deserialize().ok()?;
-    name_in(&Path::new("/proc").join(id.to_string()))
+    let process = Path::new("/proc").join(id.to_string());
+    // The app decides what is there, so reading it may take forever. Neither the
+    // lock nor the end of Stasis may wait for this thread.
+    let (sender, name) = oneshot::channel();
+    std::thread::spawn(move || sender.send(name_in(&process)));
+    name.await.ok()?
 }
 
 fn name_in(process: &Path) -> Option<String> {
