@@ -19,9 +19,9 @@ pub struct Config {
 }
 
 impl Config {
-    /// The steps in one line, in the order they run.
+    /// The steps that run by themselves in one line, in that order.
     pub fn order(&self) -> String {
-        let mut steps: Vec<_> = self.steps.iter().collect();
+        let mut steps: Vec<_> = self.steps.iter().filter(|step| step.enabled).collect();
         steps.sort_by_key(|step| step.at);
         show_steps(steps.iter().map(|step| (step.name.as_str(), step.at)))
     }
@@ -53,6 +53,8 @@ pub struct StepConfig {
     /// Only `suspend` can go without, and then logind suspends the computer.
     pub run: Option<String>,
     pub resume: Option<String>,
+    /// Whether it runs by itself.
+    pub enabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -74,6 +76,12 @@ struct Block<R = String> {
     at: Duration,
     run: R,
     resume: Option<String>,
+    #[serde(default = "yes")]
+    enabled: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl<R: Into<Option<String>>> Block<R> {
@@ -83,6 +91,7 @@ impl<R: Into<Option<String>>> Block<R> {
             at: self.at,
             run: self.run.into(),
             resume: self.resume,
+            enabled: self.enabled,
         }
     }
 }

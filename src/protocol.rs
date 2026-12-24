@@ -96,7 +96,7 @@ pub struct Info {
     pub paused_until_ms: Option<u64>,
     /// What keeps the computer awake.
     pub holds: Vec<Hold>,
-    /// All steps, the soonest first.
+    /// The steps that run by themselves, the soonest first.
     pub steps: Vec<StepInfo>,
 }
 
@@ -149,6 +149,7 @@ impl Info {
             steps: manager
                 .steps()
                 .iter()
+                .filter(|step| step.enabled)
                 .map(|step| StepInfo {
                     step: step.name.as_str().into(),
                     after_ms: ms(step.at),
@@ -210,6 +211,7 @@ mod tests {
         let steps = vec![Step {
             name: StepName::Lock,
             at: Duration::from_secs(300),
+            enabled: true,
         }];
         let rules = SleepRules {
             lock_first: true,

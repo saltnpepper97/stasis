@@ -15,6 +15,13 @@ When a decision changes, add a new entry and mark the old one "Replaced by" with
 
 -->
 
+## 2026-12-24: `enabled false` only stops a step from running by itself
+
+- **Why:** the spec's "presenting" profile turns `lock` off. Closing the laptop afterwards shouldn't let it sleep unlocked. Before sleep, on `loginctl lock-session` and with `stasis run`, the step still runs
+- **Instead of:** treating the step as if it weren't there, as the spec's "turns the step off" could be read
+- **Cost:** someone who never wants a lock before sleep has to set `lock-first false`
+- **Decided by:** owner
+
 ## 2026-12-24: The names of the built-in steps are reserved
 
 - **Why:** `step "lock"` wouldn't count as the real lock, and `stasis run lock` could run the wrong one

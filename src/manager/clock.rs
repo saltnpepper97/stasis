@@ -214,8 +214,9 @@ impl Clock {
 }
 
 fn usual_plan(steps: &[Step]) -> Vec<Due> {
+    let steps = steps.iter().enumerate().filter(|(_, step)| step.enabled);
     let due = |(step, Step { at, .. }): (usize, &Step)| Due { after: *at, step };
-    steps.iter().enumerate().map(due).collect()
+    steps.map(due).collect()
 }
 
 /// The steps that run again after input on the lock screen. Those after
@@ -259,6 +260,7 @@ mod tests {
             .map(|&(step, at)| Step {
                 name: name(step),
                 at: secs(at),
+                enabled: true,
             })
             .collect();
         let mut clock = Clock::new(steps);
@@ -341,6 +343,7 @@ mod tests {
         let mut clock = Clock::new(vec![Step {
             name: StepName::Lock,
             at: Duration::MAX,
+            enabled: true,
         }]);
         clock.idle(start);
 

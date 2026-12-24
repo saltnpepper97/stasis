@@ -26,3 +26,4 @@ Bad:  "Refactored SleepManager::prepare()." -->
 - `stasis check` looks for mistakes in your config, or in any other file, and shows the order the steps run in.
 - A second Stasis no longer starts while one is running.
 - Your own steps can't be called exactly `lock`, `screen-off` or `suspend`, as those are built in. Any other name works, such as `lock-a`.
+- `enabled false` in a step stops it from running by itself. You can still run it with `stasis run`, and `lock` still locks before sleep and on `loginctl lock-session`.
