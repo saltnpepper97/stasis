@@ -7,7 +7,38 @@
 // A "!" switches off what comes after it. Remove it to switch that part on.
 
 
-// What happens when you walk away
+// Notifications from Stasis itself
+
+notifications {
+  // Say when a timed pause ends, as after: stasis pause for 30m
+  resume true
+  // A name from your icon theme, or a path. A warn can have its own.
+  icon "stasis"
+}
+
+
+// What keeps your computer awake
+//
+// To see what does so right now, run: stasis blame
+
+keep-awake {
+  // Apps can ask for it, as many video players do. With false, they are ignored.
+  // Programs that ask logind only hold off suspend, so the screen still locks.
+  inhibitors true
+}
+
+
+// Around sleep, also when you close the lid or suspend by hand
+
+sleep {
+  // Lock first, so nobody sees your screen after waking.
+  lock-first true
+  ! before "playerctl pause"
+  ! after "notify-send 'Welcome back'"
+}
+
+
+// Steps: what happens when you walk away
 //
 // Times count from the moment you stop using the computer, so lock comes one
 // minute after dim here. Steps at the same time run in the order they have in
@@ -47,27 +78,6 @@ suspend {
 }
 
 
-// Around sleep, also when you close the lid or suspend by hand
-
-sleep {
-  // Lock first, so nobody sees your screen after waking.
-  lock-first true
-  ! before "playerctl pause"
-  ! after "notify-send 'Welcome back'"
-}
-
-
-// What keeps your computer awake
-//
-// To see what does so right now, run: stasis blame
-
-keep-awake {
-  // Apps can ask for it, as many video players do. With false, they are ignored.
-  // Programs that ask logind only hold off suspend, so the screen still locks.
-  inhibitors true
-}
-
-
 // On battery
 //
 // Only what differs from the settings above.
@@ -98,14 +108,4 @@ profile "night" {
   inherit false
   lock { at 2m, run "hyprlock" }
   suspend { at 5m }
-}
-
-
-// Notifications from Stasis itself
-
-notifications {
-  // Say when a timed pause ends, as after: stasis pause for 30m
-  resume true
-  // A name from your icon theme, or a path. A warn can have its own.
-  icon "stasis"
 }
