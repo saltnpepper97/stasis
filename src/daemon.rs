@@ -641,6 +641,13 @@ impl Daemon {
 /// What a request changes, if anything, and what to say.
 fn answer(request: Request, manager: &Manager, now: Instant) -> (Option<Event>, Reply) {
     match request {
+        Request::Log {} => (
+            None,
+            Reply {
+                lines: Some(log::recent()),
+                ..Reply::done()
+            },
+        ),
         Request::Pause { for_ms: None } => (Some(Event::Paused { until: None }), Reply::done()),
         Request::Pause { for_ms: Some(0) } => (None, Reply::error("for_ms must be more than 0")),
         Request::Pause { for_ms: Some(ms) } => match now.checked_add(Duration::from_millis(ms)) {

@@ -28,6 +28,9 @@ fn main() -> ExitCode {
 }
 
 fn print(text: String) {
+    if text.is_empty() {
+        return;
+    }
     // Nobody has to read it to the end, as with `stasis info | head -1`.
     let _ = writeln!(std::io::stdout(), "{text}");
 }

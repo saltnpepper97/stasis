@@ -1650,3 +1650,61 @@ profile "more" { log "debug" }
     let messages = stasis.folder.messages();
     assert!(!messages.contains("reloaded") && !messages.contains("private"));
 }
+
+#[test]
+fn the_log_shows_what_stasis_said_without_private_commands() {
+    let stasis = Stasis::start(
+        "recent",
+        r#"
+log "debug"
+! step "off" { at 1h, at 2h, run "echo secret" }
+step "test" { at 1h, run "false private" }
+"#,
+    );
+    stasis.tell(&["run", "test"]);
+    wait_for("the failure", || {
+        stasis.folder.messages().contains("the command failed")
+    });
+    let log = stasis.tell(&["log"]);
+    assert!(log.contains("defined twice"));
+    assert!(log.contains("stasis: ready"));
+    assert!(log.contains("the command failed"));
+    assert!(!log.contains("private") && !log.contains("secret") && !log.contains("unix:path="));
+    assert_eq!(stasis.tell(&["log"]), log);
+    assert_eq!(log, stasis.folder.messages().trim());
+}
+
+#[test]
+fn an_empty_log_prints_nothing() {
+    let stasis = Stasis::start("quiet", r#"log "error""#);
+    let answer = stasis.ask(&["log"]);
+    assert!(answer.status.success());
+    assert!(answer.stdout.is_empty());
+}
+
+#[test]
+fn even_a_full_log_fits_in_one_reply() {
+    use stasis::protocol::Request;
+
+    let name = "é".repeat(600);
+    let config = format!(
+        r#"
+step "{name}" {{ at 1h, run "true" }}
+profile "tv" {{ log "info" }}
+"#
+    );
+    let stasis = Stasis::start("full", &config);
+    let folder = stasis.folder.0.join("stasis");
+    for name in ["tv", "none"].into_iter().cycle().take(502) {
+        let request = Request::Profile {
+            name: Some(name.into()),
+        };
+        assert!(stasis::socket::ask(&folder, &request).unwrap().ok);
+    }
+    let log = stasis.tell(&["log"]);
+    assert_eq!(log.lines().count(), 500);
+    for (line, name) in log.lines().zip(["tv", "none"].into_iter().cycle()) {
+        assert!(line.contains(&format!("profile {name}.")));
+        assert!((1023..=1024).contains(&line.len()));
+    }
+}

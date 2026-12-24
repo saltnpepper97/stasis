@@ -43,3 +43,4 @@ Bad:  "Refactored SleepManager::prepare()." -->
 - Apps that ask the desktop portal, as many Flatpak apps do, keep the computer awake too. If one only asks not to suspend, only `suspend` waits. If one only asks not to log out, nothing does.
 - `keep-awake { apps ["mpv", "steam_app_*"] }` keeps the computer awake while such an app has a window open. `no-suspend { apps [...] }` only holds off `suspend`. Your compositor has to share its list of windows, and Stasis logs it if it doesn't.
 - `log "info"` sets how much Stasis says. Choose `error`, `warn`, `info` (the usual amount) or `debug`.
+- `stasis log` shows the last 500 log lines, oldest first. Stasis keeps them in memory only.

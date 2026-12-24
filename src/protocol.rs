@@ -12,6 +12,7 @@ use crate::manager::{self, Blocks, Manager, Source, State, Status};
 pub enum Request {
     // The braces make serde refuse unknown fields here too.
     Info {},
+    Log {},
     /// Without a time, the pause lasts until `Resume`.
     Pause {
         #[serde(
@@ -69,6 +70,9 @@ pub struct Reply {
     /// The names in the config, for `profile`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<String>,
+    /// Recent log lines, oldest first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<Vec<String>>,
     #[serde(flatten)]
     pub info: Option<Info>,
 }
@@ -248,6 +252,7 @@ mod tests {
                     for_ms: Some(1_800_000),
                 },
             ),
+            (r#"{"cmd":"log"}"#, Request::Log {}),
             (r#"{"cmd":"resume"}"#, Request::Resume {}),
             (r#"{"cmd":"toggle"}"#, Request::Toggle {}),
             (
