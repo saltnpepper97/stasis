@@ -143,16 +143,18 @@ profile "tv" { inherit false, sleep { before "h" } }
             let before = now
                 .replace(r#","notifications":{"resume":false,"icon":"j"}"#, "")
                 .replace(r#","notifications":{"resume":true,"icon":"stasis"}"#, "");
-            // The one in between had no apps or media yet.
+            // The one in between had no apps, media or gamepads yet.
             let between = before
+                .replace(r#","gamepad":true"#, "")
                 .replace(r#","apps":[],"media":true}"#, "}")
                 .replace(r#","no_suspend":{"apps":[],"media":[]}"#, "")
                 .replace(r#","ignore":{"media":[],"remote_media":true}"#, "");
-            for new in ["apps", "media", "ignore"] {
+            for new in ["apps", "media", "ignore", "gamepad"] {
                 assert!(!between.contains(new), "{between}");
             }
             fs::write(&path, &between).unwrap();
-            read(&path).unwrap().unwrap();
+            let config = read(&path).unwrap().unwrap();
+            assert!(config.settings(&Default::default()).keep_awake.gamepad);
             let before = between.replace(r#","keep_awake":{"inhibitors":true}"#, "");
             assert!(!before.contains("notifications"), "{before}");
             assert!(!before.contains("keep_awake"), "{before}");

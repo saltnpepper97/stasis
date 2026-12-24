@@ -672,3 +672,16 @@ profile "own" { inherit false }
     assert!(count(&on_battery(None)));
     assert!(count(&with_profile("own")));
 }
+
+#[test]
+fn a_gamepad_counts_unless_switched_off() {
+    let text = r#"
+on-battery { keep-awake { gamepad false } }
+profile "play" { keep-awake { gamepad true } }
+"#;
+    let config = load("gamepad", text).unwrap();
+    let counts = |mode: &Mode| config.settings(mode).keep_awake.gamepad;
+    assert!(counts(&Mode::default()));
+    assert!(!counts(&on_battery(None)));
+    assert!(counts(&on_battery(Some("play"))));
+}

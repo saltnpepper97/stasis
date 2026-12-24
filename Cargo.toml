@@ -8,6 +8,8 @@ description = "An idle manager for Wayland"
 publish = false
 
 [dependencies]
+evdev = { version = "0.13.2", default-features = false }
+rustix = { version = "1", features = ["fs"] }
 # The trait for reading zbus signals. zbus brings it in anyway.
 futures-core = { version = "0.3.34", default-features = false }
 # Local until Kugi is published.

@@ -571,6 +571,35 @@ mod tests {
         assert_eq!(desk.manager.state(), State::Locked);
     }
 
+    #[test]
+    fn a_queued_release_counts_from_the_release_not_the_read() {
+        let mut desk = Desk::new(&[(dim(), 10)]);
+        desk.wait_until(3);
+        desk.send(Event::Used {
+            at: desk.at(3),
+            until: Some(desk.at(123)),
+        });
+        desk.wait_until(5);
+        desk.send(Event::Used {
+            at: desk.at(4),
+            until: None,
+        });
+        assert_eq!(desk.wait_until(14).done(), [(14, Run(dim()))]);
+
+        desk.send(Event::Active);
+        desk.wait_until(16);
+        desk.send(Event::Used {
+            at: desk.at(16),
+            until: None,
+        });
+        assert_eq!(desk.manager.next_wake(), None);
+        desk.wait_until(19).idle_from(15);
+        assert_eq!(
+            desk.wait_until(26).done(),
+            [(14, Resume(dim())), (26, Run(dim()))]
+        );
+    }
+
     /// The example config from the spec.
     fn spec_desk() -> Desk {
         Desk::new(&[(dim(), 240), (Lock, 300), (ScreenOff, 360), (Suspend, 1800)])
