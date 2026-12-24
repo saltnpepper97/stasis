@@ -38,6 +38,10 @@ pub enum Event {
     BeforeSleepExited,
     /// The computer woke up, or didn't sleep after all.
     Woke,
+    /// The user wants no steps to run, until a set time or until `Unpaused`.
+    Paused { until: Option<Instant> },
+    /// The user ended the pause.
+    Unpaused,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,12 +60,33 @@ pub enum Action {
     ExplainUnsureSleep,
 }
 
+/// What Stasis is doing right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    /// Someone is using the computer.
+    Awake,
+    /// The clock is running.
+    Counting,
+    Paused,
+    /// Wins over `Paused`, as both can be true.
+    Locked,
+}
+
+/// Stops the countdown, but not locking before sleep or when asked to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pause {
+    pub since: Instant,
+    /// `None` lasts until the user ends it.
+    pub until: Option<Instant>,
+}
+
 #[derive(Debug)]
 pub struct Manager {
     clock: Clock,
     lock: Lock,
     sleep: Sleep,
     sleep_rules: SleepRules,
+    pause: Option<Pause>,
 }
 
 impl Manager {
@@ -71,7 +96,38 @@ impl Manager {
             lock: Lock::default(),
             sleep: Sleep::default(),
             sleep_rules,
+            pause: None,
         }
+    }
+
+    pub fn state(&self) -> State {
+        if self.lock.is_locked() {
+            State::Locked
+        } else if self.pause.is_some() {
+            State::Paused
+        } else if self.clock.is_counting() {
+            State::Counting
+        } else {
+            State::Awake
+        }
+    }
+
+    pub fn pause(&self) -> Option<Pause> {
+        self.pause
+    }
+
+    /// All steps, the soonest first.
+    pub fn steps(&self) -> &[Step] {
+        self.clock.steps()
+    }
+
+    /// The step that runs next and when, unless something has to happen first.
+    pub fn next_step(&self) -> Option<(&StepName, Instant)> {
+        // No step runs on the way into sleep.
+        if self.pause.is_some() || !matches!(self.sleep, Sleep::Awake) {
+            return None;
+        }
+        self.clock.next()
     }
 
     /// The shortest time without input that a step waits for, so the caller
@@ -129,10 +185,28 @@ impl Manager {
             Event::Woke => {
                 self.sleep = Sleep::Awake;
                 let mut actions = vec![Action::RunAfterSleep];
-                actions.extend(resume(self.clock.restart(self.lock.is_locked(), now)));
+                actions.extend(self.restart(now));
                 actions
             }
+            // Asking for a pause means being back, so a dimmed screen recovers.
+            Event::Paused { until } => {
+                self.pause = Some(Pause { since: now, until });
+                self.restart(now)
+            }
+            Event::Unpaused => self.end_pause(now),
         }
+    }
+
+    fn end_pause(&mut self, now: Instant) -> Vec<Action> {
+        match self.pause.take() {
+            Some(_) => self.restart(now),
+            None => Vec::new(),
+        }
+    }
+
+    /// Starts a full countdown on the plan for the current lock state.
+    fn restart(&mut self, now: Instant) -> Vec<Action> {
+        resume(self.clock.restart(self.lock.is_locked(), now))
     }
 
     /// Takes a coming sleep as far as it can go now.
@@ -196,9 +270,11 @@ impl Manager {
             actions.push(Action::ExplainUnconfirmedLock);
             actions.extend(self.lock_changed(Some(change), now));
         }
+        if self.pause_end().is_some_and(|end| end <= now) {
+            actions.extend(self.end_pause(now));
+        }
         actions.extend(self.prepare_sleep(now));
-        // No step runs on the way into sleep.
-        if let Sleep::Awake = self.sleep {
+        if self.next_step().is_some() {
             for step in self.clock.advance(now) {
                 actions.push(self.run(step, now));
             }
@@ -209,11 +285,18 @@ impl Manager {
     /// When to call `wake` next. `None` means there is nothing to wait for.
     pub fn next_wake(&self) -> Option<Instant> {
         let next = match &self.sleep {
-            Sleep::Awake => self.clock.next_due(),
+            Sleep::Awake => self.next_step().map(|(_, at)| at),
             Sleep::Preparing(preparing) => Some(preparing.next_look(self.lock.covered_at())),
             Sleep::Allowed => None,
         };
-        next.into_iter().chain(self.lock.deadline()).min()
+        next.into_iter()
+            .chain(self.lock.deadline())
+            .chain(self.pause_end())
+            .min()
+    }
+
+    fn pause_end(&self) -> Option<Instant> {
+        self.pause?.until
     }
 }
 
@@ -841,5 +924,97 @@ mod tests {
             .hint(false)
             .send(Event::BeforeSleepExited);
         assert_eq!(desk.done(), [(100, RunBeforeSleep), (101, ALLOW)]);
+    }
+
+    #[test]
+    fn a_pause_stops_every_step_until_it_is_ended() {
+        let mut desk = spec_desk();
+        desk.wait_until(100).send(Event::Paused { until: None });
+        assert_eq!(desk.manager.state(), State::Paused);
+        assert_eq!(desk.manager.next_step(), None);
+        assert_eq!(desk.wait_until(9000).input().done(), []);
+
+        desk.send(Event::Unpaused);
+        assert_eq!(desk.manager.state(), State::Counting);
+        assert_eq!(desk.wait_until(9240).done(), [(9240, Run(dim()))]);
+    }
+
+    #[test]
+    fn a_timed_pause_ends_by_itself_with_a_full_countdown() {
+        let mut desk = spec_desk();
+        let until = Some(desk.at(1000));
+        desk.wait_until(100).send(Event::Paused { until });
+        assert_eq!(desk.wait_until(1299).done(), [(1240, Run(dim()))]);
+        assert_eq!(desk.manager.pause(), None);
+    }
+
+    #[test]
+    fn pausing_brings_a_dimmed_screen_back_once() {
+        let mut desk = spec_desk();
+        desk.wait_until(250).done();
+        desk.send(Event::Paused { until: None });
+        desk.send(Event::Unpaused);
+        assert_eq!(desk.done(), [(250, Resume(dim()))]);
+    }
+
+    #[test]
+    fn a_new_pause_replaces_the_old_one() {
+        let mut desk = Desk::new(&[(Lock, 300)]);
+        let until = Some(desk.at(50));
+        desk.send(Event::Paused { until });
+        desk.wait_until(10).send(Event::Paused { until: None });
+        assert_eq!(desk.wait_until(9000).done(), []);
+    }
+
+    #[test]
+    fn ending_a_pause_that_is_not_there_changes_nothing() {
+        let mut desk = spec_desk();
+        desk.wait_until(100).send(Event::Unpaused);
+        assert_eq!(desk.wait_until(240).done(), [(240, Run(dim()))]);
+    }
+
+    #[test]
+    fn a_paused_computer_still_locks_before_sleep_and_when_asked() {
+        for event in [SLEEP, Event::LockRequested] {
+            let mut desk = spec_desk();
+            desk.send(Event::Paused { until: None });
+            desk.send(event);
+            assert_eq!(desk.done(), [(0, Run(Lock))]);
+            assert_eq!(desk.manager.state(), State::Locked);
+        }
+    }
+
+    #[test]
+    fn a_pause_on_the_lock_screen_keeps_the_screen_on_until_it_ends() {
+        let mut desk = spec_desk();
+        desk.wait_until(310).input().done();
+        desk.send(Event::Paused { until: None });
+        assert_eq!(desk.manager.state(), State::Locked);
+        assert_eq!(desk.wait_until(9000).done(), []);
+        desk.send(Event::Unpaused);
+        assert_eq!(desk.wait_until(9060).done(), [(9060, Run(ScreenOff))]);
+    }
+
+    #[test]
+    fn a_pause_that_runs_out_during_sleep_ends_once() {
+        let mut desk = spec_desk();
+        let until = Some(desk.at(20));
+        desk.send(Event::Paused { until });
+        desk.hint(true).send(SLEEP);
+        desk.wait_until(50).send(Event::Woke);
+        assert_eq!(desk.done(), [(0, ALLOW), (50, RunAfterSleep)]);
+        assert_eq!(desk.wait_until(110).done(), [(110, Run(ScreenOff))]);
+    }
+
+    #[test]
+    fn the_state_names_the_next_step() {
+        let mut desk = spec_desk();
+        assert_eq!(desk.manager.next_step(), Some((&dim(), desk.at(240))));
+        desk.wait_until(300);
+        assert_eq!(desk.manager.state(), State::Locked);
+        assert_eq!(desk.manager.next_step(), Some((&ScreenOff, desk.at(360))));
+        desk.lock_exits(false).send(Event::Active);
+        assert_eq!(desk.manager.state(), State::Awake);
+        assert_eq!(desk.manager.next_step(), None);
     }
 }

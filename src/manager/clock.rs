@@ -136,6 +136,22 @@ impl Clock {
         start.checked_add(self.plan().get(self.done)?.after)
     }
 
+    /// The step that runs next and when, while the clock counts.
+    pub fn next(&self) -> Option<(&StepName, Instant)> {
+        let due = self.next_due()?;
+        let step = self.plan()[self.done].step;
+        Some((&self.steps[step].name, due))
+    }
+
+    pub fn is_counting(&self) -> bool {
+        self.idle_since.is_some()
+    }
+
+    /// All steps, the soonest first.
+    pub fn steps(&self) -> &[Step] {
+        &self.steps
+    }
+
     fn plan(&self) -> &[Due] {
         if self.on_lock_screen {
             &self.lock_screen_plan

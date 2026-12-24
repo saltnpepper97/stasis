@@ -11,13 +11,23 @@ pub enum StepName {
     Custom(String),
 }
 
+impl StepName {
+    /// The name alone, as other programs see it.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Lock => "lock",
+            Self::ScreenOff => "screen-off",
+            Self::Suspend => "suspend",
+            Self::Custom(name) => name,
+        }
+    }
+}
+
 impl fmt::Display for StepName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Lock => f.write_str("lock"),
-            Self::ScreenOff => f.write_str("screen-off"),
-            Self::Suspend => f.write_str("suspend"),
             Self::Custom(name) => write!(f, "step \"{name}\""),
+            built_in => f.write_str(built_in.as_str()),
         }
     }
 }
