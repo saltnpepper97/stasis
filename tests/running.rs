@@ -633,7 +633,7 @@ fn a_start_without_a_locker_is_not_worth_going_back_to() {
     };
     assert_eq!(title, "The screen won't lock, as there is no locker");
     assert!(
-        text.contains("swaylock") && text.contains("stasis.kugi"),
+        text.contains("swaylock") && text.contains("write its name in"),
         "{text}"
     );
     // The config itself is fine.
@@ -983,11 +983,23 @@ on-battery { notifications { icon "battery" } }
     }
     stasis.wait_for_log(&["dim"]);
     assert!(started.elapsed() < ms(2500), "the plug put it off");
+
+    // What to do around sleep is worth a fresh start, though.
+    stasis.folder.write_config(
+        r#"
+step "dim" { at 500ms, run "echo dim >> $LOG" }
+on-battery { sleep { lock-first false } }
+"#,
+    );
+    stasis.tell(&["reload"]);
+    stasis.wait_for_log(&["dim", "dim"]);
+    upower.order(Order::Battery(false));
+    stasis.wait_for_log(&["dim", "dim", "dim"]);
 }
 
 #[test]
 fn no_mistake_stays_on_screen_after_stasis() {
-    for end in ["TERM", "INT", "compositor"] {
+    for end in ["TERM", "compositor"] {
         let folder = first_start(end, &["swaylock"]);
         let bus = Bus::start(&folder.0.join("bus"));
         let notifications = Notifications::start(&bus);
@@ -997,12 +1009,45 @@ fn no_mistake_stays_on_screen_after_stasis() {
         if end == "compositor" {
             stasis.compositor = Compositor::start(&stasis.folder.0.join("other"));
         } else {
-            let id = stasis.daemon.id().to_string();
-            let sent = Command::new("kill").args(["-s", end, &id]).status();
-            assert!(sent.unwrap().success());
+            terminate(&stasis.daemon);
         }
         assert_eq!(notifications.next(), Notice::Closed(7), "{end}");
         let status = stasis.daemon.wait().unwrap();
         assert_eq!(status.success(), end != "compositor", "{end}");
     }
+}
+
+/// What the system does to stop a program.
+fn terminate(program: &Child) {
+    let sent = Command::new("kill").arg(program.id().to_string()).status();
+    assert!(sent.unwrap().success());
+}
+
+#[test]
+fn another_stasis_can_start_while_one_says_goodbye() {
+    let folder = first_start("goodbye", &["swaylock"]);
+    let bus = Bus::start(&folder.0.join("bus"));
+    let notifications = Notifications::start(&bus);
+    notifications.answers(false);
+    folder.write_config("lok { at 5m }");
+    let mut stasis = Stasis::launch_in(folder);
+    assert!(matches!(notifications.next(), Notice::Shown { .. }));
+    terminate(&stasis.daemon);
+    wait_for("the signal", || {
+        stasis.folder.messages().contains("stopped by the system")
+    });
+    assert!(stasis.daemon.try_wait().unwrap().is_none(), "no goodbye");
+
+    std::fs::remove_file(stasis.folder.0.join("wayland")).unwrap();
+    let (compositor, daemon) = launch(&stasis.folder);
+    let mut old = std::mem::replace(&mut stasis.daemon, daemon);
+    stasis.compositor = compositor;
+    stasis.wait_until_ready();
+    // The service never answers, which must not keep the old one.
+    wait_for("the old one to leave", || old.try_wait().unwrap().is_some());
+
+    // This command waits, so that the next one can start a new Stasis.
+    let asked = Instant::now();
+    stasis.tell(&["stop"]);
+    assert!(asked.elapsed() >= ms(400), "it didn't wait");
 }

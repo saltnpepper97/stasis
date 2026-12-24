@@ -97,7 +97,7 @@ pub fn config(locker: Option<&str>) -> Config {
 /// What to do after a first config was written without a locker.
 pub fn no_locker_yet(path: &Path) -> String {
     format!(
-        "Stasis found none of these: {}. Install one, turn on lock in {}, and run: stasis reload",
+        "Stasis found none of these: {}. Install one, write its name in {}, remove the \"!\" there, and run: stasis reload",
         LOCKERS.join(", "),
         path.display()
     )

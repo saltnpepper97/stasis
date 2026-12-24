@@ -30,7 +30,7 @@ const MISTAKE: &str = "config";
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn start() -> Result<(), Box<dyn Error>> {
-    let (_claim, listener) = open_socket()?;
+    let (claim, listener) = open_socket()?;
     let (config, problem) = first_load();
     // A profile that was forgotten shouldn't outlive a restart.
     let mode = Mode::default();
@@ -63,10 +63,24 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
         daemon.config_error = problem.not_in_use.then_some(problem.error);
     }
     daemon.publish();
-    if let Some(listener) = listener {
-        tokio::spawn(socket::serve(listener, asked, state));
+    let server = listener.map(|listener| tokio::spawn(socket::serve(listener, asked, state)));
+
+    let stopped_by = tokio::select! {
+        by = daemon.run(events, power, requests) => by,
+        () = system_stops() => Ok("the system"),
+    };
+    // Another Stasis may start from here on, even while a slow notification
+    // service keeps this one waiting.
+    if let Some(server) = server {
+        server.abort();
+        let _ = server.await;
     }
-    daemon.run(events, power, requests).await
+    drop(claim);
+    if let Ok(by) = &stopped_by {
+        eprintln!("stasis: stopped by {by}");
+    }
+    daemon.notifier.stop().await;
+    stopped_by.map(drop)
 }
 
 /// What the user has to know about the config at the start.
@@ -228,30 +242,13 @@ struct Daemon {
 }
 
 impl Daemon {
-    async fn run(
-        mut self,
-        events: mpsc::UnboundedReceiver<Event>,
-        power: mpsc::UnboundedReceiver<Power>,
-        requests: mpsc::UnboundedReceiver<Asked>,
-    ) -> Result<(), Box<dyn Error>> {
-        let result = tokio::select! {
-            result = self.follow(events, power, requests) => result,
-            signal = stop_signal() => {
-                eprintln!("stasis: stopped by {signal}");
-                Ok(())
-            }
-        };
-        self.notifier.stop().await;
-        result
-    }
-
     /// Does everything until a command stops it or the compositor is gone.
-    async fn follow(
+    async fn run(
         &mut self,
         mut events: mpsc::UnboundedReceiver<Event>,
         mut power: mpsc::UnboundedReceiver<Power>,
         mut requests: mpsc::UnboundedReceiver<Asked>,
-    ) -> Result<(), Box<dyn Error>> {
+    ) -> Result<&'static str, Box<dyn Error>> {
         loop {
             let event = tokio::select! {
                 event = self.idle.next() => Some(event?),
@@ -266,8 +263,7 @@ impl Daemon {
                 _ = self.runner.before_sleep.exited() => Some(Event::BeforeSleepExited),
                 Some((request, reply)) = requests.recv() => {
                     if request == (Request::Stop {}) {
-                        eprintln!("stasis: stopped by a command");
-                        return Ok(());
+                        return Ok("a command");
                     }
                     if request == (Request::Reload {}) {
                         let _ = reply.send(self.reload());
@@ -581,16 +577,16 @@ fn work(step: &StepConfig) -> Option<Work> {
     }
 }
 
-/// Waits until the system or Ctrl+C asks Stasis to stop.
-async fn stop_signal() -> &'static str {
-    let (terminate, interrupt) = (SignalKind::terminate(), SignalKind::interrupt());
-    match (signal(terminate), signal(interrupt)) {
-        (Ok(mut terminate), Ok(mut interrupt)) => tokio::select! {
-            _ = terminate.recv() => "the system",
-            _ = interrupt.recv() => "Ctrl+C",
-        },
+/// Waits until the system asks Stasis to stop, as `systemctl stop` does. Not
+/// Ctrl+C: noticing it would also stop a Stasis that a script started in the
+/// background, where it is ignored on purpose.
+async fn system_stops() {
+    match signal(SignalKind::terminate()) {
+        Ok(mut terminate) => {
+            terminate.recv().await;
+        }
         // It still stops, only without closing its notifications.
-        (Err(error), _) | (_, Err(error)) => {
+        Err(error) => {
             eprintln!("stasis: can't notice when the system wants it to stop: {error}");
             pending().await
         }
