@@ -14,6 +14,7 @@ Bad:  "Refactored SleepManager::prepare()." -->
 - Use `stasis watch --waybar` for updates as they happen. `stasis info --json` keeps the bar fields from 1.7.
 - Closing the lid pauses the countdown. Set `when-closed "run"` in `lid` to start a fresh countdown instead. Use `on-close` and `on-open` to run commands.
 - Using a game controller restarts the countdown, even on the lock screen. To ignore it, use `keep-awake { gamepad false }`.
+- `stasis dump`, `stasis trigger dpms` and `stasis trigger lock_screen` from 1.7 still work.
 - Running games keep the computer awake on compositors that list windows. Itch games need `gzip`. `stasis blame` shows the game and launcher. Use `extra-games` for games Stasis misses and `ignore { games ["aseprite"] }` for tools.
 - Runs your commands from `stasis.kugi` after you stop using the computer, and their `resume` commands when you come back.
 - Knows the screen is locked while your `lock` command runs. Input on the lock screen turns the screen back on, and then off again after the usual time. The `resume` command of `lock` waits until you unlock.
