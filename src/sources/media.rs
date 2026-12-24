@@ -50,8 +50,10 @@ pub async fn watch(streams: UnboundedSender<Vec<Stream>>) {
                 let _ = streams.send(now);
             }
         };
-        let pipewire = pipewire(&mut tell).await;
+        // PipeWire can also be there only for video, but never says that it is
+        // PulseAudio itself.
         let pulse = pulse(&mut tell).await;
+        let pipewire = pipewire(&mut tell).await;
         tell(Vec::new());
         if started.elapsed() > LAST_WAIT {
             wait = FIRST_WAIT;
@@ -91,21 +93,24 @@ async fn pipewire(tell: &mut impl FnMut(Vec<Stream>)) -> String {
             }
             continue;
         }
-        if let Err(error) = take_changes(&mut pending, &mut objects) {
-            return format!("pw-dump: {error}");
+        match take_changes(&mut pending, &mut objects) {
+            Ok(true) => tell(pipewire_streams(&objects)),
+            Ok(false) => {}
+            Err(error) => return format!("pw-dump: {error}"),
         }
-        tell(pipewire_streams(&objects));
     }
 }
 
 /// Far more than a computer with hundreds of streams needs.
 const MOST_BYTES: usize = 16 * 1024 * 1024;
 
-/// Reads all complete lists of changed objects, and leaves the rest.
+/// Reads all complete lists of changed objects, and leaves the rest. Says
+/// whether that can matter.
 fn take_changes(
     pending: &mut Vec<u8>,
     objects: &mut HashMap<u64, Value>,
-) -> serde_json::Result<()> {
+) -> serde_json::Result<bool> {
+    let mut matters = false;
     let mut lists = serde_json::Deserializer::from_slice(pending).into_iter::<Vec<Value>>();
     let mut used = 0;
     while let Some(list) = lists.next() {
@@ -124,13 +129,14 @@ fn take_changes(
             if object["info"].is_object() && (kind.ends_with(":Client") || kind.ends_with(":Node"))
             {
                 objects.insert(id, object);
+                matters = true;
             } else {
-                objects.remove(&id);
+                matters |= objects.remove(&id).is_some();
             }
         }
     }
     pending.drain(..used);
-    Ok(())
+    Ok(matters)
 }
 
 fn pipewire_streams(objects: &HashMap<u64, Value>) -> Vec<Stream> {
@@ -149,6 +155,7 @@ fn pipewire_streams(objects: &HashMap<u64, Value>) -> Vec<Stream> {
             ["mute", "softMute"]
                 .iter()
                 .any(|key| settings[*key] == true)
+                || is_silent(settings["channelVolumes"].as_array().into_iter().flatten())
         });
         if info["state"] != "running" || is_muted || is_yes(&info["props"]["pulse.corked"]) {
             return None;
@@ -165,15 +172,17 @@ fn pipewire_streams(objects: &HashMap<u64, Value>) -> Vec<Stream> {
 /// Follows PulseAudio until something goes wrong, and returns what.
 async fn pulse(tell: &mut impl FnMut(Vec<Stream>)) -> String {
     let error = async {
-        // PipeWire answers here, too, but has already had its turn.
+        // PipeWire answers here, too, but with a longer name.
         let server = ask_pulse(&["info"]).await?;
         if server["server_name"] != "pulseaudio" {
-            return Err("it isn't running".into());
+            return Err("it isn't what plays sound here".into());
         }
         let (_program, output) = start("pactl", &["subscribe"])?;
         let mut lines = BufReader::new(output).lines();
         tell(pulse_streams().await?);
-        // It may take a moment to listen, so look again once.
+        // It takes a moment to listen. Looking counts as news too, so once there
+        // is any, nothing can be missed.
+        let mut looks_blindly = 10;
         let mut look = Some(Instant::now() + Duration::from_secs(1));
         loop {
             let time = async {
@@ -186,13 +195,15 @@ async fn pulse(tell: &mut impl FnMut(Vec<Stream>)) -> String {
                 line = lines.next_line() => {
                     let line = line.map_err(|error| format!("pactl: {error}"))?;
                     let line = line.ok_or("pactl stopped")?;
+                    looks_blindly = 0;
                     // Changes come in groups, such as while the volume moves.
                     if line.contains("sink-input") || line.contains("source-output") {
                         look.get_or_insert(Instant::now() + Duration::from_millis(200));
                     }
                 }
                 () = time => {
-                    look = None;
+                    look = (looks_blindly > 0).then(|| Instant::now() + Duration::from_secs(1));
+                    looks_blindly = u32::saturating_sub(looks_blindly, 1);
                     tell(pulse_streams().await?);
                 }
             }
@@ -211,13 +222,19 @@ async fn pulse_streams() -> Result<Vec<Stream>, String> {
     ] {
         let list = ask_pulse(&["list", kind]).await?;
         let list = list.as_array().ok_or("pactl gave no list")?;
-        streams.extend(list.iter().filter_map(|entry| {
-            // Without a clear answer, nothing sounds.
-            let sounds = entry["corked"] == false && entry["mute"] == false;
-            sounds.then(|| stream(sound, &[&entry["properties"]]))?
-        }));
+        streams.extend(list.iter().filter_map(|entry| pulse_stream(sound, entry)));
     }
     Ok(streams)
+}
+
+fn pulse_stream(sound: Sound, entry: &Value) -> Option<Stream> {
+    let volumes = entry["volume"].as_object().into_iter().flatten();
+    let is_silent = is_silent(volumes.map(|(_, volume)| &volume["value"]));
+    // Without a clear answer, nothing sounds.
+    if entry["corked"] != false || entry["mute"] != false || is_silent {
+        return None;
+    }
+    stream(sound, &[&entry["properties"]])
 }
 
 async fn ask_pulse(args: &[&str]) -> Result<Value, String> {
@@ -246,6 +263,12 @@ fn start(program: &str, args: &[&str]) -> Result<(Child, ChildStdout), String> {
         .map_err(|error| format!("{program}: {error}"))?;
     let output = child.stdout.take().ok_or("there is no output")?;
     Ok((child, output))
+}
+
+/// Whether every channel is turned down all the way. No channels say nothing.
+fn is_silent<'a>(volumes: impl Iterator<Item = &'a Value>) -> bool {
+    let mut volumes = volumes.peekable();
+    volumes.peek().is_some() && volumes.all(|volume| volume.as_f64() == Some(0.0))
 }
 
 fn is_yes(value: &Value) -> bool {
@@ -359,7 +382,9 @@ fn stream(sound: Sound, properties: &[&Value]) -> Option<Stream> {
     }
     let who = [
         "application.name",
+        "app.name",
         "application.process.binary",
+        "application.process.executable",
         "application.id",
         "pipewire.access.portal.app_id",
         "application.icon_name",
@@ -378,7 +403,12 @@ fn stream(sound: Sound, properties: &[&Value]) -> Option<Stream> {
                 && !is_browser
         }
         // A call. Other programs may record all day, such as an equalizer.
-        Sound::Microphone => is_browser,
+        Sound::Microphone => {
+            is_browser
+                && !properties
+                    .iter()
+                    .any(|of| is_yes(&of["stream.capture.sink"]))
+        }
     };
     // The title can be private, so it is only for patterns.
     names.extend(get("media.name"));
@@ -421,6 +451,10 @@ mod tests {
         assert_eq!(found(&[playing("VLC")]), ["VLC"]);
         let mut muted = playing("VLC");
         muted["info"]["params"]["Props"][1]["softMute"] = json!(true);
+        let mut muted_app = playing("VLC");
+        muted_app["info"]["params"]["Props"][1]["mute"] = json!(true);
+        let mut quiet = playing("VLC");
+        quiet["info"]["params"]["Props"][0]["channelVolumes"] = json!([0.0, 0.0]);
         let mut paused = playing("VLC");
         paused["info"]["props"]["pulse.corked"] = json!("true");
         let mut sound = playing("VLC");
@@ -428,7 +462,7 @@ mod tests {
         let idle = node(5, "Stream/Output/Audio", "idle", "VLC");
         let sink = node(5, "Audio/Sink", "running", "VLC");
         let records = node(5, "Stream/Input/Audio", "running", "VLC");
-        for silent in [muted, paused, sound, idle, sink, records] {
+        for silent in [muted, muted_app, quiet, paused, sound, idle, sink, records] {
             assert_eq!(found(std::slice::from_ref(&silent)), [""; 0], "{silent}");
         }
     }
@@ -450,6 +484,28 @@ mod tests {
         let microphone = |app| found(&[node(5, "Stream/Input/Audio", "running", app)]);
         assert_eq!(microphone("Firefox"), ["Firefox"]);
         assert_eq!(microphone("easyeffects"), [""; 0]);
+        // A tab that records what plays has nothing to do with it either.
+        let mut monitor = node(5, "Stream/Input/Audio", "running", "Firefox");
+        monitor["info"]["props"]["stream.capture.sink"] = json!("true");
+        assert_eq!(found(&[monitor]), [""; 0]);
+        // The name can be about the page, and the program says what it is.
+        let mut page = playing("A page");
+        page["info"]["props"]["application.process.executable"] = json!("/usr/bin/firefox");
+        assert_eq!(found(&[page]), [""; 0]);
+    }
+
+    #[test]
+    fn only_what_pulseaudio_plays_out_loud_counts() {
+        let input = |corked, mute, volume| {
+            let volume = json!({"front-left": {"value": volume}, "front-right": {"value": 0}});
+            let properties = json!({"application.name": "mpv"});
+            json!({"corked": corked, "mute": mute, "volume": volume, "properties": properties})
+        };
+        let counts = |input| pulse_stream(Sound::Playing, &input).is_some();
+        assert!(counts(input(false, false, 100)));
+        assert!(!counts(input(true, false, 100)));
+        assert!(!counts(input(false, true, 100)));
+        assert!(!counts(input(false, false, 0)));
     }
 
     #[test]

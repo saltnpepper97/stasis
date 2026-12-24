@@ -136,6 +136,7 @@ impl<T: Default> Watch<T> {
             // With its own channel, nothing from an earlier one comes in late.
             let (news, heard) = mpsc::unbounded_channel();
             self.task = Some((tokio::spawn(watch(news)), heard));
+            self.now = T::default();
         }
     }
 
@@ -200,6 +201,21 @@ mod tests {
             ..Watch::default()
         };
         watch.follow(false, |_| pending());
+        assert!(watch.now.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_new_start_forgets_what_the_last_one_said() {
+        let mut watch = Watch::default();
+        let ends = |news: UnboundedSender<Vec<i32>>| async move {
+            let _ = news.send(vec![1]);
+        };
+        watch.follow(true, ends);
+        watch.changed().await;
+        while !watch.task.as_ref().unwrap().0.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        watch.follow(true, |_| pending());
         assert!(watch.now.is_empty());
     }
 }
