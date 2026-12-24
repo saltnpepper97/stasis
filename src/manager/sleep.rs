@@ -27,6 +27,9 @@ pub struct Preparing {
     pub before_runs: bool,
     /// Whether locking had its turn. An unlock gives it another one.
     pub lock_done: bool,
+    /// Whether the `lock` step ran for this sleep. If not, an earlier one can
+    /// still turn out to have failed.
+    pub lock_ran: bool,
 }
 
 impl Preparing {
@@ -36,6 +39,7 @@ impl Preparing {
             began: now,
             before_runs: rules.before,
             lock_done: !rules.lock_first,
+            lock_ran: false,
         }
     }
 
