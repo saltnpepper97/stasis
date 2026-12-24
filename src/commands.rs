@@ -5,8 +5,9 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::process::Command;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 
 /// How long a command may hold up the next one, counted from its own start.
 /// Long enough for a slow fade to finish before the command that undoes it.
@@ -55,15 +56,36 @@ impl Runner {
             return;
         }
         let limit = self.limit;
+        self.queue(async move {
+            for job in jobs {
+                let _ = timeout(limit, tokio::spawn(run(job))).await;
+            }
+        });
+    }
+
+    /// Starts the command to run before sleep at once, as there is no time to
+    /// wait for earlier ones. Later ones wait for it as usual.
+    pub fn start_before_sleep(&mut self, job: Job) {
+        let (running, ended) = oneshot::channel::<()>();
+        self.before_sleep.command = Some(tokio::spawn(async move {
+            let _running = running;
+            run(job).await
+        }));
+        let end = Instant::now() + self.limit;
+        self.queue(async move {
+            // Nothing is ever sent: `ended` returns once `running` is dropped.
+            let _ = timeout_at(end, ended).await;
+        });
+    }
+
+    fn queue(&mut self, turn: impl Future<Output = ()> + Send + 'static) {
         let earlier = self.queue.take();
         self.queue = Some(tokio::spawn(async move {
             if let Some(earlier) = earlier {
                 // Only a panic makes this fail, and later commands still matter.
                 let _ = earlier.await;
             }
-            for job in jobs {
-                let _ = timeout(limit, tokio::spawn(run(job))).await;
-            }
+            turn.await;
         }));
     }
 }
@@ -111,7 +133,6 @@ async fn run(job: Job) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
     use tokio::time::sleep;
 
     fn jobs(commands: &[&str]) -> Vec<Job> {
@@ -202,5 +223,16 @@ mod tests {
         runner(LIMIT).start(jobs(&[&format!("readlink /proc/self/fd/0 >> {log}")]));
 
         assert_eq!(lines(&log, 1).await, ["/dev/null"]);
+    }
+
+    #[tokio::test]
+    async fn what_runs_after_sleep_waits_for_what_ran_before_it() {
+        let log = log("sleep");
+        let mut runner = runner(LIMIT);
+        let before = format!("sleep 0.3; echo before >> {log}");
+        runner.start_before_sleep(jobs(&[&before]).remove(0));
+        runner.start(jobs(&[&format!("echo after >> {log}")]));
+
+        assert_eq!(lines(&log, 2).await, ["before", "after"]);
     }
 }

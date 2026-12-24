@@ -20,8 +20,8 @@ const BUS: &str = "org.freedesktop.DBus";
 
 /// Sends events until logind or the bus is out of reach. Stasis works without
 /// them, only with less to go on, so that is logged and nothing more. After
-/// each `SleepComing`, `allow_sleep` says when Stasis is ready for it.
-pub async fn watch(events: UnboundedSender<Event>, mut allow_sleep: UnboundedReceiver<()>) {
+/// each `SleepComing`, `allow_sleep` brings its number once Stasis is ready.
+pub async fn watch(events: UnboundedSender<Event>, mut allow_sleep: UnboundedReceiver<u32>) {
     if let Err(error) = listen(&events, &mut allow_sleep).await {
         eprintln!(
             "logind: not available, so Stasis can't lock before sleep, and only the lock \
@@ -34,7 +34,7 @@ pub async fn watch(events: UnboundedSender<Event>, mut allow_sleep: UnboundedRec
 
 async fn listen(
     events: &UnboundedSender<Event>,
-    allow_sleep: &mut UnboundedReceiver<()>,
+    allow_sleep: &mut UnboundedReceiver<u32>,
 ) -> zbus::Result<()> {
     let bus = Connection::system().await?;
     let owners = MatchRule::builder()
@@ -46,10 +46,11 @@ async fn listen(
         .build()?;
     let mut owners = MessageStream::for_match_rule(owners, &bus, None).await?;
 
+    let mut sleeps = 0;
     // Once for each logind, as an update may restart it.
     loop {
         let mut session = Session::open(&bus).await?;
-        let mut sleep_coming = false;
+        let mut coming = None;
         let _ = events.send(Event::LockedHint {
             locked: session.locked,
         });
@@ -63,18 +64,21 @@ async fn listen(
                     }
                 }
                 signal = next(&mut session.sleeps) => {
-                    sleep_coming = signal?.body().deserialize()?;
-                    if sleep_coming {
-                        let _ = events.send(Event::SleepComing);
+                    if signal?.body().deserialize()? {
+                        sleeps += 1;
+                        coming = Some(sleeps);
+                        let _ = events.send(Event::SleepComing { id: sleeps });
                     } else {
-                        session.delay = delay_sleep(&bus).await;
+                        coming = None;
+                        // Steps can go on even if logind is slow to answer.
                         let _ = events.send(Event::Woke);
+                        session.delay = delay_sleep(&bus).await;
                     }
                 }
-                Some(()) = allow_sleep.recv() => {
-                    // An answer to a sleep that was called off comes too late,
-                    // and must not give up the delay for the next one.
-                    if sleep_coming {
+                Some(id) = allow_sleep.recv() => {
+                    // An answer to a sleep that was called off must not give up
+                    // the delay for the next one.
+                    if coming == Some(id) {
                         session.delay = None;
                     }
                 }

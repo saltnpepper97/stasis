@@ -27,15 +27,17 @@ pub enum Sleep {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Preparing {
+    pub id: u32,
     began: Instant,
     pub before_runs: bool,
-    /// Whether locking had its turn.
+    /// Whether locking had its turn. An unlock gives it another one.
     pub lock_done: bool,
 }
 
 impl Preparing {
-    pub fn new(rules: SleepRules, now: Instant) -> Self {
+    pub fn new(id: u32, rules: SleepRules, now: Instant) -> Self {
         Self {
+            id,
             began: now,
             before_runs: rules.before,
             lock_done: !rules.lock_first,

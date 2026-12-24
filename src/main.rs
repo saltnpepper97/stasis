@@ -87,7 +87,7 @@ async fn run(
 fn carry_out(
     config: &Config,
     runner: &mut Runner,
-    allow_sleep: &mpsc::UnboundedSender<()>,
+    allow_sleep: &mpsc::UnboundedSender<u32>,
     actions: Vec<Action>,
 ) {
     let step = |name: &StepName| config.steps.iter().find(|step| step.name == *name);
@@ -116,7 +116,7 @@ fn carry_out(
             }
             Action::RunBeforeSleep => {
                 if let Some(command) = config.sleep.before.clone() {
-                    runner.before_sleep.start(Job {
+                    runner.start_before_sleep(Job {
                         label: "sleep before".into(),
                         command,
                     });
@@ -130,13 +130,13 @@ fn carry_out(
                     });
                 }
             }
-            Action::AllowSleep => {
+            Action::AllowSleep { id } => {
                 // Without logind there is nobody to tell.
-                let _ = allow_sleep.send(());
+                let _ = allow_sleep.send(id);
             }
             Action::ExplainUnsureSleep => eprintln!(
-                "sleep: nothing confirmed the lock within 4 seconds, so your screen may show for \
-                 a moment after waking"
+                "sleep: nothing confirmed the lock in time, so your screen may be visible after \
+                 waking"
             ),
             Action::ExplainUnconfirmedLock => eprintln!(
                 "lock: the command finished within 2 seconds and nothing confirmed the lock, so \
