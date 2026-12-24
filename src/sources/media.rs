@@ -80,17 +80,19 @@ async fn pipewire(tell: &mut impl FnMut(Vec<Stream>)) -> String {
     let mut objects = HashMap::new();
     let mut pending = Vec::new();
     loop {
+        pending.reserve(PIPE);
         match output.read_buf(&mut pending).await {
             Ok(0) => return "pw-dump stopped".into(),
             Ok(_) => {}
             Err(error) => return format!("pw-dump: {error}"),
         }
-        // Only the end of a whole list is at the start of a line. Looking any
-        // sooner would be for nothing, as the output comes in small pieces.
+        // Only the end of a whole list is at the start of a line. The output comes
+        // in small pieces, so wait for more of them before looking again.
         if !pending.ends_with(b"\n]\n") {
             if pending.len() > MOST_BYTES {
                 return "pw-dump says too much".into();
             }
+            sleep(REST).await;
             continue;
         }
         match take_changes(&mut pending, &mut objects) {
@@ -100,6 +102,12 @@ async fn pipewire(tell: &mut impl FnMut(Vec<Stream>)) -> String {
         }
     }
 }
+
+/// How much waits in a pipe at most.
+const PIPE: usize = 64 * 1024;
+
+/// Hardly noticeable, but long enough for `pw-dump` to write a lot.
+const REST: Duration = Duration::from_millis(10);
 
 /// Far more than a computer with hundreds of streams needs.
 const MOST_BYTES: usize = 16 * 1024 * 1024;
