@@ -26,6 +26,7 @@ lock { at 5m, run "hyprlock" }
         at: Duration::from_secs(minutes * 60),
         run: Some(run.into()),
         resume: resume.map(Into::into),
+        enabled: true,
     };
     assert_eq!(
         config.steps,
@@ -169,4 +170,13 @@ fn check_reads_the_file_it_is_given() {
 
     let bad = check("check-bad", "lok { at 5m }").unwrap_err();
     assert!(bad.contains("lok"), "{bad}");
+}
+
+#[test]
+fn a_step_can_be_turned_off() {
+    let text = "lock { at 5m, run \"x\", enabled false }\nsuspend { at 6m, enabled true }";
+    let config = load("enabled", text).unwrap();
+    let enabled: Vec<_> = config.steps.iter().map(|step| step.enabled).collect();
+    assert_eq!(enabled, [false, true]);
+    assert_eq!(config.order(), "suspend at 6m");
 }

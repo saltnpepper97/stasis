@@ -378,6 +378,7 @@ mod tests {
             let steps = steps.iter().map(|(name, at)| Step {
                 name: name.clone(),
                 at: Duration::from_secs(*at),
+                enabled: true,
             });
             let start = Instant::now();
             let mut desk = Self {
@@ -1154,6 +1155,7 @@ mod tests {
             let steps = steps.iter().map(|(name, at)| Step {
                 name: name.clone(),
                 at: Duration::from_secs(*at),
+                enabled: true,
             });
             let rules = SleepRules { lock_first, before };
             let actions = self
@@ -1240,5 +1242,57 @@ mod tests {
         desk.wait_until(100).hint(true);
         desk.reload(&[(Lock, 60)]);
         assert_eq!(desk.hint(false).done(), []);
+    }
+
+    /// The example config with one step turned off.
+    fn desk_without(off: &StepName) -> Desk {
+        let mut desk = spec_desk();
+        let mut steps = desk.manager.steps().to_vec();
+        for step in &mut steps {
+            step.enabled = step.name != *off;
+        }
+        let rules = SleepRules {
+            lock_first: true,
+            before: false,
+        };
+        desk.manager = Manager::new(steps, rules);
+        desk.idle_from(0);
+        desk
+    }
+
+    #[test]
+    fn a_step_that_is_off_does_not_run_by_itself() {
+        let mut desk = desk_without(&ScreenOff);
+        assert_eq!(
+            desk.wait_until(1800).done(),
+            [(240, Run(dim())), (300, Run(Lock)), (1800, Run(Suspend))]
+        );
+        desk.input().done();
+        assert_eq!(desk.wait_until(3300).done(), [(3300, Run(Suspend))]);
+        desk.send(Event::StepRequested(ScreenOff));
+        assert_eq!(desk.done(), [(3300, Run(ScreenOff))]);
+    }
+
+    #[test]
+    fn a_lock_that_is_off_still_locks_before_sleep_and_when_asked() {
+        for event in [SLEEP, Event::LockRequested, Event::StepRequested(Lock)] {
+            let mut desk = desk_without(&Lock);
+            assert_eq!(
+                desk.wait_until(400).done(),
+                [(240, Run(dim())), (360, Run(ScreenOff))]
+            );
+            desk.send(event);
+            assert_eq!(desk.done(), [(400, Run(Lock))]);
+        }
+    }
+
+    #[test]
+    fn locking_by_hand_keeps_the_usual_gap_when_the_lock_is_off() {
+        let mut desk = desk_without(&Lock);
+        desk.send(Event::LockRequested);
+        assert_eq!(
+            desk.wait_until(60).done(),
+            [(0, Run(Lock)), (60, Run(ScreenOff))]
+        );
     }
 }

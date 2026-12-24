@@ -43,6 +43,7 @@ fn steps(config: &Config) -> Vec<Step> {
         .map(|step| Step {
             name: step.name.clone(),
             at: step.at,
+            enabled: step.enabled,
         })
         .collect()
 }
@@ -315,6 +316,7 @@ mod tests {
             at: Duration::from_secs(1),
             run: run.map(Into::into),
             resume: None,
+            enabled: true,
         };
         let custom = StepName::Custom("suspend".into());
         for name in [StepName::Lock, StepName::ScreenOff, custom] {
@@ -336,6 +338,7 @@ mod tests {
         let lock = Step {
             name: StepName::Lock,
             at: Duration::from_secs(300),
+            enabled: true,
         };
         let mut manager = Manager::new(vec![lock], rules);
         let now = Instant::now();

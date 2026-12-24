@@ -131,15 +131,22 @@ pub fn check(file: Option<&str>) -> Result<String, String> {
 }
 
 fn summary(config: &Config) -> String {
-    let has_lock = config.steps.iter().any(|step| step.name == StepName::Lock);
-    let lock = if !has_lock {
-        "Lock: never, as there is no lock step"
-    } else if config.sleep.lock_first {
-        "Lock: at its time and before sleep"
-    } else {
-        "Lock: at its time, but not before sleep"
+    let lock = config.steps.iter().find(|step| step.name == StepName::Lock);
+    let lock = match (lock, config.sleep.lock_first) {
+        (None, _) => "never, as there is no lock step",
+        (Some(lock), true) if lock.enabled => "at its time and before sleep",
+        (Some(lock), false) if lock.enabled => "at its time, but not before sleep",
+        (Some(_), true) => "only before sleep and when asked to, as the step is off",
+        (Some(_), false) => "only when asked to, as the step is off",
     };
-    format!("Steps: {}\n{lock}", config.order())
+    let off = config.steps.iter().filter(|step| !step.enabled);
+    let off: Vec<_> = off.map(|step| step.name.as_str()).collect();
+    let off = if off.is_empty() {
+        String::new()
+    } else {
+        format!("Off: {}\n", off.join(", "))
+    };
+    format!("Steps: {}\n{off}Lock: {lock}", config.order())
 }
 
 /// Asks the running Stasis, and returns what to print.
@@ -321,29 +328,28 @@ mod tests {
 
     #[test]
     fn a_check_says_when_the_screen_locks() {
-        let config = |lock, lock_first| Config {
-            steps: vec![config::StepConfig {
-                name: if lock {
-                    StepName::Lock
-                } else {
-                    StepName::Suspend
-                },
-                at: Duration::from_secs(300),
-                run: None,
-                resume: None,
-            }],
-            sleep: config::Sleep {
-                lock_first,
-                ..Default::default()
-            },
-            warnings: Vec::new(),
-        };
-        for (lock, lock_first, says) in [
-            (true, true, "and before sleep"),
-            (true, false, "but not before sleep"),
-            (false, true, "never"),
+        for (steps, says) in [
+            ("lock { at 5m, run \"x\" }", "Lock: at its time and before"),
+            (
+                "lock { at 5m, run \"x\" }\nsleep { lock-first false }",
+                "but not before",
+            ),
+            (
+                "lock { at 5m, run \"x\", enabled false }",
+                "Off: lock\nLock: only before",
+            ),
+            (
+                "lock { at 5m, run \"x\", enabled false }\nsleep { lock-first false }",
+                "Lock: only when asked",
+            ),
+            ("suspend { at 5m }", "Lock: never"),
         ] {
-            let summary = summary(&config(lock, lock_first));
+            let name = format!("stasis-{}-says.kugi", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            std::fs::write(&path, format!(":: version 1\n{steps}\n")).unwrap();
+            let config = config::load(path.to_str().unwrap());
+            std::fs::remove_file(&path).unwrap();
+            let summary = summary(&config.unwrap());
             assert!(summary.contains(says), "{summary}");
         }
     }

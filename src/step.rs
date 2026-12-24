@@ -37,4 +37,7 @@ pub struct Step {
     pub name: StepName,
     /// How long after the last input the step runs.
     pub at: Duration,
+    /// Whether it runs by itself. If not, it can still be asked for, and the
+    /// screen still locks before sleep.
+    pub enabled: bool,
 }
