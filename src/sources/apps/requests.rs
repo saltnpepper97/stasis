@@ -155,7 +155,8 @@ impl Requests {
                         "Inhibit needs a caller that waits for the number",
                     ));
                 }
-                if self.list.len() >= MOST {
+                let ours = self.list.iter().filter(|r| r.answered_by == self.me);
+                if ours.count() >= MOST {
                     return Err(("LimitsExceeded", "too many requests"));
                 }
                 self.last_cookie = self.last_cookie.checked_add(1).unwrap_or(1);
@@ -275,5 +276,24 @@ mod tests {
         let names = requests.list.iter().map(|request| &request.holder.name);
         let expected = [Some("mpv".to_owned()), Some("firefox".to_owned())];
         assert!(names.eq(&expected));
+    }
+
+    #[test]
+    fn what_a_desktop_took_on_leaves_room_for_stasis() {
+        let mut requests = requests();
+        for number in 0..MOST as u32 {
+            let request = Request {
+                id: Id::Number(number),
+                service: "portal",
+                client: ":1.7".into(),
+                holder: Holder::default(),
+                answered_by: "desktop".into(),
+                number: 0,
+            };
+            requests.add(request);
+        }
+        let call = Message::method_call("/ScreenSaver", "Inhibit").sender(":1.5");
+        let call = call.build(&("mpv", "")).unwrap();
+        assert!(matches!(requests.answer(&call), Ok(Answer::Added(2))));
     }
 }

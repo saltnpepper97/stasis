@@ -17,7 +17,7 @@ use zbus::{Connection, MessageStream};
 use self::overheard::{Listener, Overheard, PORTAL};
 use self::requests::{MOST, Request, Requests, SERVICE};
 use super::bus::{self, BUS, BUS_PATH};
-use crate::manager::{Event, Holder, Source};
+use crate::manager::{Blocks, Event, Holder, Source};
 
 /// Lets a desktop that starts later take over, and waits until it leaves.
 const ALLOW_REPLACEMENT: u32 = 1;
@@ -164,10 +164,11 @@ async fn serve(send: &impl Fn(Vec<Holder>)) -> zbus::Result<()> {
                 }
             });
         }
-        // One is enough to keep the computer awake.
-        let shown = requests.list.iter().take(MOST);
-        let holders = shown.map(|request| request.holder.clone());
-        send(holders.collect());
+        // One is enough to keep the computer awake, so those that stop everything
+        // come first.
+        let mut holders: Vec<_> = requests.list.iter().map(|r| &r.holder).collect();
+        holders.sort_by_key(|holder| holder.blocks == Blocks::Suspend);
+        send(holders.into_iter().take(MOST).cloned().collect());
     }
 }
 

@@ -52,10 +52,17 @@ struct Asked {
     serial: NonZeroU32,
     service: &'static str,
     holder: Holder,
+    /// The path that the answer will have, if the app chose it. So it can end
+    /// the request before the answer.
+    path: Option<String>,
 }
 
 enum Call {
-    Asks(&'static str, Holder),
+    Asks {
+        service: &'static str,
+        holder: Holder,
+        path: Option<String>,
+    },
     Ends(Id),
 }
 
@@ -73,7 +80,8 @@ impl Listener {
             format!("type='method_call',path='{PORTAL_PATH}',member='Inhibit'"),
             format!("type='method_call',path_namespace='{PORTAL_PATH}/request',member='Close'"),
             // The portal also answers private things, such as chosen files. This
-            // only lets through the paths of requests.
+            // leaves out all but the paths of requests, and answers that start
+            // with one of the folders above them.
             format!("type='method_return',sender='{PORTAL}',arg0path='{PORTAL_REQUESTS}'"),
             format!("type='error',sender='{PORTAL}'"),
         ];
@@ -109,10 +117,16 @@ impl Unanswered {
         match header.message_type() {
             Type::MethodCall => match call(message)? {
                 // Without an answer the app can't end it.
-                Call::Asks(..) if header.primary().flags().contains(Flags::NO_REPLY_EXPECTED) => {
+                Call::Asks { .. }
+                    if header.primary().flags().contains(Flags::NO_REPLY_EXPECTED) =>
+                {
                     None
                 }
-                Call::Asks(service, holder) => {
+                Call::Asks {
+                    service,
+                    holder,
+                    path,
+                } => {
                     if self.0.len() >= MOST_UNANSWERED {
                         self.0.remove(0);
                     }
@@ -121,14 +135,22 @@ impl Unanswered {
                         serial: header.primary().serial_num(),
                         service,
                         holder,
+                        path,
                     });
                     None
                 }
-                Call::Ends(id) => Some(Overheard::Ended {
-                    client: sender,
-                    id,
-                    told: header.destination()?.to_string(),
-                }),
+                Call::Ends(id) => {
+                    if let Id::Path(path) = &id {
+                        self.0.retain(|asked| {
+                            asked.client != sender || asked.path.as_ref() != Some(path)
+                        });
+                    }
+                    Some(Overheard::Ended {
+                        client: sender,
+                        id,
+                        told: header.destination()?.to_string(),
+                    })
+                }
             },
             kind @ (Type::MethodReturn | Type::Error) => {
                 let (client, serial) = (header.destination()?, header.reply_serial()?);
@@ -172,7 +194,11 @@ fn call(message: &Message) -> Option<Call> {
         "Inhibit" if is_saver => {
             let (name, reason): (String, String) = body.deserialize().ok()?;
             let holder = Holder::new(&name, &reason, Blocks::Everything);
-            Some(Call::Asks(SERVICE, holder))
+            Some(Call::Asks {
+                service: SERVICE,
+                holder,
+                path: None,
+            })
         }
         "UnInhibit" if is_saver => Some(Call::Ends(Id::Number(body.deserialize().ok()?))),
         "Inhibit" if is_for("org.freedesktop.portal.Inhibit", path == PORTAL_PATH) => {
@@ -184,13 +210,17 @@ fn call(message: &Message) -> Option<Call> {
                 // Such as logging out.
                 _ => return None,
             };
-            let reason = options
-                .get("reason")
-                .and_then(|reason| reason.downcast_ref::<&str>().ok());
-            Some(Call::Asks(
-                PORTAL,
-                Holder::new("", reason.unwrap_or_default(), blocks),
-            ))
+            let text = |name| options.get(name)?.downcast_ref::<&str>().ok();
+            // The portal's rule for the path, which apps rely on too.
+            let path = text("handle_token").and_then(|token| {
+                let client = header.sender()?.trim_start_matches(':').replace('.', "_");
+                Some(format!("{PORTAL_REQUESTS}{client}/{token}"))
+            });
+            Some(Call::Asks {
+                service: PORTAL,
+                holder: Holder::new("", text("reason").unwrap_or_default(), blocks),
+                path,
+            })
         }
         "Close"
             if is_for(
@@ -283,8 +313,40 @@ mod tests {
         assert_eq!(blocks(IDLE), Some((reason(), Blocks::Everything)));
         assert_eq!(blocks(IDLE | SUSPEND), Some((reason(), Blocks::Everything)));
         assert_eq!(blocks(SUSPEND), Some((reason(), Blocks::Suspend)));
+        assert_eq!(blocks(IDLE | 1), Some((reason(), Blocks::Everything)));
         // Logging out and switching users.
         assert_eq!(blocks(1 | 2), None);
+    }
+
+    #[test]
+    fn an_app_can_end_a_portal_request_before_the_answer() {
+        let ask = |client: &str| {
+            let options = HashMap::from([("handle_token", zbus::Variant::from("film"))]);
+            Message::method_call(PORTAL_PATH, "Inhibit")
+                .sender(client)
+                .interface("org.freedesktop.portal.Inhibit")
+                .build(&("", IDLE, options))
+                .unwrap()
+        };
+        let path = "/org/freedesktop/portal/desktop/request/1_5/film";
+        let close = |client: &str| {
+            Message::method_call(path, "Close")
+                .sender(client)
+                .destination(PORTAL)
+                .interface("org.freedesktop.portal.Request")
+                .build(&())
+                .unwrap()
+        };
+        let mut asked = Unanswered::default();
+        let film = ask(":1.5");
+        asked.hear(&film);
+        asked.hear(&close(":1.6"));
+        assert_eq!(asked.0.len(), 1, "it isn't theirs");
+        asked.hear(&close(":1.5"));
+        let answer = Message::method_return(&film.header());
+        let answer = answer.sender(":1.1").destination(":1.5");
+        let path = OwnedObjectPath::try_from(path).unwrap();
+        assert!(asked.hear(&answer.build(&path).unwrap()).is_none());
     }
 
     #[test]

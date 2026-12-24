@@ -1,5 +1,7 @@
 //! What an app that doesn't give its name is called.
 
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 use zbus::Connection;
@@ -24,13 +26,25 @@ pub async fn name(bus: &Connection, client: &str) -> Option<String> {
 }
 
 fn name_in(process: &Path) -> Option<String> {
-    let read = |path| std::fs::read_to_string(process.join(path)).ok();
     // Flatpak apps talk to the bus through a helper, which has the same file.
-    let flatpak = read("root/.flatpak-info").and_then(|info| {
-        let mut lines = info.lines().skip_while(|line| *line != "[Application]");
-        lines.find_map(|line| line.strip_prefix("name=").map(str::to_owned))
+    let flatpak = read(&process.join("root/.flatpak-info")).and_then(|info| {
+        let lines = info.lines().skip_while(|line| *line != "[Application]");
+        let mut section = lines.skip(1).take_while(|line| !line.starts_with('['));
+        section.find_map(|line| line.strip_prefix("name=").map(str::to_owned))
     });
-    flatpak.or_else(|| Some(read("comm")?.trim_end().to_owned()))
+    flatpak.or_else(|| Some(read(&process.join("comm"))?.trim_end().to_owned()))
+}
+
+/// The start of a file. The app may have made it, so it can be anything, and
+/// reading a pipe or a device could take forever.
+fn read(path: &Path) -> Option<String> {
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut start = Vec::new();
+    let file = File::open(path).ok()?;
+    file.take(16 * 1024).read_to_end(&mut start).ok()?;
+    Some(String::from_utf8_lossy(&start).into_owned())
 }
 
 #[cfg(test)]
@@ -52,7 +66,28 @@ mod tests {
         );
         let info = "[Instance]\nname=no\n[Application]\nname=org.mozilla.firefox\n";
         let name = name("root/.flatpak-info", info);
-        std::fs::remove_dir_all(&process).unwrap();
         assert_eq!(name, Some("org.mozilla.firefox".into()));
+
+        // This has no name, and the next section is about something else.
+        let info = "[Application]\nruntime=x\n[Extra]\nname=no\n";
+        std::fs::write(process.join("root/.flatpak-info"), info).unwrap();
+        assert_eq!(name_in(&process), Some("xdg-dbus-proxy".into()));
+        std::fs::remove_dir_all(&process).unwrap();
+    }
+
+    #[test]
+    fn an_odd_file_does_not_hold_up_stasis() {
+        let process = std::env::temp_dir().join(format!("stasis-{}-odd", std::process::id()));
+        std::fs::create_dir_all(process.join("root")).unwrap();
+        std::fs::write(process.join("comm"), "odd\n").unwrap();
+        let pipe = process.join("root/.flatpak-info");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let (sender, name) = std::sync::mpsc::channel();
+        let folder = process.clone();
+        std::thread::spawn(move || sender.send(name_in(&folder)));
+        let name = name.recv_timeout(std::time::Duration::from_secs(5));
+        std::fs::remove_dir_all(&process).unwrap();
+        assert_eq!(name, Ok(Some("odd".into())));
     }
 }

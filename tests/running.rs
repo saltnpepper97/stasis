@@ -1496,6 +1496,16 @@ fn stasis_hears_what_apps_ask_the_portal() {
 
     app.close_portal(&download);
     wait_for("the end", || blame().starts_with("Nothing"));
+    // However many wait with suspend, a film still counts.
+    let many = App::start(&bus);
+    for _ in 0..120 {
+        many.inhibit_portal(SUSPEND, "Many");
+    }
+    many.inhibit_portal(IDLE, "Film");
+    wait_for("the film", || blame().contains("Film"));
+    drop(many);
+    wait_for("the app to leave", || blame().starts_with("Nothing"));
+
     app.inhibit_portal(IDLE, "Again");
     wait_for("the hold", || blame().contains("Again"));
     drop(portal);
