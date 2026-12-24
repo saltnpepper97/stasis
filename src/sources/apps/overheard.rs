@@ -55,6 +55,8 @@ struct Asked {
     /// The path that the answer will have, if the app chose it. So it can end
     /// the request before the answer.
     path: Option<String>,
+    /// Whether the app ended that path already.
+    ended: bool,
 }
 
 enum Call {
@@ -136,14 +138,15 @@ impl Unanswered {
                         service,
                         holder,
                         path,
+                        ended: false,
                     });
                     None
                 }
                 Call::Ends(id) => {
-                    if let Id::Path(path) = &id {
-                        self.0.retain(|asked| {
-                            asked.client != sender || asked.path.as_ref() != Some(path)
-                        });
+                    for asked in &mut self.0 {
+                        let is_it =
+                            matches!((&id, &asked.path), (Id::Path(id), Some(path)) if id == path);
+                        asked.ended |= is_it && asked.client == sender;
                     }
                     Some(Overheard::Ended {
                         client: sender,
@@ -165,6 +168,10 @@ impl Unanswered {
                 } else {
                     Id::Number(body.deserialize().ok()?)
                 };
+                // The portal may have chosen another path, if that one was taken.
+                if asked.ended && matches!(&id, Id::Path(id) if asked.path.as_ref() == Some(id)) {
+                    return None;
+                }
                 Some(Overheard::Added(Request {
                     id,
                     service: asked.service,
@@ -341,12 +348,22 @@ mod tests {
         let film = ask(":1.5");
         asked.hear(&film);
         asked.hear(&close(":1.6"));
-        assert_eq!(asked.0.len(), 1, "it isn't theirs");
+        let added = |asked: &mut Unanswered, film: &Message, path: &str| {
+            let answer = Message::method_return(&film.header());
+            let answer = answer.sender(":1.1").destination(":1.5");
+            let path = OwnedObjectPath::try_from(path).unwrap();
+            asked.hear(&answer.build(&path).unwrap()).is_some()
+        };
+        assert!(added(&mut asked, &film, path), "someone else closed it");
+
+        asked.hear(&film);
         asked.hear(&close(":1.5"));
-        let answer = Message::method_return(&film.header());
-        let answer = answer.sender(":1.1").destination(":1.5");
-        let path = OwnedObjectPath::try_from(path).unwrap();
-        assert!(asked.hear(&answer.build(&path).unwrap()).is_none());
+        assert!(!added(&mut asked, &film, path));
+
+        // It closed an older request, and the portal chose another path.
+        asked.hear(&film);
+        asked.hear(&close(":1.5"));
+        assert!(added(&mut asked, &film, &format!("{path}2")));
     }
 
     #[test]
