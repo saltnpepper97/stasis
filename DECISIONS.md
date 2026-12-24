@@ -23,6 +23,14 @@ When a decision changes, add a new entry and mark the old one "Replaced by" with
 - **Also:** `ext-foreign-toplevel-list` comes first and the wlr protocol second, the other way around than in the spec, as it wakes Stasis less. Upper and lower case don't matter in a pattern. An app in both lists holds off everything (agent)
 - **Decided by:** owner
 
+## 2026-12-24: Sound comes from pw-dump and pactl
+
+- **Why:** the spec says so, and the PipeWire library would bring in C code and build tools. Both programs stay open and only write when something changes
+- **Filters:** those of 1.7, but a word has to start where they expect it, so "Campbell" isn't a bell. Short sounds with the role "event" don't count either, as they would restart the countdown (agent)
+- **When the sound server is gone:** nothing plays. Stasis tries again for about two minutes, waiting longer each time, and then says so in the log. `stasis reload` starts over (agent)
+- **`no-suspend { media }` wins over `keep-awake { media true }`,** the other way around than for apps, as it could never do anything otherwise (agent)
+- **Cost:** needs `pw-dump`, or `pactl` with PulseAudio itself. Apps built on a browser that don't give a name of their own count as one
+
 ## 2026-12-24: The first config only locks the screen
 
 - **Why:** the spec wants a generated config but doesn't say what's in it. A computer that nobody set up should lock, but suspending it could interrupt someone's work

@@ -16,7 +16,17 @@ pub enum Source {
     Logind,
     /// It has a window open, and is in the config.
     Window,
+    /// It plays something, or uses the microphone.
+    Media,
     Lid,
+}
+
+impl Source {
+    /// Whether it is about programs that ask, which the config can ignore. The
+    /// others have settings of their own.
+    pub fn asks(self) -> bool {
+        matches!(self, Self::Compositor | Self::App | Self::Logind)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

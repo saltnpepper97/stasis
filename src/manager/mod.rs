@@ -181,10 +181,7 @@ impl Manager {
 
     /// What keeps the computer awake.
     fn holds(&self) -> impl Iterator<Item = &Hold> {
-        // Only requests from programs can be turned off.
-        let counts = |hold: &&Hold| {
-            self.rules.inhibitors || matches!(hold.source, Source::Window | Source::Lid)
-        };
+        let counts = |hold: &&Hold| self.rules.inhibitors || !hold.source.asks();
         self.holds.iter().filter(counts)
     }
 

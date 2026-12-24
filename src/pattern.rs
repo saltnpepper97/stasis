@@ -31,6 +31,12 @@ pub fn matches(pattern: &str, name: &str) -> bool {
     pattern[p..].iter().all(|c| *c == '*')
 }
 
+/// Whether one of these names fits one of the patterns.
+pub fn any(patterns: &[String], names: &[impl AsRef<str>]) -> bool {
+    let fits = |pattern| names.iter().any(|name| matches(pattern, name.as_ref()));
+    patterns.iter().any(|pattern| fits(pattern))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

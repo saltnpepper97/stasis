@@ -18,3 +18,4 @@ pub mod socket;
 pub mod sources;
 pub mod step;
 mod text;
+mod watches;

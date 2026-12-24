@@ -159,11 +159,14 @@ profile "tv" { inherit false, sleep { before "h" } }
                 .replace(r#","notifications":{"resume":false,"icon":"j"}"#, "")
                 .replace(r#","notifications":{"resume":true,"icon":"stasis"}"#, "");
             assert!(!before.contains("run_on") && !before.contains("log"));
-            // The one in between had no apps yet.
+            // The one in between had no apps or media yet.
             let between = before
-                .replace(r#","apps":[]}"#, "}")
-                .replace(r#","no_suspend":{"apps":[]}"#, "");
-            assert!(!between.contains("apps"), "{between}");
+                .replace(r#","apps":[],"media":true}"#, "}")
+                .replace(r#","no_suspend":{"apps":[],"media":[]}"#, "")
+                .replace(r#","ignore":{"media":[],"remote_media":true}"#, "");
+            for new in ["apps", "media", "ignore"] {
+                assert!(!between.contains(new), "{between}");
+            }
             fs::write(&path, &between).unwrap();
             read(&path).unwrap().unwrap();
             let before = between.replace(r#","keep_awake":{"inhibitors":true}"#, "");
@@ -172,7 +175,7 @@ profile "tv" { inherit false, sleep { before "h" } }
             fs::write(&path, before).unwrap();
             let config = read(&path).unwrap().unwrap();
             let settings = config.settings(&Default::default());
-            assert!(settings.notifications.resume);
+            assert!(settings.notifications.resume && settings.keep_awake.media);
             assert_eq!(settings.log, config::Level::Info);
             assert_eq!(settings.run_on, Default::default());
         });

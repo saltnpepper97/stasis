@@ -135,8 +135,32 @@ profile "own" { inherit false }
         r#"no-suspend { apps ["mpv", " "] }"#,
     ] {
         let error = load("empty-app", text).unwrap_err().to_string();
-        assert!(error.contains("an app can't be empty"), "{error}");
+        assert!(error.contains("a name can't be empty"), "{error}");
     }
+}
+
+#[test]
+fn what_plays_can_hold_off_everything_only_suspend_or_nothing() {
+    let text = r#"
+no-suspend { media ["spotify"] }
+ignore { media ["cava"], remote-media false }
+profile "work" { keep-awake { media false }, ignore { media [] } }
+"#;
+    let config = load("media", text).unwrap();
+    let main = config.settings(&Mode::default());
+    assert!(main.keep_awake.media);
+    assert_eq!(main.no_suspend.media, ["spotify"]);
+    assert_eq!(main.ignore.media, ["cava"]);
+    let work = config.settings(&with_profile("work"));
+    assert!(!work.keep_awake.media && work.ignore.media.is_empty());
+    assert!(!work.ignore.remote_media, "the profile doesn't mention it");
+    assert!(
+        load("usual", "")
+            .unwrap()
+            .settings(&Mode::default())
+            .ignore
+            .remote_media
+    );
 }
 
 #[test]
