@@ -8,6 +8,8 @@ mod sleep;
 
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 use crate::step::{Step, StepName};
 
 use clock::Clock;
@@ -61,7 +63,8 @@ pub enum Action {
 }
 
 /// What Stasis is doing right now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum State {
     /// Someone is using the computer.
     Awake,

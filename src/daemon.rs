@@ -2,11 +2,13 @@
 
 use std::error::Error;
 use std::future::pending;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::commands::{Job, Runner, Work};
 use crate::config::{self, Config, StepConfig};
 use crate::manager::{Action, Event, Manager, SleepRules};
+use crate::protocol::{Info, Reply, Request};
+use crate::socket::{self, OpenError, Socket};
 use crate::sources::logind;
 use crate::sources::wayland::IdleWatch;
 use crate::step::{Step, StepName};
@@ -17,6 +19,7 @@ const IDLE_SIGNAL: Duration = Duration::from_secs(5);
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn start() -> Result<(), Box<dyn Error>> {
+    let socket = open_socket()?;
     let path = config::path()?;
     if !path.exists() {
         return Err(format!(
@@ -46,17 +49,36 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
         .map_or(IDLE_SIGNAL, |wait| wait.min(IDLE_SIGNAL));
     let idle = IdleWatch::connect(signal_after)?;
     eprintln!("stasis: ready, {} steps", config.steps.len());
-    run(&config, manager, idle).await
+    run(&config, manager, idle, socket).await
+}
+
+/// Stasis works without its socket, so only a second Stasis is an error.
+fn open_socket() -> Result<Option<Socket>, &'static str> {
+    let problem = match socket::folder() {
+        Ok(folder) => match Socket::open(&folder) {
+            Ok(socket) => return Ok(Some(socket)),
+            Err(OpenError::AlreadyRunning) => return Err("Stasis is already running"),
+            Err(OpenError::Io(error)) => format!("{}: {error}", folder.display()),
+        },
+        Err(error) => error.into(),
+    };
+    eprintln!("socket: not available, so commands such as \"stasis info\" won't work: {problem}");
+    Ok(None)
 }
 
 async fn run(
     config: &Config,
     mut manager: Manager,
     mut idle: IdleWatch,
+    socket: Option<Socket>,
 ) -> Result<(), Box<dyn Error>> {
     let (sender, mut events) = mpsc::unbounded_channel();
     let (allow_sleep, sleep_allowed) = mpsc::unbounded_channel();
     tokio::spawn(logind::watch(sender, sleep_allowed));
+    let (asked, mut requests) = mpsc::unbounded_channel();
+    if let Some(socket) = socket {
+        tokio::spawn(socket.serve(asked));
+    }
     let mut runner = Runner::default();
     loop {
         let event = tokio::select! {
@@ -64,6 +86,13 @@ async fn run(
             Some(event) = events.recv() => Some(event),
             succeeded = runner.lock.exited() => Some(Event::LockCommandExited { succeeded }),
             _ = runner.before_sleep.exited() => Some(Event::BeforeSleepExited),
+            Some((request, reply)) = requests.recv() => {
+                let (event, answer) = answer(request, &manager, Instant::now());
+                // An error means that the other program left.
+                let _ = reply.send(answer);
+                let Some(event) = event else { continue };
+                Some(event)
+            }
             () = until(manager.next_wake()) => None,
         };
         let now = Instant::now();
@@ -72,6 +101,23 @@ async fn run(
             None => manager.wake(now),
         };
         carry_out(config, &mut runner, &allow_sleep, actions);
+    }
+}
+
+/// What a request changes, if anything, and what to say.
+fn answer(request: Request, manager: &Manager, now: Instant) -> (Option<Event>, Reply) {
+    match request {
+        Request::Info => {
+            let info = Info::new(manager, now, SystemTime::now());
+            (None, Reply::info(info))
+        }
+        Request::Pause { for_ms: None } => (Some(Event::Paused { until: None }), Reply::done()),
+        Request::Pause { for_ms: Some(0) } => (None, Reply::error("for_ms must be more than 0")),
+        Request::Pause { for_ms: Some(ms) } => match now.checked_add(Duration::from_millis(ms)) {
+            Some(until) => (Some(Event::Paused { until: Some(until) }), Reply::done()),
+            None => (None, Reply::error("for_ms is too long")),
+        },
+        Request::Resume => (Some(Event::Unpaused), Reply::done()),
     }
 }
 

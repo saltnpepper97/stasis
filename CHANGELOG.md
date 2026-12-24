@@ -17,3 +17,7 @@ Bad:  "Refactored SleepManager::prepare()." -->
 - Locks the screen before any sleep, whoever started it. `sleep { lock-first false }` turns that off, and `before` and `after` run your own commands around it.
 - `suspend` works without a `run` command.
 - Starts a fresh countdown after the computer wakes.
+- `stasis info` shows what Stasis is doing, which step comes next and when. `stasis info --json` prints the same for scripts.
+- `stasis pause` stops the countdown until `stasis resume`, and `stasis pause for 30m` for a while. The screen still locks before sleep.
+- Other programs can ask for the same over a socket, at `$XDG_RUNTIME_DIR/stasis/stasis.sock`.
+- A second Stasis no longer starts while one is running.

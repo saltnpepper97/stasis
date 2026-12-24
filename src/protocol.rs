@@ -1,0 +1,198 @@
+//! The messages on the socket. Each one is a line of JSON.
+
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::manager::{Manager, State};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Request {
+    Info,
+    /// Without a time, the pause lasts until `Resume`.
+    Pause {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        for_ms: Option<u64>,
+    },
+    Resume,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reply {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(flatten)]
+    pub info: Option<Info>,
+}
+
+impl Reply {
+    pub fn done() -> Self {
+        Self {
+            ok: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn info(info: Info) -> Self {
+        Self {
+            info: Some(info),
+            ..Self::done()
+        }
+    }
+
+    pub fn error(error: impl ToString) -> Self {
+        Self {
+            error: Some(error.to_string()),
+            ..Self::default()
+        }
+    }
+}
+
+/// What Stasis is doing. Within version 1, fields may be added but not changed.
+/// Times ending in `at_ms`, `until_ms` or `since_ms` count from 1970.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Info {
+    pub v: u32,
+    pub state: State,
+    pub next: Option<Next>,
+    /// Null without a pause, and during one that has no set end.
+    pub paused_until_ms: Option<u64>,
+    /// What keeps the computer awake.
+    pub holds: Vec<Hold>,
+    /// All steps, the soonest first.
+    pub steps: Vec<StepInfo>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Next {
+    pub step: String,
+    pub at_ms: u64,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hold {
+    pub kind: String,
+    pub blocks: String,
+    pub since_ms: u64,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepInfo {
+    pub step: String,
+    /// How long after the last input it runs.
+    pub after_ms: u64,
+}
+
+impl Info {
+    /// `now` and `clock` are the same moment, on the two clocks.
+    pub fn new(manager: &Manager, now: Instant, clock: SystemTime) -> Self {
+        let since_1970 = clock.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let on_clock = |at: Instant| {
+            let past = now.saturating_duration_since(at);
+            let future = at.saturating_duration_since(now);
+            ms((since_1970 + future).saturating_sub(past))
+        };
+        let pause = manager.pause();
+        Self {
+            v: 1,
+            state: manager.state(),
+            next: manager.next_step().map(|(step, at)| Next {
+                step: step.as_str().into(),
+                at_ms: on_clock(at),
+            }),
+            paused_until_ms: pause.and_then(|pause| pause.until).map(on_clock),
+            holds: pause
+                .map(|pause| Hold {
+                    kind: "pause".into(),
+                    blocks: "everything".into(),
+                    since_ms: on_clock(pause.since),
+                })
+                .into_iter()
+                .collect(),
+            steps: manager
+                .steps()
+                .iter()
+                .map(|step| StepInfo {
+                    step: step.name.as_str().into(),
+                    after_ms: ms(step.at),
+                })
+                .collect(),
+        }
+    }
+}
+
+pub fn ms(time: Duration) -> u64 {
+    time.as_millis().try_into().unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manager::{Event, SleepRules};
+    use crate::step::{Step, StepName};
+
+    #[test]
+    fn requests_look_as_documented() {
+        for (line, request) in [
+            (r#"{"cmd":"info"}"#, Request::Info),
+            (r#"{"cmd":"pause"}"#, Request::Pause { for_ms: None }),
+            (
+                r#"{"cmd":"pause","for_ms":1800000}"#,
+                Request::Pause {
+                    for_ms: Some(1_800_000),
+                },
+            ),
+            (r#"{"cmd":"resume"}"#, Request::Resume),
+        ] {
+            assert_eq!(serde_json::from_str::<Request>(line).unwrap(), request);
+            assert_eq!(serde_json::to_string(&request).unwrap(), line);
+        }
+        // A typo must not turn a short pause into an endless one.
+        let typo = r#"{"cmd":"pause","for":5}"#;
+        assert!(serde_json::from_str::<Request>(typo).is_err());
+    }
+
+    #[test]
+    fn replies_look_as_documented() {
+        let steps = vec![Step {
+            name: StepName::Lock,
+            at: Duration::from_secs(300),
+        }];
+        let rules = SleepRules {
+            lock_first: true,
+            before: false,
+        };
+        let mut manager = Manager::new(steps, rules);
+        let now = Instant::now() + Duration::from_secs(60);
+        let clock = UNIX_EPOCH + Duration::from_secs(1000);
+        let last_input = now - Duration::from_secs(10);
+        manager.handle(Event::Idle { last_input }, now);
+        let line = |reply: &Reply| serde_json::to_string(reply).unwrap();
+
+        let counting = Reply::info(Info::new(&manager, now, clock));
+        assert_eq!(
+            line(&counting),
+            r#"{"ok":true,"v":1,"state":"counting","next":{"step":"lock","at_ms":1290000},"paused_until_ms":null,"holds":[],"steps":[{"step":"lock","after_ms":300000}]}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Reply>(&line(&counting)).unwrap(),
+            counting
+        );
+
+        let until = Some(now + Duration::from_secs(5));
+        manager.handle(Event::Paused { until }, now);
+        assert_eq!(
+            line(&Reply::info(Info::new(&manager, now, clock))),
+            r#"{"ok":true,"v":1,"state":"paused","next":null,"paused_until_ms":1005000,"holds":[{"kind":"pause","blocks":"everything","since_ms":1000000}],"steps":[{"step":"lock","after_ms":300000}]}"#
+        );
+
+        assert_eq!(line(&Reply::done()), r#"{"ok":true}"#);
+        assert_eq!(line(&Reply::error("no")), r#"{"ok":false,"error":"no"}"#);
+        assert_eq!(
+            serde_json::from_str::<Reply>(r#"{"ok":true}"#).unwrap(),
+            Reply::done()
+        );
+    }
+}
