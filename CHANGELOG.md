@@ -14,6 +14,7 @@ Bad:  "Refactored SleepManager::prepare()." -->
 - Runs your commands from `stasis.kugi` after you stop using the computer, and their `resume` commands when you come back.
 - Knows the screen is locked while your `lock` command runs. Input on the lock screen turns the screen back on, and then off again after the usual time. The `resume` command of `lock` waits until you unlock.
 - Follows the lock state that logind reports, so lock screens from shells such as Noctalia work when they report it. Locking by hand also turns the screen off at its usual time.
+- Notices when you lock or unlock on Hyprland, even if the locker never tells logind.
 - `loginctl lock-session` runs your `lock` command.
 - Locks the screen before any sleep, whoever started it. `sleep { lock-first false }` turns that off, and `before` and `after` run your own commands around it.
 - `screen-off` turns all screens off and back on without commands on compositors that support it. With a `run` command, only your own commands run.
@@ -21,6 +22,7 @@ Bad:  "Refactored SleepManager::prepare()." -->
 - Starts a fresh countdown after the computer wakes.
 - `stasis info` shows what Stasis is doing, which step comes next and when. `stasis info --json` prints the same for scripts.
 - `stasis pause` stops the countdown until `stasis resume`, and `stasis pause for 30m` for a while. The screen still locks before sleep.
+- `stasis pause until 17:00` pauses until the next 17:00 on your clock.
 - Other programs can ask for the same over a socket, at `$XDG_RUNTIME_DIR/stasis/stasis.sock`.
 - `stasis watch` prints a line of JSON on every change, so bars don't have to ask again and again. On the socket, `subscribe` does the same.
 - `stasis toggle` pauses or ends a pause, `stasis run <step>` runs a step now, and `stasis stop` stops Stasis but leaves a running lock screen alone. `toggle-inhibit` and `trigger` from 1.7 still work.
@@ -33,6 +35,7 @@ Bad:  "Refactored SleepManager::prepare()." -->
 - `on-battery { … }` changes only the settings you write in it while the computer runs on battery. A profile wins over it. Plugging in or unplugging starts a fresh countdown if it changes a setting. This needs UPower.
 - If your config has a mistake when Stasis starts, it uses the last one that worked, and `stasis info` shows what to fix. The copy is in `~/.local/state/stasis`.
 - On the first start, Stasis writes a config that locks the screen after 5 minutes and before sleep, using `hyprlock`, `swaylock` or `gtklock`, whichever it finds first. If your first config has a mistake, it does the same without touching your file.
+- When Stasis writes its first config next to `stasis.rune` from 1.7, a notification tells you where the new file is. The old one stays untouched.
 - `warn { before 10s, message "Locking in 10 seconds" }` in a step shows a notification before it. The step still runs exactly at its time, and any input closes the notification. `icon` is optional.
 - A mistake in your config also shows as a notification, with the file and line. It stays until you close it or `stasis reload` works.
 - A notification says when a timed pause ends. `notifications { resume false }` turns that off, and `icon` there changes the icon of all notifications.

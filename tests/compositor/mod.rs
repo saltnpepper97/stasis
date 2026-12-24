@@ -37,6 +37,8 @@ const MADE_HERE: u32 = 0xff00_0000;
 enum Happens {
     Input,
     Screen(Screen),
+    Locked(bool),
+    RemoveLock,
     /// An app asks for the computer to stay awake, or no longer does.
     Inhibited(bool),
 }
@@ -75,11 +77,11 @@ impl Compositor {
     /// Only from version 2 on can Stasis tell input from what apps ask for. The
     /// windows are what the list of them is called, if there is one.
     pub fn with(socket: &Path, version: u32, window_list: Option<&'static str>) -> Self {
-        Self::serve(socket, version, window_list, false)
+        Self::serve(socket, version, window_list, false, false)
     }
 
     pub fn with_screens(socket: &Path) -> Self {
-        Self::serve(socket, 2, None, true)
+        Self::serve(socket, 2, None, true, false)
     }
 
     pub fn screen(&self, change: Screen) {
@@ -98,11 +100,24 @@ impl Compositor {
         self.happens.lock().unwrap().len()
     }
 
+    pub fn locked(socket: &Path) -> Self {
+        Self::serve(socket, 2, Some(EXT_WINDOWS), false, true)
+    }
+
+    pub fn lock(&self, locked: bool) {
+        self.tell(Happens::Locked(locked));
+    }
+
+    pub fn remove_lock(&self) {
+        self.tell(Happens::RemoveLock);
+    }
+
     fn serve(
         socket: &Path,
         version: u32,
         window_list: Option<&'static str>,
         screens: bool,
+        lock_notify: bool,
     ) -> Self {
         let listener = UnixListener::bind(socket).unwrap();
         let new = Self {
@@ -126,6 +141,7 @@ impl Compositor {
                     screens,
                     version,
                     window_list,
+                    lock_notify,
                     windows: windows.clone(),
                     told: 0,
                 };
@@ -216,6 +232,8 @@ enum Object {
     Control(u32),
     Seat,
     Notifier,
+    LockNotifier,
+    LockNotification,
     WindowList,
     /// As this connection knows it.
     Window(Window),
@@ -236,6 +254,7 @@ struct Client {
     screens: bool,
     version: u32,
     window_list: Option<&'static str>,
+    lock_notify: bool,
     windows: Windows,
     /// How many windows this connection was told about.
     told: u32,
@@ -262,6 +281,20 @@ impl Client {
                                 send(&mut self.stream, *id, 0, &1u32.to_ne_bytes())?
                             }
                             _ => {}
+                        }
+                    }
+                }
+                Ok(Happens::Locked(locked)) => {
+                    for (id, object) in &self.objects {
+                        if matches!(object, Object::LockNotification) {
+                            send(&mut self.stream, *id, u32::from(!locked), &[])?;
+                        }
+                    }
+                }
+                Ok(Happens::RemoveLock) => {
+                    for (id, object) in &self.objects {
+                        if matches!(object, Object::Registry) {
+                            send(&mut self.stream, *id, 1, &8u32.to_ne_bytes())?;
                         }
                     }
                 }
@@ -455,6 +488,9 @@ impl Client {
                 let registry = number(body, 0);
                 let mut globals =
                     vec![(1, "wl_seat", 1), (2, "ext_idle_notifier_v1", self.version)];
+                if self.lock_notify {
+                    globals.push((8, "hyprland_lock_notifier_v1", 1));
+                }
                 globals.extend(self.window_list.map(|list| (3, list, 1)));
                 if self.screens {
                     globals.extend([
@@ -473,6 +509,7 @@ impl Client {
             (Object::Registry, _) => {
                 let object = match number(body, 0) {
                     1 => Object::Seat,
+                    8 => Object::LockNotifier,
                     3 => {
                         counts.lists.fetch_add(1, Ordering::Relaxed);
                         Object::WindowList
@@ -482,6 +519,11 @@ impl Client {
                     name => Object::Output(name),
                 };
                 (number(body, body.len() / 4 - 1), object)
+            }
+            (Object::LockNotifier, 1) => {
+                let notification = number(body, 0);
+                send(&mut self.stream, notification, 0, &[])?;
+                (notification, Object::LockNotification)
             }
             // ext_idle_notifier_v1.get_idle_notification, or the one for input
             (Object::Notifier, 1 | 2) => {

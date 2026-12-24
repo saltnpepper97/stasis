@@ -2161,3 +2161,105 @@ lock { at 1h, run "true" }
     sleep(ms(4000));
     assert_eq!(sleeps() - before, 0);
 }
+
+#[test]
+fn hyprland_reports_a_lock_that_stasis_did_not_start() {
+    let folder = Folder::new("hypr");
+    folder.write_config(r#"lock { at 5m, run "false", resume "echo back >> $LOG" }"#);
+    let compositor = Compositor::locked(&folder.0.join("wayland"));
+    let stasis = Stasis::launch_with(folder, compositor);
+    stasis.wait_until_ready();
+    let locked = || stasis.tell(&["info"]).starts_with("Locked");
+    wait_for("the lock at the start", locked);
+    stasis.compositor.lock(false);
+    wait_for("the unlock", || !locked());
+    stasis.compositor.lock(true);
+    wait_for("another lock", locked);
+    stasis.compositor.remove_lock();
+    wait_for("the lock signal to go away", || !locked());
+    assert!(stasis.log().is_empty());
+}
+
+#[test]
+fn pause_until_uses_the_next_time_on_the_local_clock() {
+    let stasis = Stasis::start("until", r#"lock { at 5m, run "true" }"#);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let day = 86400;
+    // Put the local clock just after noon, well away from each time below.
+    let offset = (now % day / 3600) as i64 - 12;
+    let zone = format!("UTC{offset:+}");
+    let midnight = now - now % 3600 - 12 * 3600;
+    for (clock, seconds) in [("0:00", 0), ("17:00", 17 * 3600), ("7:03", 7 * 3600 + 180)] {
+        let answer = command(&stasis.folder, &["pause", "until", clock])
+            .env("TZ", &zone)
+            .output()
+            .unwrap();
+        assert!(answer.status.success(), "{answer:?}");
+        assert_eq!(
+            String::from_utf8(answer.stdout).unwrap().trim(),
+            format!("Paused until {clock}")
+        );
+        let info: serde_json::Value =
+            serde_json::from_str(&stasis.tell(&["info", "--json"])).unwrap();
+        let until = info["paused_until_ms"].as_u64().unwrap();
+        let today = midnight + seconds;
+        let expected = if today <= now { today + day } else { today };
+        assert!(until.abs_diff(expected * 1000) < 2000, "{info}");
+    }
+}
+
+#[test]
+fn pause_until_needs_date_but_pause_for_does_not() {
+    let stasis = Stasis::start_in(first_start("no-date", &[]), r#"lock { at 5m, run "true" }"#);
+    let answer = stasis.ask(&["pause", "until", "17:00"]);
+    assert!(!answer.status.success());
+    assert!(String::from_utf8(answer.stderr).unwrap().contains("date"));
+    assert_eq!(stasis.tell(&["pause", "for", "30m"]), "Paused for 30m");
+}
+
+#[test]
+fn a_first_config_next_to_rune_says_where_to_find_it_once() {
+    let folder = first_start("rune", &[]);
+    let path = folder.config();
+    let old = path.with_extension("rune");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&old, b"old config\xff").unwrap();
+    let bus = Bus::start(&folder.0.join("bus"));
+    let notifications = Notifications::start(&bus);
+    let mut stasis = Stasis::launch_in(folder);
+    assert!(path.is_file());
+    assert_eq!(std::fs::read(&old).unwrap(), b"old config\xff");
+    assert!(
+        stasis
+            .tell(&["info", "--json"])
+            .contains(r#""config_error":null"#)
+    );
+
+    let shown = [notifications.next(), notifications.next()];
+    assert!(
+        shown.contains(&Notice::Shown {
+            icon: "stasis".into(),
+            title: "Stasis no longer reads stasis.rune".into(),
+            text: format!(
+                "Your old file is untouched. Your new config is at {}",
+                path.display()
+            ),
+            lasts: 0,
+        }),
+        "{shown:?}"
+    );
+    assert!(shown.iter().any(
+        |notice| matches!(notice, Notice::Shown { title, .. } if title.contains("no locker"))
+    ));
+
+    stasis.restart();
+    for _ in 0..2 {
+        assert!(matches!(notifications.next(), Notice::Closed(_)));
+    }
+    stasis.tell(&["stop"]);
+    stasis.daemon.wait().unwrap();
+    assert!(notifications.is_quiet());
+}

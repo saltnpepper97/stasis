@@ -25,9 +25,10 @@
 
 // Notifications from Stasis itself
 
-notifications {
-  // Say when a timed pause ends, as after: stasis pause for 30m
-  resume true
+// Switch this on to stay quiet when a timed pause ends, as after
+// stasis pause for 30m or stasis pause until 17:00.
+! notifications {
+  resume false
   // A name from your icon theme, or a path. A warn can have its own.
   icon "stasis"
 }

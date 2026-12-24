@@ -22,9 +22,7 @@ pub async fn watch(events: UnboundedSender<Event>, mut allow_sleep: UnboundedRec
     if let Err(error) = listen(&events, &mut allow_sleep).await {
         log!(
             Warn,
-            "logind: not available, so Stasis can't lock before sleep, and only the lock \
-             command shows whether the screen is locked: {}",
-            error
+            "logind: not available, so Stasis can't lock before sleep: {error}"
         );
     }
     // The receiver is only gone when Stasis stops.
