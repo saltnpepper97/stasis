@@ -10,6 +10,7 @@ Bad:  "Refactored SleepManager::prepare()." -->
 
 ### Added
 
+- A systemd user service starts Stasis with your graphical session and restarts it after a crash.
 - Use `stasis watch --waybar` for updates as they happen. `stasis info --json` keeps the bar fields from 1.7.
 - Closing the lid pauses the countdown. Set `when-closed "run"` in `lid` to start a fresh countdown instead. Use `on-close` and `on-open` to run commands.
 - Runs your commands from `stasis.kugi` after you stop using the computer, and their `resume` commands when you come back.
