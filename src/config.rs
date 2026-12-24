@@ -210,7 +210,10 @@ fn resolve(mut file: Layer, table: &Table) -> Result<(Settings, Profiles), kugi:
     let main = settings(steps.clone(), sleep.clone())?;
 
     let mut resolved = Vec::new();
-    for ((name, profile), (_, item)) in profiles.into_iter().zip(labeled(table, "profile")) {
+    for ((name, profile), (_, item)) in profiles.into_iter().zip(labeled(table, "profile")?) {
+        if name.is_empty() {
+            return Err(unnamed("profile", item.origin));
+        }
         if name == NO_PROFILE {
             let message = format!("a profile can't be called \"{NO_PROFILE}\"");
             let hint = format!("stasis profile {NO_PROFILE} goes back to the main settings");
@@ -258,10 +261,10 @@ fn settings(steps: Vec<Written>, sleep: SleepBlock) -> Result<Settings, kugi::Er
     })
 }
 
-/// The steps of one layer. Those at the same time run in file order. Kugi
-/// keeps named steps together, so the order comes from where each was written.
+/// The steps of one layer. Those at the same time run in file order, with
+/// includes in place.
 fn written(mut layer: Layer, table: &Table) -> Result<Vec<Written>, kugi::Error> {
-    let mut steps = Vec::new();
+    let mut built_in = Vec::new();
     for (key, item) in table.iter() {
         let (name, block) = match key {
             "lock" => (StepName::Lock, layer.lock.take()),
@@ -269,42 +272,68 @@ fn written(mut layer: Layer, table: &Table) -> Result<Vec<Written>, kugi::Error>
             "suspend" => (StepName::Suspend, layer.suspend.take()),
             _ => continue,
         };
-        steps.extend(block.map(|block| Written {
+        built_in.extend(block.map(|block| Written {
             name,
             place: item.origin,
             block,
         }));
     }
+    let mut named = Vec::new();
     // Both lists hold the same steps in the same order.
-    for ((name, block), (_, item)) in layer.step.into_iter().zip(labeled(table, "step")) {
+    for ((name, block), (_, item)) in layer.step.into_iter().zip(labeled(table, "step")?) {
         if RESERVED.iter().any(|step| step.as_str() == name) {
             return Err(reserved(&name, item.origin));
         }
-        steps.push(Written {
+        named.push(Written {
             name: StepName::Custom(name),
             place: item.origin,
             block,
         });
     }
+
+    // Kugi keeps named steps together, so each of the two lists is in order,
+    // but nothing says how they mix. Within a file, the place does. Between
+    // files, the one that Kugi came across first is the best guess.
     let mut files = Vec::new();
-    for (_, item) in table.iter() {
-        if !files.contains(&item.origin.file) {
-            files.push(item.origin.file);
+    for (key, item) in table.iter() {
+        files.push(item.origin.file);
+        if key == "step" {
+            files.extend(named.iter().map(|step| step.place.file));
         }
     }
-    steps.sort_by_key(|step| {
-        let file = files.iter().position(|file| *file == step.place.file);
-        (file.unwrap_or(files.len()), step.place.start)
-    });
+    let comes_first = |a: &Written, b: &Written| {
+        let (a, b) = (a.place, b.place);
+        if a.file == b.file {
+            return a.start < b.start;
+        }
+        files.iter().find(|file| [a.file, b.file].contains(file)) == Some(&a.file)
+    };
+    let mut steps = Vec::new();
+    let mut named = named.into_iter().peekable();
+    for step in built_in {
+        while let Some(earlier) = named.next_if(|named| comes_first(named, &step)) {
+            steps.push(earlier);
+        }
+        steps.push(step);
+    }
+    steps.extend(named);
     Ok(steps)
 }
 
-fn labeled<'a>(table: &'a Table, key: &str) -> impl Iterator<Item = (&'a str, &'a Item)> {
-    let entries = match table.get(key).map(|item| &item.data) {
-        Some(Data::Labeled(entries)) => Some(entries),
-        _ => None,
+/// The entries of a key that takes a name, such as `step "dim"`.
+fn labeled<'a>(table: &'a Table, key: &str) -> Result<Vec<(&'a str, &'a Item)>, kugi::Error> {
+    let Some(item) = table.get(key) else {
+        return Ok(Vec::new());
     };
-    entries.into_iter().flat_map(Table::iter)
+    match &item.data {
+        Data::Labeled(entries) => Ok(entries.iter().collect()),
+        _ => Err(unnamed(key, item.origin)),
+    }
+}
+
+fn unnamed(key: &str, place: Span) -> kugi::Error {
+    let hint = format!("write it in quotes, like {key} \"name\" {{ … }}");
+    mistake(format!("{key} needs a name"), place).with_hint(hint)
 }
 
 /// The config that Stasis uses, if there is one.

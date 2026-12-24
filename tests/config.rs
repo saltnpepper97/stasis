@@ -277,3 +277,119 @@ fn mistakes_in_a_profile_show_on_loading() {
         assert!(error.contains(&format!("{name}.kugi:2")), "{error}");
     }
 }
+
+/// Loads a config that includes others, each with its name and text.
+fn load_with(name: &str, files: &[(&str, &str)], text: &str) -> Config {
+    for (file, text) in files {
+        load(&format!("{name}-{file}"), text).unwrap();
+    }
+    let include = |line: &str| match line.strip_prefix("include ") {
+        Some(file) => format!(":: include \"{name}-{file}.kugi\""),
+        None => line.into(),
+    };
+    let lines: Vec<_> = text.lines().map(include).collect();
+    load(name, &lines.join("\n")).unwrap()
+}
+
+fn names(settings: &config::Settings) -> Vec<&str> {
+    settings
+        .steps
+        .iter()
+        .map(|step| step.name.as_str())
+        .collect()
+}
+
+#[test]
+fn steps_from_other_files_keep_the_order_of_the_includes() {
+    // The padding makes places in different files useless to compare.
+    let files = [
+        ("a", "\n\n\n\n\nstep \"a\" { at 5m, run \"x\" }"),
+        ("b", "\n\n\nstep \"b\" { at 5m, run \"x\" }"),
+        ("c", "step \"c\" { at 5m, run \"x\" }"),
+    ];
+    let lock = "lock { at 5m, run \"x\" }";
+    let text = format!("include a\ninclude b\ninclude c\n{lock}");
+    let config = load_with("includes", &files, &text);
+    assert_eq!(names(config.settings(None)), ["a", "b", "c", "lock"]);
+
+    let text = format!("step \"m\" {{ at 5m, run \"x\" }}\n{lock}\ninclude a");
+    let config = load_with("include-last", &files, &text);
+    assert_eq!(names(config.settings(None)), ["m", "lock", "a"]);
+
+    let text = "step \"m\" { at 5m, run \"x\" }\ninclude b\nstep \"n\" { at 5m, run \"x\" }";
+    let config = load_with("include-between", &files, text);
+    assert_eq!(names(config.settings(None)), ["m", "b", "n"]);
+}
+
+#[test]
+fn steps_of_a_profile_keep_the_order_of_the_includes() {
+    let step = |name: &str| format!("profile \"p\" {{ step \"{name}\" {{ at 5m, run \"x\" }} }}");
+    let (first, second) = (format!("\n\n\n{}", step("first")), step("second"));
+    let files = [("a", first.as_str()), ("b", second.as_str())];
+    let config = load_with("profile-includes", &files, "include a\ninclude b");
+    assert_eq!(names(config.settings(Some("p"))), ["first", "second"]);
+}
+
+#[test]
+fn a_profile_wins_over_every_main_setting_and_nothing_else() {
+    let text = r#"
+lock { at 5m, run "a", resume "b", enabled false }
+sleep { lock-first false, before "c", after "d" }
+profile "all" {
+  lock { at 6m, run "e", resume "f", enabled true }
+  sleep { lock-first true, before "g", after "h" }
+}
+profile "nothing" { }
+"#;
+    let config = load("wins", text).unwrap();
+    let all = config.settings(Some("all"));
+    let lock = StepConfig {
+        name: StepName::Lock,
+        at: Duration::from_secs(360),
+        run: Some("e".into()),
+        resume: Some("f".into()),
+        enabled: true,
+    };
+    assert_eq!(all.steps, [lock]);
+    assert!(all.sleep.lock_first);
+    assert_eq!(all.sleep.before.as_deref(), Some("g"));
+    assert_eq!(all.sleep.after.as_deref(), Some("h"));
+
+    let main = config.settings(None);
+    assert!(!main.sleep.lock_first && !main.steps[0].enabled);
+    assert_eq!(config.settings(Some("nothing")), main);
+}
+
+#[test]
+fn a_check_shows_every_profile() {
+    let text = "suspend { at 5m }\nprofile \"tv\" { suspend { at 9m } }";
+    load("check-profile", text).unwrap();
+    let path = format!("{}/check-profile.kugi", env!("CARGO_TARGET_TMPDIR"));
+    let shown = stasis::cli::check(Some(&path)).unwrap();
+    assert!(
+        shown.contains("Profile tv\nSteps: suspend at 9m"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_missing_name_is_a_mistake() {
+    for (name, text, expected) in [
+        ("no-name", "profile { tv { } }", "profile needs a name"),
+        (
+            "no-name-step",
+            "step { dim { at 5m, run \"x\" } }",
+            "step needs a name",
+        ),
+        ("empty-name", "profile \"\" { }", "profile needs a name"),
+        (
+            "in-profile",
+            "profile \"a\" { step { dim { at 5m } } }",
+            "step needs a name",
+        ),
+    ] {
+        let error = load(name, text).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        assert!(error.contains(&format!("{name}.kugi:2")), "{error}");
+    }
+}
