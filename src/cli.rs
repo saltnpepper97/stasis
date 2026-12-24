@@ -280,7 +280,7 @@ fn describe(info: &Info, now_ms: u64) -> String {
     lines.push(steps_line(info));
     if let Some(error) = &info.config_error {
         lines.push(format!(
-            "\nThis is the last config that worked, as yours can't be used. Fix it and run: \
+            "\nThese aren't your settings, as your config can't be used. Fix it and run: \
              stasis reload\n{error}"
         ));
     }

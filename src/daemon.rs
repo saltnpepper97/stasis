@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::commands::{Job, Runner, Work};
 use crate::config::{self, Config, Mode, NO_PROFILE, Power, Settings, StepConfig};
+use crate::first;
 use crate::manager::{Action, Event, Manager, SleepRules, State, Status};
 use crate::protocol::{Info, Reply, Request};
 use crate::saved;
@@ -23,17 +24,7 @@ const IDLE_SIGNAL: Duration = Duration::from_secs(5);
 #[tokio::main(flavor = "current_thread")]
 pub async fn start() -> Result<(), Box<dyn Error>> {
     let (_claim, listener) = open_socket()?;
-    let (config, config_error) = match load() {
-        Ok(config) => {
-            saved::save(&config);
-            (config, None)
-        }
-        Err(error) => {
-            let config = saved::load().ok_or_else(|| error.clone())?;
-            eprintln!("config: using the last one that worked, as this one can't be used\n{error}");
-            (config, Some(error))
-        }
-    };
+    let (config, config_error) = first_load();
     // A profile that was forgotten shouldn't outlive a restart.
     let mode = Mode::default();
     let settings = config.settings(&mode);
@@ -64,6 +55,52 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
         tokio::spawn(socket::serve(listener, asked, state));
     }
     daemon.run(events, power, requests).await
+}
+
+/// Finds a config to start with, whatever state the file is in. With anything
+/// but the file, also says why.
+fn first_load() -> (Config, Option<String>) {
+    let mut error = match load() {
+        Ok(config) => {
+            saved::save(&config);
+            return (config, None);
+        }
+        Err(error) => error,
+    };
+    if let Some(config) = saved::load() {
+        eprintln!("config: using the last one that worked, as this one can't be used\n{error}");
+        return (config, Some(error));
+    }
+
+    let locker = first::locker();
+    match first::write(locker) {
+        Ok(Some(path)) => {
+            eprintln!("config: there was none, so Stasis wrote {}", path.display());
+            match load() {
+                Ok(config) => {
+                    saved::save(&config);
+                    if locker.is_none() {
+                        eprintln!("{}", first::no_locker());
+                    }
+                    return (config, None);
+                }
+                Err(problem) => error = problem,
+            }
+        }
+        // The file has a mistake, which is what to say.
+        Ok(None) => {}
+        Err(problem) => error = format!("{error}\nStasis couldn't write a first one: {problem}"),
+    }
+    match locker {
+        Some(locker) => eprintln!(
+            "config: only locking the screen, with {locker}, as your config can't be used\n{error}"
+        ),
+        None => eprintln!(
+            "config: yours can't be used\n{error}\n{}",
+            first::no_locker()
+        ),
+    }
+    (first::config(locker), Some(error))
 }
 
 fn load() -> Result<Config, String> {

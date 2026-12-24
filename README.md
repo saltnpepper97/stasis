@@ -24,9 +24,9 @@ suspend {
 Kugi has to be in `../kugi`, next to this folder. The compositor has to support `ext-idle-notify`.
 
 ```
-mkdir -p ~/.config/stasis
-cp examples/stasis.kugi ~/.config/stasis/
 cargo run
 ```
+
+The first start writes `~/.config/stasis/stasis.kugi`, which only locks the screen. [examples/stasis.kugi](examples/stasis.kugi) shows more. After a change, run `cargo run -- reload`.
 
 The full design is in [docs/spec.pdf](docs/spec.pdf).

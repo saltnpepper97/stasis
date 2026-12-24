@@ -22,6 +22,36 @@ pub struct Config {
 }
 
 impl Config {
+    /// Settings that lock the screen and do nothing else. Without a locker, they
+    /// do nothing at all.
+    pub fn only_lock(at: Duration, locker: Option<&str>) -> Self {
+        let settings = || Settings {
+            steps: locker
+                .map(|locker| StepConfig {
+                    name: StepName::Lock,
+                    at,
+                    run: Some(locker.into()),
+                    resume: None,
+                    enabled: true,
+                })
+                .into_iter()
+                .collect(),
+            sleep: Sleep {
+                lock_first: true,
+                before: None,
+                after: None,
+            },
+        };
+        Self {
+            main: Plan {
+                ac: settings(),
+                battery: settings(),
+            },
+            profiles: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
     /// The settings to use now. Without a profile, or if it doesn't exist, the
     /// main ones.
     pub fn settings(&self, mode: &Mode) -> &Settings {
@@ -32,6 +62,12 @@ impl Config {
             Some(Power::Battery) => &plan.battery,
             Some(Power::Ac) | None => &plan.ac,
         }
+    }
+
+    /// Whether it does nothing at all, with or without a profile.
+    pub fn is_empty(&self) -> bool {
+        let mut plans = self.profiles.iter().map(|(_, plan)| plan);
+        self.main.is_empty() && plans.all(Plan::is_empty)
     }
 
     pub fn has_profile(&self, name: &str) -> bool {
@@ -64,6 +100,12 @@ pub enum Power {
 struct Plan {
     ac: Settings,
     battery: Settings,
+}
+
+impl Plan {
+    fn is_empty(&self) -> bool {
+        self.ac.steps.is_empty() && self.battery.steps.is_empty()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -411,17 +453,19 @@ pub fn find() -> Result<String, String> {
     let path = path()?;
     // Any other problem, such as a folder that can't be read, shows on loading.
     if matches!(path.try_exists(), Ok(false)) {
-        return Err(format!(
-            "there is no config at {}. Copy examples/stasis.kugi there to start",
-            path.display()
-        ));
+        let place = path.display();
+        return Err(if path.is_symlink() {
+            format!("{place} is a link to a file that isn't there")
+        } else {
+            format!("there is no config at {place}. examples/stasis.kugi shows how to write one")
+        });
     }
     let path = path.into_os_string().into_string();
     path.map_err(|_| "the config path isn't valid UTF-8".into())
 }
 
 /// Where the config lives.
-fn path() -> Result<PathBuf, &'static str> {
+pub fn path() -> Result<PathBuf, &'static str> {
     Ok(folder("XDG_CONFIG_HOME", ".config")?.join("stasis.kugi"))
 }
 
