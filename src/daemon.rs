@@ -6,7 +6,7 @@ use std::future::pending;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::commands::{Job, Runner, Work};
-use crate::config::{self, Config, StepConfig};
+use crate::config::{self, Config, NO_PROFILE, Settings, StepConfig};
 use crate::manager::{Action, Event, Manager, SleepRules, State, Status};
 use crate::protocol::{Info, Reply, Request};
 use crate::socket::{self, Asked, OpenError};
@@ -23,21 +23,24 @@ const IDLE_SIGNAL: Duration = Duration::from_secs(5);
 pub async fn start() -> Result<(), Box<dyn Error>> {
     let (_claim, listener) = open_socket()?;
     let config = load()?;
-    let manager = Manager::new(steps(&config), sleep_rules(&config));
+    // A profile that was forgotten shouldn't outlive a restart.
+    let settings = config.settings(None);
+    let manager = Manager::new(steps(settings), sleep_rules(settings));
     let idle = IdleWatch::connect(signal_after(&manager))?;
-    eprintln!("stasis: ready. Steps: {}", config.order());
+    eprintln!("stasis: ready. Steps: {}", settings.order());
 
     let (sender, events) = mpsc::unbounded_channel();
     let (allow_sleep, sleep_allowed) = mpsc::unbounded_channel();
     tokio::spawn(logind::watch(sender, sleep_allowed));
     let (asked, requests) = mpsc::unbounded_channel();
-    let (states, state) = watch::channel(state_line(&manager));
+    let (states, state) = watch::channel(state_line(&manager, None));
     if let Some(listener) = listener {
         tokio::spawn(socket::serve(listener, asked, state));
     }
     let daemon = Daemon {
         shown: manager.status(),
         config,
+        profile: None,
         manager,
         idle,
         runner: Runner::default(),
@@ -55,8 +58,8 @@ fn load() -> Result<Config, String> {
     Ok(config)
 }
 
-fn steps(config: &Config) -> Vec<Step> {
-    let steps = config.steps.iter();
+fn steps(settings: &Settings) -> Vec<Step> {
+    let steps = settings.steps.iter();
     steps
         .map(|step| Step {
             name: step.name.clone(),
@@ -66,10 +69,10 @@ fn steps(config: &Config) -> Vec<Step> {
         .collect()
 }
 
-fn sleep_rules(config: &Config) -> SleepRules {
+fn sleep_rules(settings: &Settings) -> SleepRules {
     SleepRules {
-        lock_first: config.sleep.lock_first,
-        before: config.sleep.before.is_some(),
+        lock_first: settings.sleep.lock_first,
+        before: settings.sleep.before.is_some(),
     }
 }
 
@@ -108,6 +111,8 @@ fn open_socket() -> Result<(Option<File>, Option<UnixListener>), &'static str> {
 /// Everything that changes while Stasis runs.
 struct Daemon {
     config: Config,
+    /// The profile in use, if any. Always one from the config.
+    profile: Option<String>,
     manager: Manager,
     idle: IdleWatch,
     runner: Runner,
@@ -141,7 +146,13 @@ impl Daemon {
                         let _ = reply.send(self.reload());
                         continue;
                     }
-                    let (event, answer) = answer(request, &self.manager, Instant::now());
+                    if let Request::Profile { name } = request {
+                        let _ = reply.send(self.profile(name));
+                        continue;
+                    }
+                    let profile = self.profile.as_deref();
+                    let (event, answer) =
+                        answer(request, &self.manager, profile, Instant::now());
                     // An error means that the other program left.
                     let _ = reply.send(answer);
                     let Some(event) = event else { continue };
@@ -170,7 +181,8 @@ impl Daemon {
     /// Tells subscribers the state.
     fn publish(&mut self) {
         self.shown = self.manager.status();
-        self.states.send_replace(state_line(&self.manager));
+        self.states
+            .send_replace(state_line(&self.manager, self.profile.as_deref()));
     }
 
     /// Starts to use the config as it is now. With a mistake in it, nothing
@@ -184,24 +196,76 @@ impl Daemon {
                 return Reply::error(error);
             }
         };
-        let now = Instant::now();
-        let actions = self
-            .manager
-            .reconfigure(steps(&new), sleep_rules(&new), now);
-        // Whatever the old config started is undone by its own commands.
-        self.carry_out(actions);
-        self.config = new;
-        self.idle.change(signal_after(&self.manager));
-        eprintln!("stasis: reloaded. Steps: {}", self.config.order());
-        self.publish();
+        let mut warnings = new.warnings.clone();
+        let mut profile = self.profile.clone();
+        if let Some(gone) = profile.take_if(|name| !new.has_profile(name)) {
+            let warning =
+                format!("the profile \"{gone}\" is gone, so your main settings are in use");
+            eprintln!("config: {warning}");
+            warnings.push(warning);
+        }
+        self.change_settings(Some(new), profile);
+        eprintln!("stasis: reloaded. Steps: {}", self.settings().order());
         Reply {
-            warnings: self.config.warnings.clone(),
-            ..Reply::info(Info::new(&self.manager, now, SystemTime::now()))
+            warnings,
+            ..Reply::info(self.info())
         }
     }
 
+    /// Switches to a profile, or only lists them.
+    fn profile(&mut self, name: Option<String>) -> Reply {
+        if let Some(name) = name {
+            let profile = Some(name).filter(|name| name != NO_PROFILE);
+            if let Some(name) = &profile
+                && !self.config.has_profile(name)
+            {
+                let error = format!("there is no profile \"{name}\" in your config");
+                return Reply::error(error);
+            }
+            // A script that keeps asking for the same one mustn't keep
+            // restarting the clock, or the screen would never lock.
+            if profile != self.profile {
+                self.change_settings(None, profile);
+                let name = self.profile.as_deref().unwrap_or(NO_PROFILE);
+                let order = self.settings().order();
+                eprintln!("stasis: switched to profile {name}. Steps: {order}");
+            }
+        }
+        Reply {
+            profiles: self.config.profiles().map(Into::into).collect(),
+            ..Reply::info(self.info())
+        }
+    }
+
+    /// Follows another config, profile or both from now on.
+    fn change_settings(&mut self, config: Option<Config>, profile: Option<String>) {
+        let new = config.as_ref().unwrap_or(&self.config);
+        let new = new.settings(profile.as_deref());
+        let actions = self
+            .manager
+            .reconfigure(steps(new), sleep_rules(new), Instant::now());
+        // Whatever the old settings started is undone by their own commands.
+        self.carry_out(actions);
+        if let Some(config) = config {
+            self.config = config;
+        }
+        self.profile = profile;
+        self.idle.change(signal_after(&self.manager));
+        self.publish();
+    }
+
+    fn settings(&self) -> &Settings {
+        self.config.settings(self.profile.as_deref())
+    }
+
+    fn info(&self) -> Info {
+        let profile = self.profile.as_deref();
+        Info::new(&self.manager, profile, Instant::now(), SystemTime::now())
+    }
+
     fn carry_out(&mut self, actions: Vec<Action>) {
-        let step = |name: &StepName| self.config.steps.iter().find(|step| step.name == *name);
+        let settings = self.config.settings(self.profile.as_deref());
+        let step = |name: &StepName| settings.steps.iter().find(|step| step.name == *name);
         let mut jobs = Vec::new();
         for action in actions {
             match action {
@@ -227,7 +291,7 @@ impl Daemon {
                     }
                 }
                 Action::RunBeforeSleep => {
-                    if let Some(command) = self.config.sleep.before.clone() {
+                    if let Some(command) = settings.sleep.before.clone() {
                         self.runner.start_before_sleep(Job {
                             label: "sleep before".into(),
                             work: Work::Command(command),
@@ -235,7 +299,7 @@ impl Daemon {
                     }
                 }
                 Action::RunAfterSleep => {
-                    if let Some(command) = self.config.sleep.after.clone() {
+                    if let Some(command) = settings.sleep.after.clone() {
                         jobs.push(Job {
                             label: "sleep after".into(),
                             work: Work::Command(command),
@@ -262,18 +326,23 @@ impl Daemon {
 }
 
 /// The state as subscribers get it.
-fn state_line(manager: &Manager) -> String {
-    let info = Info::new(manager, Instant::now(), SystemTime::now());
+fn state_line(manager: &Manager, profile: Option<&str>) -> String {
+    let info = Info::new(manager, profile, Instant::now(), SystemTime::now());
     // Plain numbers and text always fit into JSON.
     let line = serde_json::to_string(&info).unwrap_or_default();
     line + "\n"
 }
 
 /// What a request changes, if anything, and what to say.
-fn answer(request: Request, manager: &Manager, now: Instant) -> (Option<Event>, Reply) {
+fn answer(
+    request: Request,
+    manager: &Manager,
+    profile: Option<&str>,
+    now: Instant,
+) -> (Option<Event>, Reply) {
     match request {
         Request::Info {} => {
-            let info = Info::new(manager, now, SystemTime::now());
+            let info = Info::new(manager, profile, now, SystemTime::now());
             (None, Reply::info(info))
         }
         Request::Pause { for_ms: None } => (Some(Event::Paused { until: None }), Reply::done()),
@@ -300,7 +369,9 @@ fn answer(request: Request, manager: &Manager, now: Instant) -> (Option<Event>, 
             ),
         },
         // The socket and the main loop take care of these.
-        Request::Subscribe {} | Request::Reload {} | Request::Stop {} => (None, Reply::done()),
+        Request::Subscribe {} | Request::Reload {} | Request::Profile { .. } | Request::Stop {} => {
+            (None, Reply::done())
+        }
     }
 }
 
@@ -357,7 +428,7 @@ mod tests {
         };
         let mut manager = Manager::new(vec![lock], rules);
         let now = Instant::now();
-        let pause = |for_ms| answer(Request::Pause { for_ms }, &manager, now);
+        let pause = |for_ms| answer(Request::Pause { for_ms }, &manager, None, now);
 
         let until = Some(now + Duration::from_secs(5));
         assert_eq!(
@@ -371,22 +442,27 @@ mod tests {
         let (event, reply) = pause(Some(0));
         assert_eq!((event, reply.ok), (None, false));
         assert_eq!(
-            answer(Request::Resume {}, &manager, now),
+            answer(Request::Resume {}, &manager, None, now),
             (Some(Event::Unpaused), Reply::done())
         );
-        assert!(answer(Request::Info {}, &manager, now).1.info.is_some());
+        assert!(
+            answer(Request::Info {}, &manager, None, now)
+                .1
+                .info
+                .is_some()
+        );
 
-        let run = |step: &str| answer(Request::Run { step: step.into() }, &manager, now);
+        let run = |step: &str| answer(Request::Run { step: step.into() }, &manager, None, now);
         let requested = Event::StepRequested(StepName::Lock);
         assert_eq!(run("lock"), (Some(requested), Reply::done()));
         let (event, reply) = run("dim");
         assert_eq!((event, reply.ok), (None, false));
 
-        let (event, reply) = answer(Request::Toggle {}, &manager, now);
+        let (event, reply) = answer(Request::Toggle {}, &manager, None, now);
         assert_eq!(reply, Reply::paused(true));
         manager.handle(event.unwrap(), now);
         assert_eq!(
-            answer(Request::Toggle {}, &manager, now),
+            answer(Request::Toggle {}, &manager, None, now),
             (Some(Event::Unpaused), Reply::paused(false))
         );
 
@@ -397,6 +473,7 @@ mod tests {
                 step: "lock".into(),
             },
             &manager,
+            None,
             now,
         );
         assert_eq!((event, reply.ok), (None, false));

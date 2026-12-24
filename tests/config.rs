@@ -29,7 +29,7 @@ lock { at 5m, run "hyprlock" }
         enabled: true,
     };
     assert_eq!(
-        config.steps,
+        config.settings(None).steps,
         [
             step(StepName::Suspend, 30, "zzz", None),
             step(StepName::Custom("dim".into()), 4, "dim", Some("undim")),
@@ -50,7 +50,12 @@ step "b" { at 5m, run "b" }
     )
     .unwrap();
 
-    let names: Vec<_> = config.steps.iter().map(|s| s.name.to_string()).collect();
+    let names: Vec<_> = config
+        .settings(None)
+        .steps
+        .iter()
+        .map(|s| s.name.to_string())
+        .collect();
     assert_eq!(names, ["step \"a\"", "suspend", "step \"b\""]);
 }
 
@@ -73,31 +78,33 @@ fn mistakes_name_the_setting_and_the_line() {
 #[test]
 fn suspend_works_without_a_command() {
     let config = load("no-run-suspend", "suspend { at 30m }").unwrap();
-    assert_eq!(config.steps[0].run, None);
+    assert_eq!(config.settings(None).steps[0].run, None);
 }
 
 #[test]
 fn the_example_loads() {
     let example = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/stasis.kugi");
-    assert_eq!(config::load(example).unwrap().steps.len(), 3);
+    assert_eq!(config::load(example).unwrap().settings(None).steps.len(), 3);
 }
 
 #[test]
 fn the_screen_locks_before_sleep_unless_told_otherwise() {
-    let sleep = |name, text| load(name, text).unwrap().sleep;
+    let config = |name, text| load(name, text).unwrap();
 
-    let usual = sleep("sleep-usual", "");
+    let usual = config("sleep-usual", "");
+    let usual = &usual.settings(None).sleep;
     assert!(usual.lock_first);
-    assert_eq!((usual.before, usual.after), (None, None));
+    assert_eq!((&usual.before, &usual.after), (&None, &None));
 
-    let set = sleep(
+    let set = config(
         "sleep-set",
         r#"sleep { lock-first false, before "a", after "b" }"#,
     );
+    let set = &set.settings(None).sleep;
     assert!(!set.lock_first);
     assert_eq!(
-        (set.before, set.after),
-        (Some("a".into()), Some("b".into()))
+        (&set.before, &set.after),
+        (&Some("a".into()), &Some("b".into()))
     );
 }
 
@@ -114,17 +121,20 @@ lock { at 5m, run "c" }
     )
     .unwrap();
     assert_eq!(
-        config.order(),
+        config.settings(None).order(),
         "dim at 1m 30s → screen-off at 5m → lock at 5m → suspend at 1h 30m"
     );
-    assert_eq!(load("shown-none", "").unwrap().order(), "none");
+    assert_eq!(
+        load("shown-none", "").unwrap().settings(None).order(),
+        "none"
+    );
 }
 
 #[test]
 fn a_problem_in_switched_off_config_is_a_warning() {
     let text = "! lock { at 5m, at 6m, run \"x\" }\nsuspend { at 5m }";
     let config = load("off", text).unwrap();
-    assert_eq!(config.steps.len(), 1);
+    assert_eq!(config.settings(None).steps.len(), 1);
     assert_eq!(config.warnings.len(), 1);
     assert!(
         config.warnings[0].contains("off.kugi:2"),
@@ -149,7 +159,10 @@ fn names_of_built_in_steps_are_reserved() {
     for name in ["lock-a", "lock-b", "Lock", "my lock", "suspend2"] {
         let text = format!("step \"{name}\" {{ at 5m, run \"x\" }}");
         let config = load("free", &text).unwrap();
-        assert_eq!(config.steps[0].name, StepName::Custom(name.into()));
+        assert_eq!(
+            config.settings(None).steps[0].name,
+            StepName::Custom(name.into())
+        );
     }
 }
 
@@ -176,7 +189,91 @@ fn check_reads_the_file_it_is_given() {
 fn a_step_can_be_turned_off() {
     let text = "lock { at 5m, run \"x\", enabled false }\nsuspend { at 6m, enabled true }";
     let config = load("enabled", text).unwrap();
-    let enabled: Vec<_> = config.steps.iter().map(|step| step.enabled).collect();
+    let enabled: Vec<_> = config
+        .settings(None)
+        .steps
+        .iter()
+        .map(|step| step.enabled)
+        .collect();
     assert_eq!(enabled, [false, true]);
-    assert_eq!(config.order(), "suspend at 6m");
+    assert_eq!(config.settings(None).order(), "suspend at 6m");
+}
+
+const MAIN: &str = r#"
+step "dim" { at 4m, run "dim", resume "undim" }
+lock { at 5m, run "hyprlock" }
+suspend { at 30m }
+sleep { before "a", after "b" }
+"#;
+
+#[test]
+fn a_profile_changes_only_what_it_mentions() {
+    let profile = r#"
+profile "tv" {
+  lock { enabled false }
+  step "dim" { at 10m }
+  step "music" { at 6m, run "stop" }
+  sleep { before "c" }
+}
+"#;
+    let config = load("profile", &format!("{MAIN}{profile}")).unwrap();
+    assert_eq!(config.profiles().collect::<Vec<_>>(), ["tv"]);
+    let main = load("profile-main", MAIN).unwrap();
+    assert_eq!(config.settings(None), main.settings(None));
+    assert_eq!(config.settings(Some("gone")), main.settings(None));
+
+    let tv = config.settings(Some("tv"));
+    assert_eq!(
+        tv.order(),
+        "music at 6m → dim at 10m → suspend at 30m",
+        "the lock is off"
+    );
+    let dim = &tv.steps[0];
+    assert_eq!(
+        (dim.run.as_deref(), dim.resume.as_deref()),
+        (Some("dim"), Some("undim"))
+    );
+    assert_eq!(tv.steps[1].run.as_deref(), Some("hyprlock"));
+    assert!(tv.sleep.lock_first);
+    assert_eq!(tv.sleep.before.as_deref(), Some("c"));
+    assert_eq!(tv.sleep.after.as_deref(), Some("b"));
+}
+
+#[test]
+fn a_profile_can_start_from_nothing() {
+    let profile = "profile \"bare\" { inherit false, suspend { at 1h } }";
+    let config = load("bare", &format!("{MAIN}{profile}")).unwrap();
+    let bare = config.settings(Some("bare"));
+    assert_eq!(bare.steps.len(), 1);
+    assert_eq!(bare.order(), "suspend at 1h");
+    assert_eq!((&bare.sleep.before, &bare.sleep.after), (&None, &None));
+}
+
+#[test]
+fn mistakes_in_a_profile_show_on_loading() {
+    for (name, text, expected) in [
+        ("p-typo", "profile \"a\" { lok { at 5m } }", "lok"),
+        (
+            "p-new",
+            "profile \"a\" { lock { at 5m } }",
+            "lock needs run",
+        ),
+        (
+            "p-bare",
+            "profile \"a\" { inherit false, lock { run \"x\" } }",
+            "lock needs at",
+        ),
+        ("p-none", "profile \"none\" { }", "can't be called"),
+        ("p-in-p", "profile \"a\" { profile \"b\" { } }", "inside"),
+        ("p-inherit", "inherit false", "only works in a profile"),
+        (
+            "p-reserved",
+            "profile \"a\" { step \"lock\" { at 5m } }",
+            "reserved",
+        ),
+    ] {
+        let error = load(name, text).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        assert!(error.contains(&format!("{name}.kugi:2")), "{error}");
+    }
 }

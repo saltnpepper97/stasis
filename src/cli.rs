@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, NO_PROFILE, Settings};
 use crate::manager::State;
 use crate::protocol::{Info, Request, ms};
 use crate::socket;
@@ -19,6 +19,7 @@ Usage:
   stasis toggle           Pause, or end a pause
   stasis run <step>       Run a step now, such as lock or dim
   stasis watch            Print a line of JSON on every change
+  stasis profile [name]   Show the profiles, or switch to one. none switches back
   stasis reload           Use the config as it is now
   stasis check [file]     Look for mistakes in a config without using it
   stasis stop             Stop Stasis";
@@ -35,6 +36,7 @@ pub enum Command {
     Toggle,
     Run { step: String },
     Watch,
+    Profile { name: Option<String> },
     Reload,
     Check { file: Option<String> },
     Stop,
@@ -60,6 +62,10 @@ pub fn parse(args: &[&str]) -> Result<Command, String> {
             step: (*step).into(),
         }),
         ["watch"] => Ok(Command::Watch),
+        ["profile"] => Ok(Command::Profile { name: None }),
+        ["profile", name] => Ok(Command::Profile {
+            name: Some((*name).into()),
+        }),
         ["reload"] => Ok(Command::Reload),
         ["check"] => Ok(Command::Check { file: None }),
         ["check", file] => Ok(Command::Check {
@@ -101,6 +107,7 @@ fn request(command: &Command) -> Option<Request> {
         Command::Toggle => Some(Request::Toggle {}),
         Command::Run { step } => Some(Request::Run { step: step.clone() }),
         Command::Watch => Some(Request::Subscribe {}),
+        Command::Profile { name } => Some(Request::Profile { name: name.clone() }),
         Command::Reload => Some(Request::Reload {}),
         Command::Stop => Some(Request::Stop {}),
     }
@@ -130,23 +137,36 @@ pub fn check(file: Option<&str>) -> Result<String, String> {
     })
 }
 
+/// What the main settings and each profile come down to.
 fn summary(config: &Config) -> String {
-    let lock = config.steps.iter().find(|step| step.name == StepName::Lock);
-    let lock = match (lock, config.sleep.lock_first) {
+    let mut parts = vec![settings_summary(config.settings(None))];
+    parts.extend(config.profiles().map(|name| {
+        let settings = settings_summary(config.settings(Some(name)));
+        format!("Profile {name}\n{settings}")
+    }));
+    parts.join("\n\n")
+}
+
+fn settings_summary(settings: &Settings) -> String {
+    let lock = settings
+        .steps
+        .iter()
+        .find(|step| step.name == StepName::Lock);
+    let lock = match (lock, settings.sleep.lock_first) {
         (None, _) => "never, as there is no lock step",
         (Some(lock), true) if lock.enabled => "at its time and before sleep",
         (Some(lock), false) if lock.enabled => "at its time, but not before sleep",
         (Some(_), true) => "only before sleep and when asked to, as the step is off",
         (Some(_), false) => "only when asked to, as the step is off",
     };
-    let off = config.steps.iter().filter(|step| !step.enabled);
+    let off = settings.steps.iter().filter(|step| !step.enabled);
     let off: Vec<_> = off.map(|step| step.name.as_str()).collect();
     let off = if off.is_empty() {
         String::new()
     } else {
         format!("Off: {}\n", off.join(", "))
     };
-    format!("Steps: {}\n{off}Lock: {lock}", config.order())
+    format!("Steps: {}\n{off}Lock: {lock}", settings.order())
 }
 
 /// Asks the running Stasis, and returns what to print.
@@ -169,6 +189,16 @@ pub fn ask(command: &Command) -> Result<String, String> {
         Command::Pause { time: None } => PAUSED.into(),
         Command::Toggle if reply.paused == Some(true) => PAUSED.into(),
         Command::Run { step } => format!("Running {step}"),
+        Command::Profile { name } => {
+            let info = reply.info.ok_or("the answer from Stasis has no state")?;
+            match name {
+                Some(name) if name == NO_PROFILE => {
+                    format!("Using your main settings. {}", steps_line(&info))
+                }
+                Some(name) => format!("Using profile {name}. {}", steps_line(&info)),
+                None => show_profiles(&reply.profiles, info.profile.as_deref()),
+            }
+        }
         Command::Reload => {
             let info = reply.info.ok_or("the answer from Stasis has no state")?;
             let mut lines = reply.warnings;
@@ -178,6 +208,19 @@ pub fn ask(command: &Command) -> Result<String, String> {
         Command::Stop => "Stopped".into(),
         _ => "Not paused".into(),
     })
+}
+
+fn show_profiles(profiles: &[String], used: Option<&str>) -> String {
+    if profiles.is_empty() {
+        return "There are no profiles in your config".into();
+    }
+    let used = used.unwrap_or(NO_PROFILE);
+    let names = std::iter::once(NO_PROFILE).chain(profiles.iter().map(String::as_str));
+    let lines = names.map(|name| match name {
+        name if name == used => format!("{name} (in use)"),
+        name => name.into(),
+    });
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 fn steps_line(info: &Info) -> String {
@@ -206,6 +249,9 @@ fn describe(info: &Info, now_ms: u64) -> String {
     }];
     if info.state == State::Locked && info.holds.iter().any(|hold| hold.kind == "pause") {
         lines.push(pause);
+    }
+    if let Some(profile) = &info.profile {
+        lines.push(format!("Profile: {profile}"));
     }
     lines.push(steps_line(info));
     lines.join("\n")
@@ -237,6 +283,13 @@ mod tests {
                 },
             ),
             (&["watch"], Command::Watch),
+            (&["profile"], Command::Profile { name: None }),
+            (
+                &["profile", "tv"],
+                Command::Profile {
+                    name: Some("tv".into()),
+                },
+            ),
             (&["reload"], Command::Reload),
             (&["check"], Command::Check { file: None }),
             (
@@ -288,6 +341,7 @@ mod tests {
         let mut info = Info {
             v: 1,
             state: State::Counting,
+            profile: None,
             next: Some(Next {
                 step: "lock".into(),
                 at_ms: 300_000,
@@ -320,10 +374,22 @@ mod tests {
             since_ms: 0,
         });
         info.paused_until_ms = Some(110_500);
+        info.profile = Some("tv".into());
         assert_eq!(
             shown(&info),
-            format!("Locked\nPaused for another 10s\n{steps}")
+            format!("Locked\nPaused for another 10s\nProfile: tv\n{steps}")
         );
+    }
+
+    #[test]
+    fn the_profile_in_use_stands_out() {
+        let profiles = ["tv".to_owned(), "work".to_owned()];
+        assert_eq!(show_profiles(&profiles, None), "none (in use)\ntv\nwork");
+        assert_eq!(
+            show_profiles(&profiles, Some("tv")),
+            "none\ntv (in use)\nwork"
+        );
+        assert!(show_profiles(&[], None).contains("no profiles"));
     }
 
     #[test]
