@@ -20,6 +20,7 @@ If a section is blank, ask. Don't invent a look. Delete sections that don't appl
 ## Still open
 
 - **Waybar** (proposed). Help says "Print a line of JSON on every change". The tooltip shows "Profile", "State", "Manual Pause" and, when known, "Next" with the step name. When offline it says "Stasis not running".
+- **Quickshell** (proposed). Show the state and, when known, the next step as "counting · lock in 30s". Show "Stasis not running" while disconnected.
 
 <!-- Questions, things being tried, and anything an agent picked that the owner hasn't decided. Remove a line once it's settled below. -->
 
