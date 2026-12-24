@@ -26,7 +26,7 @@ When a decision changes, add a new entry and mark the old one "Replaced by" with
 
 - **Why:** a config can include other files, and any of them can be the broken one. The result needs none of them
 - **Instead of:** copying `stasis.kugi` and everything it includes
-- **Cost:** a version of Stasis that stores settings differently can't read an older copy, and then acts as if there is none
+- **Cost:** a version of Stasis that stores settings differently can't use an older copy, and then acts as if there is none. The copy has a version number, which has to go up when that happens
 - **Decided by:** agent with the owner's yes
 
 ## 2026-12-24: Stasis always starts with the main settings, not the last profile

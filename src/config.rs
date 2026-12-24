@@ -10,6 +10,7 @@ use crate::step::StepName;
 use crate::text::show_steps;
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     /// What applies without a profile.
     main: Plan,
@@ -89,12 +90,14 @@ pub enum Power {
 
 /// The settings for each power source.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Plan {
     ac: Settings,
     battery: Settings,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Settings {
     /// In file order.
     pub steps: Vec<StepConfig>,
@@ -112,6 +115,7 @@ impl Settings {
 
 /// What to do around any sleep, whoever started it.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Sleep {
     pub lock_first: bool,
     pub before: Option<String>,
@@ -119,6 +123,7 @@ pub struct Sleep {
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StepConfig {
     pub name: StepName,
     pub at: Duration,
