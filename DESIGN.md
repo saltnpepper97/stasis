@@ -27,6 +27,7 @@ If a section is blank, ask. Don't invent a look. Delete sections that don't appl
 - **Help for `stasis log`**, picked by an agent: "Show the last 500 log lines, oldest first". An empty log prints nothing.
 - **Command names in the log**, picked by an agent: "run-on start", "run-on ac" and "run-on battery".
 - **Lid wording** (proposed). `info` says "Kept awake by the closed lid". A mistake says 'when-closed must be "pause" or "run"'. Commands appear as "lid on-close" and "lid on-open" in the log. Power errors mention both the power source and the lid.
+- **What Stasis says about screen power**, picked by an agent: "screen-off needs run and resume on this compositor" when the compositor can't do it.
 
 ## Feel (open)
 

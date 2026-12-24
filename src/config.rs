@@ -230,7 +230,7 @@ pub struct Sleep {
 pub struct StepConfig {
     pub name: StepName,
     pub at: Duration,
-    /// Only `suspend` can go without, and then logind suspends the computer.
+    /// `screen-off` and `suspend` can run without a command.
     pub run: Option<String>,
     pub resume: Option<String>,
     /// Whether it runs by itself.
@@ -385,7 +385,13 @@ impl Written {
                 .with_hint(format!("add something like {key} {example}"))
         };
         let at = block.at.ok_or_else(|| missing("at", "5m"))?;
-        if block.run.is_none() && name != StepName::Suspend {
+        let works_alone = match name {
+            // With only resume, it isn't clear who turns the screen off.
+            StepName::ScreenOff => block.resume.is_none(),
+            StepName::Suspend => true,
+            _ => false,
+        };
+        if block.run.is_none() && !works_alone {
             return Err(missing("run", "\"a command\""));
         }
         let warn = match block.warn {

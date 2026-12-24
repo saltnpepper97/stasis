@@ -1,10 +1,10 @@
 //! A pretend compositor with just enough Wayland for Stasis: a seat, idle
-//! timers that fire like real ones, and a list of windows.
+//! timers that fire like real ones, a list of windows and screens.
 
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -36,12 +36,31 @@ const MADE_HERE: u32 = 0xff00_0000;
 #[derive(Clone, Copy)]
 enum Happens {
     Input,
+    Screen(Screen),
     /// An app asks for the computer to stay awake, or no longer does.
     Inhibited(bool),
 }
 
+#[derive(Clone, Copy)]
+pub enum Screen {
+    Plug(u32),
+    Unplug(u32),
+    Failed(u32),
+    Lit(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Power {
+    Off(u32),
+    On(u32),
+    Destroy(u32),
+    Disconnected,
+}
+
 #[derive(Default)]
 struct Counts {
+    power: Mutex<Vec<Power>>,
+    silent: AtomicBool,
     lists: AtomicUsize,
     timers: AtomicUsize,
     idle: AtomicUsize,
@@ -56,6 +75,35 @@ impl Compositor {
     /// Only from version 2 on can Stasis tell input from what apps ask for. The
     /// windows are what the list of them is called, if there is one.
     pub fn with(socket: &Path, version: u32, window_list: Option<&'static str>) -> Self {
+        Self::serve(socket, version, window_list, false)
+    }
+
+    pub fn with_screens(socket: &Path) -> Self {
+        Self::serve(socket, 2, None, true)
+    }
+
+    pub fn screen(&self, change: Screen) {
+        self.tell(Happens::Screen(change));
+    }
+
+    pub fn stop_answering_sync(&self) {
+        self.counts.silent.store(true, Ordering::Relaxed);
+    }
+
+    pub fn power(&self) -> Vec<Power> {
+        self.counts.power.lock().unwrap().clone()
+    }
+
+    pub fn connections(&self) -> usize {
+        self.happens.lock().unwrap().len()
+    }
+
+    fn serve(
+        socket: &Path,
+        version: u32,
+        window_list: Option<&'static str>,
+        screens: bool,
+    ) -> Self {
         let listener = UnixListener::bind(socket).unwrap();
         let new = Self {
             happens: Arc::default(),
@@ -75,6 +123,7 @@ impl Compositor {
                     objects: vec![(1, Object::Display)],
                     last_input: Instant::now(),
                     inhibited: false,
+                    screens,
                     version,
                     window_list,
                     windows: windows.clone(),
@@ -89,6 +138,9 @@ impl Compositor {
                 std::thread::spawn(move || {
                     // An error means that Stasis left.
                     let _ = client.serve(&news, &counts);
+                    if client.has(|object| matches!(object, Object::Manager)) {
+                        counts.power.lock().unwrap().push(Power::Disconnected);
+                    }
                     if client.has_list() {
                         counts.lists.fetch_sub(1, Ordering::Relaxed);
                     }
@@ -159,6 +211,9 @@ impl Compositor {
 enum Object {
     Display,
     Registry,
+    Manager,
+    Output(u32),
+    Control(u32),
     Seat,
     Notifier,
     WindowList,
@@ -178,6 +233,7 @@ struct Client {
     objects: Vec<(u32, Object)>,
     last_input: Instant,
     inhibited: bool,
+    screens: bool,
     version: u32,
     window_list: Option<&'static str>,
     windows: Windows,
@@ -190,6 +246,25 @@ impl Client {
         let mut unread = Vec::new();
         loop {
             match news.try_recv() {
+                Ok(Happens::Screen(change)) => {
+                    for (id, object) in &self.objects {
+                        match (object, change) {
+                            (Object::Registry, Screen::Plug(name)) => {
+                                send(&mut self.stream, *id, 0, &global(name, "wl_output", 3))?
+                            }
+                            (Object::Registry, Screen::Unplug(name)) => {
+                                send(&mut self.stream, *id, 1, &name.to_ne_bytes())?
+                            }
+                            (Object::Control(name), Screen::Failed(which)) if *name == which => {
+                                send(&mut self.stream, *id, 1, &[])?
+                            }
+                            (Object::Control(name), Screen::Lit(which)) if *name == which => {
+                                send(&mut self.stream, *id, 0, &1u32.to_ne_bytes())?
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 Ok(Happens::Input) => {
                     self.last_input = Instant::now();
                     self.tell_timers(false)?;
@@ -368,6 +443,9 @@ impl Client {
         let new = match (&self.objects[place].1, request) {
             // wl_display.sync: done, and the callback is gone again.
             (Object::Display, 0) => {
+                if counts.silent.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
                 let callback = number(body, 0);
                 send(&mut self.stream, callback, 0, &[0; 4])?;
                 return send(&mut self.stream, 1, 1, &callback.to_ne_bytes());
@@ -378,6 +456,13 @@ impl Client {
                 let mut globals =
                     vec![(1, "wl_seat", 1), (2, "ext_idle_notifier_v1", self.version)];
                 globals.extend(self.window_list.map(|list| (3, list, 1)));
+                if self.screens {
+                    globals.extend([
+                        (5, "wl_output", 3),
+                        (6, "wl_output", 2),
+                        (4, "zwlr_output_power_manager_v1", 1),
+                    ]);
+                }
                 for (name, interface, version) in globals {
                     let global = global(name, interface, version);
                     send(&mut self.stream, registry, 0, &global)?;
@@ -392,7 +477,9 @@ impl Client {
                         counts.lists.fetch_add(1, Ordering::Relaxed);
                         Object::WindowList
                     }
-                    _ => Object::Notifier,
+                    2 => Object::Notifier,
+                    4 => Object::Manager,
+                    name => Object::Output(name),
                 };
                 (number(body, body.len() / 4 - 1), object)
             }
@@ -406,9 +493,32 @@ impl Client {
                 };
                 (number(body, 0), timer)
             }
+            (Object::Manager, 0) => {
+                let output = number(body, 1);
+                let (_, Object::Output(name)) =
+                    self.objects.iter().find(|(id, _)| *id == output).unwrap()
+                else {
+                    panic!("expected a screen");
+                };
+                let control = number(body, 0);
+                send(&mut self.stream, control, 0, &1u32.to_ne_bytes())?;
+                (control, Object::Control(*name))
+            }
+            (Object::Control(name), 0) => {
+                let mode = number(body, 0);
+                let action = match mode {
+                    0 => Power::Off(*name),
+                    1 => Power::On(*name),
+                    _ => panic!("unknown power mode"),
+                };
+                counts.power.lock().unwrap().push(action);
+                return send(&mut self.stream, id, 0, &mode.to_ne_bytes());
+            }
             // Everything else that Stasis sends is a goodbye.
             _ => {
-                self.objects.remove(place);
+                if let Object::Control(name) = self.objects.remove(place).1 {
+                    counts.power.lock().unwrap().push(Power::Destroy(name));
+                }
                 return send(&mut self.stream, 1, 1, &id.to_ne_bytes());
             }
         };

@@ -7,11 +7,12 @@ use std::os::fd::{AsFd, OwnedFd};
 use tokio::io::{Interest, unix::AsyncFd};
 use wayland_client::backend::WaylandError;
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
-use wayland_client::protocol::wl_registry::WlRegistry;
+use wayland_client::protocol::{wl_display::WlDisplay, wl_registry::WlRegistry};
 use wayland_client::{Connection, Dispatch, EventQueue};
 
 /// A connection to the compositor.
 pub struct Link<State> {
+    pub display: WlDisplay,
     pub queue: EventQueue<State>,
     fd: AsyncFd<OwnedFd>,
 }
@@ -26,7 +27,8 @@ impl<State: Dispatch<WlRegistry, GlobalListContents> + 'static> Link<State> {
         // SAFETY: an `OwnedFd` stays open, and is the same descriptor, until
         // the `AsyncFd` that owns it is dropped.
         let fd = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE)? };
-        Ok((globals, Self { queue, fd }))
+        let display = connection.display();
+        Ok((globals, Self { display, queue, fd }))
     }
 
     /// Waits until there may be something to dispatch. Safe to cancel: nothing

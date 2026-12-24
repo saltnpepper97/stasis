@@ -618,6 +618,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn removing_a_screen_step_resumes_it_even_if_it_ran_by_hand() {
+        let mut desk = Desk::new(&[(ScreenOff, 60)]);
+        desk.send(Event::StepRequested(ScreenOff));
+        desk.reload(&[]);
+        assert_eq!(desk.done(), [(0, Run(ScreenOff)), (0, Resume(ScreenOff))]);
+        assert!(desk.input().done().is_empty());
+    }
+
     /// The example config from the spec.
     fn spec_desk() -> Desk {
         Desk::new(&[(dim(), 240), (Lock, 300), (ScreenOff, 360), (Suspend, 1800)])
