@@ -20,7 +20,7 @@ Usage:
   stasis toggle           Pause, or end a pause
   stasis run <step>       Run a step now, such as lock or dim
   stasis log              Show the last 500 log lines, oldest first
-  stasis watch            Print a line of JSON on every change
+  stasis watch [--waybar] Print a line of JSON on every change
   stasis profile [name]   Show the profiles, or switch to one. none switches back
   stasis reload           Use the config as it is now
   stasis check [file]     Look for mistakes in a config without using it
@@ -39,7 +39,7 @@ pub enum Command {
     Toggle,
     Run { step: String },
     Log,
-    Watch,
+    Watch { waybar: bool },
     Profile { name: Option<String> },
     Reload,
     Check { file: Option<String> },
@@ -68,7 +68,8 @@ pub fn parse(args: &[&str]) -> Result<Command, String> {
             step: (*step).into(),
         }),
         ["log"] => Ok(Command::Log),
-        ["watch"] => Ok(Command::Watch),
+        ["watch"] => Ok(Command::Watch { waybar: false }),
+        ["watch", "--waybar"] => Ok(Command::Watch { waybar: true }),
         ["profile"] => Ok(Command::Profile { name: None }),
         ["profile", name] => Ok(Command::Profile {
             name: Some((*name).into()),
@@ -114,7 +115,7 @@ fn request(command: &Command) -> Option<Request> {
         Command::Toggle => Some(Request::Toggle {}),
         Command::Run { step } => Some(Request::Run { step: step.clone() }),
         Command::Log => Some(Request::Log {}),
-        Command::Watch => Some(Request::Subscribe {}),
+        Command::Watch { .. } => Some(Request::Subscribe {}),
         Command::Profile { name } => Some(Request::Profile { name: name.clone() }),
         Command::Reload => Some(Request::Reload {}),
         Command::Stop => Some(Request::Stop {}),
@@ -122,11 +123,60 @@ fn request(command: &Command) -> Option<Request> {
 }
 
 /// Prints the state of the running Stasis, and every new one.
-pub fn watch() -> Result<(), String> {
-    socket::subscribe(&socket::folder()?, |line| {
-        // An error means that nobody reads this any more.
-        writeln!(std::io::stdout(), "{line}").is_ok()
+pub fn watch(waybar: bool) -> Result<(), String> {
+    let folder = socket::folder()?;
+    let print = |line: &str| writeln!(std::io::stdout(), "{line}").is_ok();
+    if !waybar {
+        return socket::subscribe(&folder, print);
+    }
+
+    let mut error = None;
+    let result = socket::subscribe(&folder, |line| match serde_json::from_str::<Info>(line) {
+        Ok(info) => print(&bar(&info).to_string()),
+        Err(e) => {
+            error = Some(format!("couldn't read the state from Stasis: {e}"));
+            false
+        }
+    });
+    if let Some(error) = error {
+        return Err(error);
+    }
+    // Clear the last label. Waybar restarts the command even on a clean exit.
+    if let Err(reason) = result {
+        print(&offline().to_string());
+        if !matches!(reason.as_str(), socket::STOPPED | socket::ABSENT) {
+            return Err(reason);
+        }
+    }
+    Ok(())
+}
+
+fn offline() -> serde_json::Value {
+    serde_json::json!({
+        "text": "", "alt": "not_running", "class": "not_running",
+        "tooltip": "Stasis not running"
     })
+}
+
+fn bar(info: &Info) -> serde_json::Value {
+    let (text, class) = match info.state {
+        // In 1.7 only debounce counted as waiting.
+        State::Awake | State::Counting => ("active", "idle_active"),
+        State::Held => ("inhibited", "idle_inhibited"),
+        State::Paused => ("manual", "manually_inhibited"),
+        State::Locked => ("locked", "locked"),
+    };
+    let profile = info.profile.as_deref().unwrap_or("none");
+    let manual = if info.holds.iter().any(|hold| hold.kind == Kind::Pause) {
+        "yes"
+    } else {
+        "no"
+    };
+    let mut tooltip = format!("Profile: {profile}\nState: {text}\nManual Pause: {manual}");
+    if let Some(next) = &info.next {
+        tooltip.push_str(&format!("\nNext: {}", next.step));
+    }
+    serde_json::json!({"text": text, "alt": class, "class": class, "tooltip": tooltip})
 }
 
 /// Looks for mistakes in a config, or in the usual one. Returns what to print.
@@ -203,12 +253,31 @@ pub fn ask(command: &Command) -> Result<String, String> {
     let Some(request) = request(command) else {
         return Ok(HELP.into());
     };
-    let reply = socket::ask(&socket::folder()?, &request)?;
+    let reply = match socket::ask(&socket::folder()?, &request) {
+        Err(reason)
+            if reason == socket::ABSENT && matches!(command, Command::Info { json: true }) =>
+        {
+            let mut line = offline();
+            line["profile"] = serde_json::Value::Null;
+            return Ok(line.to_string());
+        }
+        result => result?,
+    };
     Ok(match command {
         Command::Info { json } => {
             let info = reply.info.ok_or("the answer from Stasis has no state")?;
             if *json {
-                serde_json::to_string(&info).map_err(|error| error.to_string())?
+                #[derive(serde::Serialize)]
+                struct Snapshot {
+                    #[serde(flatten)]
+                    bar: serde_json::Value,
+                    #[serde(flatten)]
+                    info: Info,
+                }
+                let bar = bar(&info);
+                let mut info = info;
+                info.profile.get_or_insert_with(|| "default".into());
+                serde_json::to_string(&Snapshot { bar, info }).map_err(|error| error.to_string())?
             } else {
                 describe(&info, now_ms())
             }
@@ -388,7 +457,8 @@ mod tests {
                 },
             ),
             (&["log"], Command::Log),
-            (&["watch"], Command::Watch),
+            (&["watch"], Command::Watch { waybar: false }),
+            (&["watch", "--waybar"], Command::Watch { waybar: true }),
             (&["profile"], Command::Profile { name: None }),
             (
                 &["profile", "tv"],
@@ -440,6 +510,38 @@ mod tests {
         for args in [&["pause", "30m"] as &[&str], &["dance"], &["info", "x"]] {
             assert!(parse(args).unwrap_err().contains("unknown command"));
         }
+    }
+
+    #[test]
+    fn counting_with_only_suspend_held_is_still_active() {
+        let info = Info {
+            v: 1,
+            state: State::Counting,
+            profile: None,
+            power: None,
+            next: Some(Next {
+                step: "lock".into(),
+                at_ms: 5000,
+            }),
+            paused_until_ms: None,
+            holds: vec![Hold {
+                kind: Kind::App,
+                name: None,
+                source: Some(Source::Logind),
+                reason: None,
+                blocks: Blocks::Suspend,
+                since_ms: 0,
+            }],
+            config_error: None,
+            steps: vec![],
+        };
+        assert_eq!(
+            bar(&info),
+            serde_json::json!({
+                "text": "active", "alt": "idle_active", "class": "idle_active",
+                "tooltip": "Profile: none\nState: active\nManual Pause: no\nNext: lock"
+            })
+        );
     }
 
     #[test]

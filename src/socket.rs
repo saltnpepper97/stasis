@@ -189,6 +189,9 @@ pub fn ask(folder: &Path, request: &Request) -> Result<Reply, String> {
     Ok(reply)
 }
 
+pub(crate) const STOPPED: &str = "Stasis stopped";
+pub(crate) const ABSENT: &str = "Stasis isn't running";
+
 /// Passes on the state, and every new one as a line of JSON, until `show` has
 /// had enough or Stasis stops.
 pub fn subscribe(folder: &Path, mut show: impl FnMut(&str) -> bool) -> Result<(), String> {
@@ -202,14 +205,14 @@ pub fn subscribe(folder: &Path, mut show: impl FnMut(&str) -> bool) -> Result<()
             return Ok(());
         }
     }
-    Err("Stasis stopped".into())
+    Err(STOPPED.into())
 }
 
 fn connect(folder: &Path) -> Result<BufReader<BlockingStream>, String> {
     let stream = BlockingStream::connect(path_in(folder)).map_err(|error| {
         use io::ErrorKind::{ConnectionRefused, NotFound};
         match error.kind() {
-            NotFound | ConnectionRefused => "Stasis isn't running".to_owned(),
+            NotFound | ConnectionRefused => ABSENT.to_owned(),
             _ => format!("couldn't reach Stasis: {error}"),
         }
     })?;

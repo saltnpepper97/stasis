@@ -135,7 +135,11 @@ impl Stasis {
 
     /// Follows `stasis watch`, one line at a time.
     fn watch(&self) -> Receiver<String> {
-        let mut watch = command(&self.folder, &["watch"])
+        self.follow(&["watch"])
+    }
+
+    fn follow(&self, args: &[&str]) -> Receiver<String> {
+        let mut watch = command(&self.folder, args)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -399,6 +403,92 @@ fn a_compositor_without_screen_controls_needs_commands() {
     }
     let message = "screen-off needs run and resume on this compositor";
     assert_eq!(stasis.folder.messages().matches(message).count(), 1);
+}
+
+#[test]
+fn waybar_can_start_first_and_outlive_stasis() {
+    let folder = Folder::new("bar");
+    folder.write_config(
+        r#"lock { at 1h, run "true" }
+profile "tv" { lock { at 2h } }"#,
+    );
+    let offline = serde_json::json!({
+        "text": "", "alt": "not_running", "class": "not_running",
+        "tooltip": "Stasis not running"
+    });
+    let watch = ["watch", "--waybar"];
+    let output = command(&folder, &watch).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+        offline
+    );
+    let stasis = Stasis::launch_in(folder);
+    let info =
+        || serde_json::from_str::<serde_json::Value>(&stasis.tell(&["info", "--json"])).unwrap();
+    let active = info();
+    assert_eq!(active["profile"], "default");
+    assert_eq!(active["class"], "idle_active");
+    assert_eq!(active["text"], "active");
+    assert_eq!(active["v"], 1);
+
+    stasis.tell(&["pause"]);
+    let lines = stasis.follow(&watch);
+    let next = || {
+        let line = lines.recv_timeout(PATIENCE).unwrap();
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()
+    };
+    let check = |text: &str, class: &str, profile: &str| {
+        let line = next();
+        assert_eq!(line.as_object().unwrap().len(), 4);
+        assert_eq!(line["class"], class);
+        assert_eq!(line["alt"], class);
+        assert_eq!(line["text"], text);
+        assert!(line["tooltip"].as_str().unwrap().contains(&format!(
+            "Profile: {}",
+            if profile == "default" {
+                "none"
+            } else {
+                profile
+            }
+        )));
+        let snapshot = info();
+        assert_eq!(snapshot["profile"], profile);
+        for field in ["text", "alt", "class", "tooltip"] {
+            assert_eq!(line[field], snapshot[field]);
+        }
+    };
+    check("manual", "manually_inhibited", "default");
+    stasis.tell(&["profile", "tv"]);
+    check("manual", "manually_inhibited", "tv");
+    stasis.tell(&["run", "lock"]);
+    check("locked", "locked", "tv");
+    stasis.tell(&["stop"]);
+    assert_eq!(next(), offline);
+    assert_eq!(
+        lines.recv_timeout(PATIENCE),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    );
+    let mut stopped = offline;
+    stopped["profile"] = serde_json::Value::Null;
+    assert_eq!(info(), stopped);
+}
+
+#[test]
+fn waybar_shows_a_full_hold_as_inhibited() {
+    let stasis = Stasis::start("held", r#"step "dim" { at 500ms, run "echo dim >> $LOG" }"#);
+    stasis.wait_for_log(&["dim"]);
+    stasis.compositor.inhibit(true);
+    wait_for("the hold", || {
+        stasis.tell(&["info"]).starts_with("Kept awake")
+    });
+    let line = stasis
+        .follow(&["watch", "--waybar"])
+        .recv_timeout(PATIENCE)
+        .unwrap();
+    let bar: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(bar["class"], "idle_inhibited");
+    assert_eq!(bar["text"], "inhibited");
 }
 
 #[test]

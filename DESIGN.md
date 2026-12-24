@@ -19,6 +19,8 @@ If a section is blank, ask. Don't invent a look. Delete sections that don't appl
 
 ## Still open
 
+- **Waybar** (proposed). Help says "Print a line of JSON on every change". The tooltip shows "Profile", "State", "Manual Pause" and, when known, "Next" with the step name. When offline it says "Stasis not running".
+
 <!-- Questions, things being tried, and anything an agent picked that the owner hasn't decided. Remove a line once it's settled below. -->
 
 - **Titles of notifications**, picked by an agent: "The pause is over", "Not reloaded, so nothing changed", "Your config can't be used, so Stasis uses the last one that worked", "… so Stasis only locks the screen", "Your config can't be used and there is no locker, so the screen won't lock", "The screen won't lock, as there is no locker".
