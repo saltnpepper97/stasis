@@ -9,6 +9,7 @@ use crate::commands::{Job, Runner, Work};
 use crate::config::{self, Config, Mode, NO_PROFILE, Power, Settings, StepConfig};
 use crate::first;
 use crate::manager::{Action, Event, Manager, SleepRules, State, Status};
+use crate::notify::{Notification, Notifier};
 use crate::protocol::{Info, Reply, Request};
 use crate::saved;
 use crate::socket::{self, Asked, OpenError};
@@ -47,6 +48,7 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
         manager,
         idle,
         runner: Runner::default(),
+        notifier: Notifier::default(),
         allow_sleep,
         states,
     };
@@ -118,6 +120,7 @@ fn steps(settings: &Settings) -> Vec<Step> {
             name: step.name.clone(),
             at: step.at,
             enabled: step.enabled,
+            warn: step.warn.as_ref().map(|warn| warn.before),
         })
         .collect()
 }
@@ -171,6 +174,7 @@ struct Daemon {
     manager: Manager,
     idle: IdleWatch,
     runner: Runner,
+    notifier: Notifier,
     /// Tells logind which sleep may go ahead.
     allow_sleep: mpsc::UnboundedSender<u32>,
     /// The state as subscribers get it, and what it was made from.
@@ -200,6 +204,7 @@ impl Daemon {
                 Some((request, reply)) = requests.recv() => {
                     if request == (Request::Stop {}) {
                         eprintln!("stasis: stopped by a command");
+                        self.notifier.stop().await;
                         return Ok(());
                     }
                     if request == (Request::Reload {}) {
@@ -383,6 +388,17 @@ impl Daemon {
                         });
                     }
                 }
+                Action::Warn(name) => {
+                    if let Some(warn) = step(&name).and_then(|step| step.warn.as_ref()) {
+                        let notification = Notification {
+                            message: warn.message.clone(),
+                            icon: warn.icon.clone().unwrap_or_else(|| "stasis".into()),
+                            lasts: warn.before,
+                        };
+                        self.notifier.show(name.to_string(), notification);
+                    }
+                }
+                Action::EndWarning(name) => self.notifier.close(&name.to_string()),
                 Action::RunBeforeSleep => {
                     if let Some(command) = settings.sleep.before.clone() {
                         self.runner.start_before_sleep(Job {
@@ -481,6 +497,7 @@ mod tests {
             run: run.map(Into::into),
             resume: None,
             enabled: true,
+            warn: None,
         };
         let custom = StepName::Custom("suspend".into());
         for name in [StepName::Lock, StepName::ScreenOff, custom] {
@@ -503,6 +520,7 @@ mod tests {
             name: StepName::Lock,
             at: Duration::from_secs(300),
             enabled: true,
+            warn: None,
         };
         let mut manager = Manager::new(vec![lock], rules);
         let now = Instant::now();

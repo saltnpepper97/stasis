@@ -41,6 +41,7 @@ lock { at 5m, run "hyprlock" }
         run: Some(run.into()),
         resume: resume.map(Into::into),
         enabled: true,
+        warn: None,
     };
     assert_eq!(
         config.settings(&Mode::default()).steps,
@@ -385,6 +386,7 @@ profile "nothing" { }
         run: Some("e".into()),
         resume: Some("f".into()),
         enabled: true,
+        warn: None,
     };
     assert_eq!(all.steps, [lock]);
     assert!(all.sleep.lock_first);
@@ -513,4 +515,51 @@ fn mistakes_on_battery_show_on_loading() {
         assert!(error.contains(expected), "{error}");
         assert!(error.contains(&format!("{name}.kugi:2")), "{error}");
     }
+}
+
+#[test]
+fn a_warning_is_read_and_changed_setting_by_setting() {
+    let text = r#"
+lock { at 5m, run "x", warn { before 10s, message "soon" } }
+profile "tv" { lock { warn { before 20s, icon "tv" } } }
+"#;
+    let config = load("warn", text).unwrap();
+    let warn = |mode: &Mode| {
+        let warn = config.settings(mode).steps[0].warn.as_ref().unwrap();
+        (warn.before.as_secs(), &*warn.message, warn.icon.as_deref())
+    };
+    assert_eq!(warn(&Mode::default()), (10, "soon", None));
+    assert_eq!(warn(&with_profile("tv")), (20, "soon", Some("tv")));
+
+    for (name, warn, expected) in [
+        ("w-before", "message \"soon\"", "lock needs before in warn"),
+        ("w-message", "before 10s", "lock needs message in warn"),
+        ("w-long", "before 5m, message \"soon\"", "come too early"),
+        ("w-typo", "before 10s, mesage \"soon\"", "mesage"),
+    ] {
+        let text = format!("lock {{ at 5m, run \"x\", warn {{ {warn} }} }}");
+        let error = load(name, &text).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        assert!(error.contains(&format!("{name}.kugi:2")), "{error}");
+    }
+}
+
+#[test]
+fn a_mistake_is_blamed_on_the_layer_that_made_it() {
+    let main = "lock { at 5m, run \"x\", warn { before 10s, message \"m\" } }";
+    for (name, text, expected) in [
+        ("late-battery", "on-battery { lock { at 5s } }", "too early"),
+        (
+            "late-profile",
+            "profile \"a\" { lock { at 5s } }",
+            "too early",
+        ),
+    ] {
+        let error = load(name, &format!("{main}\n{text}")).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        assert!(error.contains(&format!("{name}.kugi:3")), "{error}");
+    }
+    let text = "lock { at 5m }\nprofile \"a\" { lock { at 6m } }";
+    let error = load("late-main", text).unwrap_err();
+    assert!(error.contains("late-main.kugi:2"), "{error}");
 }

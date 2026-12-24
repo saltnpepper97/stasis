@@ -108,7 +108,7 @@ mod tests {
     fn some_config(folder: &Path) -> Config {
         let file = folder.join("stasis.kugi");
         let text = r#":: version 1
-step "a \"b\"" { at 5m, run "a", resume "b" }
+step "a \"b\"" { at 5m, run "a", resume "b", warn { before 9s, message "w", icon "i" } }
 lock { at 5m, run "c", resume "d", enabled false }
 suspend { at 6m }
 screen-off { at 5m, run "e" }

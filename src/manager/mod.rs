@@ -52,6 +52,10 @@ pub enum Event {
 pub enum Action {
     Run(StepName),
     Resume(StepName),
+    /// Tell the user that a step is about to run.
+    Warn(StepName),
+    /// It ran, or won't run after all.
+    EndWarning(StepName),
     /// Tell the user that nothing confirmed the lock.
     ExplainUnconfirmedLock,
     RunBeforeSleep,
@@ -102,6 +106,8 @@ pub struct Manager {
     sleep: Sleep,
     sleep_rules: SleepRules,
     pause: Option<Pause>,
+    /// The steps whose warnings show now.
+    warned: Vec<StepName>,
 }
 
 impl Manager {
@@ -112,6 +118,7 @@ impl Manager {
             sleep: Sleep::default(),
             sleep_rules,
             pause: None,
+            warned: Vec::new(),
         }
     }
 
@@ -153,7 +160,7 @@ impl Manager {
         self.clock.next()
     }
 
-    /// The shortest time without input that a step waits for, so the caller
+    /// The shortest time without input that a step or a warning waits for, so the caller
     /// knows how early it has to hear about idleness.
     pub fn shortest_wait(&self) -> Option<Duration> {
         self.clock.shortest_wait()
@@ -162,6 +169,7 @@ impl Manager {
     pub fn handle(&mut self, event: Event, now: Instant) -> Vec<Action> {
         let mut actions = self.react(event, now);
         actions.extend(self.prepare_sleep(now));
+        actions.extend(self.update_warnings(now));
         actions
     }
 
@@ -246,7 +254,9 @@ impl Manager {
         now: Instant,
     ) -> Vec<Action> {
         self.sleep_rules = sleep_rules;
-        resume(self.clock.replace(steps, self.lock.is_locked(), now))
+        let mut actions = resume(self.clock.replace(steps, self.lock.is_locked(), now));
+        actions.extend(self.update_warnings(now));
+        actions
     }
 
     /// Takes a coming sleep as far as it can go now.
@@ -319,6 +329,7 @@ impl Manager {
                 actions.push(self.run(step, now));
             }
         }
+        actions.extend(self.update_warnings(now));
         actions
     }
 
@@ -332,7 +343,35 @@ impl Manager {
         next.into_iter()
             .chain(self.lock.deadline())
             .chain(self.pause_end())
+            .chain(self.next_warning())
             .min()
+    }
+
+    /// The steps to warn about before they run, and from when on. There are none
+    /// while no step runs, or on the lock screen, where nobody could see them.
+    fn warnings(&self) -> impl Iterator<Item = (&StepName, Instant)> {
+        let shows = self.next_step().is_some() && !self.lock.is_locked();
+        shows.then(|| self.clock.warnings()).into_iter().flatten()
+    }
+
+    /// Shows the warnings that apply now and ends all others, whatever the
+    /// reason was.
+    fn update_warnings(&mut self, now: Instant) -> Vec<Action> {
+        let due = self.warnings().filter(|(_, at)| *at <= now);
+        let due: Vec<_> = due.map(|(step, _)| step.clone()).collect();
+        let shown = std::mem::replace(&mut self.warned, due.clone());
+        let over = shown.iter().filter(|step| !due.contains(step)).cloned();
+        let new = due.iter().filter(|step| !shown.contains(step)).cloned();
+        over.map(Action::EndWarning)
+            .chain(new.map(Action::Warn))
+            .collect()
+    }
+
+    fn next_warning(&self) -> Option<Instant> {
+        let new = self
+            .warnings()
+            .filter(|(step, _)| !self.warned.contains(step));
+        new.map(|(_, at)| at).min()
     }
 
     fn pause_end(&self) -> Option<Instant> {
@@ -348,7 +387,8 @@ fn resume(steps: Vec<StepName>) -> Vec<Action> {
 mod tests {
     use super::*;
     use Action::{
-        ExplainUnconfirmedLock, ExplainUnsureSleep, Resume, Run, RunAfterSleep, RunBeforeSleep,
+        EndWarning, ExplainUnconfirmedLock, ExplainUnsureSleep, Resume, Run, RunAfterSleep,
+        RunBeforeSleep, Warn,
     };
     use StepName::{Lock, ScreenOff, Suspend};
 
@@ -379,6 +419,7 @@ mod tests {
                 name: name.clone(),
                 at: Duration::from_secs(*at),
                 enabled: true,
+                warn: None,
             });
             let start = Instant::now();
             let mut desk = Self {
@@ -1156,6 +1197,7 @@ mod tests {
                 name: name.clone(),
                 at: Duration::from_secs(*at),
                 enabled: true,
+                warn: None,
             });
             let rules = SleepRules { lock_first, before };
             let actions = self
@@ -1293,6 +1335,146 @@ mod tests {
         assert_eq!(
             desk.wait_until(60).done(),
             [(0, Run(Lock)), (60, Run(ScreenOff))]
+        );
+    }
+
+    /// The example config, with warnings before some steps.
+    fn desk_with_warnings(warnings: &[(StepName, u64)]) -> Desk {
+        let mut desk = spec_desk();
+        let mut steps = desk.manager.steps().to_vec();
+        for (name, before) in warnings {
+            let step = steps.iter_mut().find(|step| step.name == *name).unwrap();
+            step.warn = Some(Duration::from_secs(*before));
+        }
+        let rules = SleepRules {
+            lock_first: true,
+            before: false,
+        };
+        desk.manager = Manager::new(steps, rules);
+        desk.idle_from(0);
+        desk
+    }
+
+    #[test]
+    fn a_warning_comes_before_the_step_and_does_not_move_it() {
+        let mut desk = desk_with_warnings(&[(Lock, 10)]);
+        assert_eq!(
+            desk.wait_until(300).done(),
+            [
+                (240, Run(dim())),
+                (290, Warn(Lock)),
+                (300, Run(Lock)),
+                (300, EndWarning(Lock)),
+            ]
+        );
+    }
+
+    #[test]
+    fn input_ends_a_warning_and_the_next_one_comes_again() {
+        let mut desk = desk_with_warnings(&[(Lock, 10)]);
+        desk.wait_until(295).done();
+        assert_eq!(
+            desk.input().done(),
+            [(295, Resume(dim())), (295, EndWarning(Lock))]
+        );
+        assert_eq!(
+            desk.wait_until(585).done(),
+            [(535, Run(dim())), (585, Warn(Lock))]
+        );
+    }
+
+    #[test]
+    fn a_warning_may_start_before_an_earlier_step_runs() {
+        let mut desk = desk_with_warnings(&[(Lock, 90), (dim(), 5)]);
+        assert_eq!(
+            desk.wait_until(300).done(),
+            [
+                (210, Warn(Lock)),
+                (235, Warn(dim())),
+                (240, Run(dim())),
+                (240, EndWarning(dim())),
+                (300, Run(Lock)),
+                (300, EndWarning(Lock)),
+            ]
+        );
+    }
+
+    #[test]
+    fn whatever_stops_the_countdown_ends_the_warning() {
+        let pause = Event::Paused { until: None };
+        let hint = Event::LockedHint { locked: true };
+        for event in [pause, hint, SLEEP, Event::Woke, Event::LockRequested] {
+            let mut desk = desk_with_warnings(&[(Lock, 10)]);
+            desk.wait_until(295).done();
+            desk.send(event.clone());
+            assert!(desk.done().contains(&(295, EndWarning(Lock))), "{event:?}");
+            if matches!(event, Event::Paused { .. } | SLEEP) {
+                let later = desk.wait_until(1000).done();
+                assert!(!later.contains(&(585, Warn(Lock))), "{event:?}");
+            }
+        }
+        let mut desk = desk_with_warnings(&[(Lock, 10)]);
+        desk.wait_until(295).done();
+        desk.reload(&[(Lock, 300)]);
+        assert_eq!(desk.done(), [(295, Resume(dim())), (295, EndWarning(Lock))]);
+    }
+
+    #[test]
+    fn there_are_no_warnings_on_the_lock_screen() {
+        let mut desk = desk_with_warnings(&[(ScreenOff, 10), (Suspend, 60)]);
+        assert_eq!(
+            desk.wait_until(1800).done(),
+            [
+                (240, Run(dim())),
+                (300, Run(Lock)),
+                (360, Run(ScreenOff)),
+                (1800, Run(Suspend)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_step_run_by_hand_needs_no_warning() {
+        let mut desk = desk_with_warnings(&[(dim(), 10)]);
+        desk.wait_until(235).done();
+        desk.send(Event::StepRequested(dim()));
+        assert_eq!(desk.done(), [(235, Run(dim())), (235, EndWarning(dim()))]);
+        assert_eq!(desk.wait_until(299).done(), []);
+    }
+
+    #[test]
+    fn the_idle_signal_comes_in_time_for_a_warning() {
+        let desk = desk_with_warnings(&[(dim(), 238)]);
+        let wait = desk.manager.shortest_wait();
+        assert_eq!(wait, Some(Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn a_warning_soon_after_the_lock_does_not_wake_stasis_on_every_input() {
+        // Its time on the lock screen is only the gap of 60 seconds.
+        let desk = desk_with_warnings(&[(ScreenOff, 60)]);
+        let wait = desk.manager.shortest_wait();
+        assert_eq!(wait, Some(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn a_step_that_ran_does_not_warn_again() {
+        let mut desk = Desk::new(&[(ScreenOff, 60), (Suspend, 600)]);
+        let mut steps = desk.manager.steps().to_vec();
+        steps[0].warn = Some(Duration::from_secs(10));
+        let rules = SleepRules {
+            lock_first: true,
+            before: false,
+        };
+        desk.manager = Manager::new(steps, rules);
+        desk.idle_from(0);
+        assert_eq!(
+            desk.wait_until(500).done(),
+            [
+                (50, Warn(ScreenOff)),
+                (60, Run(ScreenOff)),
+                (60, EndWarning(ScreenOff)),
+            ]
         );
     }
 }

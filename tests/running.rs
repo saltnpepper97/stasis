@@ -1,8 +1,8 @@
 //! Starts the real program with a pretend compositor and pretend commands.
 //! Nothing here touches the session it runs in.
 
+mod bus;
 mod compositor;
-mod upower;
 
 use std::fs::Permissions;
 use std::io::{BufRead, BufReader};
@@ -13,8 +13,8 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use bus::{Bus, Notice, Notifications, Order, UPower};
 use compositor::Compositor;
-use upower::{Order, UPower};
 
 /// How long to wait for something that should happen right away. Only a slow
 /// computer or a bug takes this long.
@@ -167,6 +167,7 @@ fn command(folder: &Folder, args: &[&str]) -> Command {
     } else {
         std::env::var_os("PATH").unwrap()
     };
+    let bus = format!("unix:path={}/bus", folder.display());
     let mut command = Command::new(env!("CARGO_BIN_EXE_stasis"));
     command
         .args(args)
@@ -178,11 +179,9 @@ fn command(folder: &Folder, args: &[&str]) -> Command {
         .env_remove("XDG_STATE_HOME")
         .env("WAYLAND_DISPLAY", folder.join("wayland"))
         .env_remove("WAYLAND_SOCKET")
-        // Never the real one. Nothing is there unless the test starts it.
-        .env(
-            "DBUS_SYSTEM_BUS_ADDRESS",
-            format!("unix:path={}/bus", folder.display()),
-        )
+        // Never the real ones. Nothing is there unless the test starts it.
+        .env("DBUS_SYSTEM_BUS_ADDRESS", &bus)
+        .env("DBUS_SESSION_BUS_ADDRESS", &bus)
         .stderr(Stdio::piped());
     command
 }
@@ -441,7 +440,8 @@ profile "tv" {
 #[test]
 fn a_power_change_counts_only_if_it_changes_a_setting() {
     let folder = Folder::new("power");
-    let upower = UPower::start(&folder.0.join("bus"));
+    let bus = Bus::start(&folder.0.join("bus"));
+    let upower = UPower::start(&bus);
     let stasis = Stasis::start_in(
         folder,
         r#"
@@ -484,7 +484,8 @@ profile "same" {
 #[test]
 fn trouble_with_upower_passes() {
     let folder = Folder::new("upower");
-    let upower = UPower::start(&folder.0.join("bus"));
+    let bus = Bus::start(&folder.0.join("bus"));
+    let upower = UPower::start(&bus);
     let stasis = Stasis::start_in(folder, "");
     let on_battery = || stasis.tell(&["info"]).contains("On battery");
 
@@ -667,4 +668,102 @@ fn trouble_with_the_copy_stops_nothing() {
     assert!(messages.contains("couldn't save a copy"), "{messages}");
     assert!(messages.contains(place), "{messages}");
     assert!(stasis.tell(&["info"]).ends_with("suspend at 1h"));
+}
+
+#[test]
+fn a_warning_shows_before_the_step_and_closes_with_it() {
+    let folder = Folder::new("warn");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let notifications = Notifications::start(&bus);
+    let stasis = Stasis::start_in(
+        folder,
+        r#"
+step "dim" {
+  at 1500ms, run "echo dim >> $LOG", resume "echo undim >> $LOG"
+  warn { before 1s, message "Dimming soon" }
+}
+"#,
+    );
+    let shown = |icon: &str| Notice::Shown {
+        icon: icon.into(),
+        message: "Dimming soon".into(),
+        lasts: 1000,
+    };
+    assert_eq!(notifications.next(), shown("stasis"));
+    assert!(stasis.log().is_empty());
+    stasis.compositor.input();
+    let input = Instant::now();
+    assert_eq!(notifications.next(), Notice::Closed(7));
+
+    assert_eq!(notifications.next(), shown("stasis"));
+    assert!(input.elapsed() >= ms(500), "warned too early");
+    stasis.wait_for_log(&["dim"]);
+    assert!(input.elapsed() >= ms(1500), "dimmed too early");
+    assert_eq!(notifications.next(), Notice::Closed(8));
+    assert!(notifications.is_quiet());
+}
+
+#[test]
+fn a_step_runs_without_a_notification_service() {
+    let stasis = Stasis::start(
+        "no-warn",
+        r#"step "dim" { at 1s, run "echo dim >> $LOG", warn { before 500ms, message "x" } }"#,
+    );
+    stasis.wait_for_log(&["dim"]);
+    wait_for("the message", || {
+        stasis
+            .folder
+            .messages()
+            .contains("trouble with the notification")
+    });
+}
+
+#[test]
+fn a_slow_notification_service_holds_up_nothing() {
+    let folder = Folder::new("slow");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let notifications = Notifications::start(&bus);
+    notifications.answers(false);
+    let stasis = Stasis::start_in(
+        folder,
+        r#"step "dim" { at 1500ms, run "echo dim >> $LOG", warn { before 500ms, message "x" } }"#,
+    );
+    assert!(matches!(notifications.next(), Notice::Shown { .. }));
+    let warned = Instant::now();
+    stasis.wait_for_log(&["dim"]);
+    assert!(warned.elapsed() < ms(1500), "the step waited");
+    assert!(stasis.tell(&["info"]).contains("Idle"));
+
+    // It answers long after the step ran, and must not stay open.
+    sleep(ms(5200));
+    assert!(stasis.folder.messages().contains("doesn't answer"));
+    assert!(notifications.is_quiet());
+    notifications.answers(true);
+    assert_eq!(notifications.next(), Notice::Closed(7));
+}
+
+#[test]
+fn each_warning_closes_by_itself_and_none_outlives_stasis() {
+    let folder = Folder::new("two");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let notifications = Notifications::start(&bus);
+    let stasis = Stasis::start_in(
+        folder,
+        r#"
+step "late" { at 1h, run "true", warn { before 3599s, message "late", icon "own" } }
+step "early" { at 2s, run "true", warn { before 500ms, message "early" } }
+"#,
+    );
+    let shown = |icon: &str, message: &str, lasts| Notice::Shown {
+        icon: icon.into(),
+        message: message.into(),
+        lasts,
+    };
+    assert_eq!(notifications.next(), shown("own", "late", 3_599_000));
+    assert_eq!(notifications.next(), shown("stasis", "early", 500));
+    assert_eq!(notifications.next(), Notice::Closed(8));
+    sleep(ms(300));
+    assert!(notifications.is_quiet());
+    stasis.tell(&["stop"]);
+    assert_eq!(notifications.next(), Notice::Closed(7));
 }

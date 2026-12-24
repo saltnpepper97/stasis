@@ -254,6 +254,7 @@ mod tests {
             name: StepName::Lock,
             at: Duration::from_secs(300),
             enabled: true,
+            warn: None,
         }];
         let rules = SleepRules {
             lock_first: true,

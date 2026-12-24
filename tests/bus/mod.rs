@@ -1,4 +1,5 @@
-//! A pretend UPower on a system bus of its own. Needs `dbus-daemon`.
+//! A bus of its own, with a pretend UPower and a pretend notification service.
+//! Needs `dbus-daemon`.
 
 use std::collections::HashMap;
 use std::future::poll_fn;
@@ -8,11 +9,13 @@ use std::process::{Child, Command, Stdio};
 
 use futures_core::Stream;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::watch;
 use zbus::connection::Builder;
 use zbus::message::Type;
 use zbus::{Connection, MessageStream, Variant};
 
 const UPOWER: &str = "org.freedesktop.UPower";
+const NOTIFICATIONS: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/UPower";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
@@ -40,34 +43,40 @@ pub enum Order {
     Start(bool),
 }
 
-pub struct UPower {
-    orders: UnboundedSender<Order>,
-    bus: Child,
+pub struct Bus {
+    address: String,
+    daemon: Child,
 }
 
-impl Drop for UPower {
+impl Drop for Bus {
     fn drop(&mut self) {
-        let _ = self.bus.kill();
-        let _ = self.bus.wait();
+        let _ = self.daemon.kill();
+        let _ = self.daemon.wait();
     }
 }
 
-impl UPower {
-    /// Starts plugged in, on the bus at `socket`.
+impl Bus {
     pub fn start(socket: &Path) -> Self {
         let config = socket.with_extension("conf");
         let socket = socket.to_str().unwrap();
         std::fs::write(&config, CONFIG.replace("ADDRESS", socket)).unwrap();
-        let bus = Command::new("dbus-daemon")
+        let daemon = Command::new("dbus-daemon")
             .arg("--nofork")
             .arg(format!("--config-file={}", config.display()))
             .stderr(Stdio::null())
             .spawn()
             .expect("these tests need dbus-daemon");
-        let (orders, received) = unbounded_channel();
-        let (ready, is_ready) = std::sync::mpsc::channel();
-        let upower = Self { orders, bus };
         let address = format!("unix:path={socket}");
+        Self { address, daemon }
+    }
+
+    /// Runs a service in the background, once it has its name.
+    fn serve<F>(&self, name: &'static str, service: impl FnOnce(Connection) -> F + Send + 'static)
+    where
+        F: Future<Output = zbus::Result<()>>,
+    {
+        let address = self.address.clone();
+        let (ready, is_ready) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -75,19 +84,123 @@ impl UPower {
                 .unwrap();
             runtime.block_on(async {
                 let bus = connect(&address).await;
-                bus.request_name(UPOWER).await.unwrap();
+                bus.request_name(name).await.unwrap();
                 ready.send(()).unwrap();
                 // An error means that the test is over.
-                let _ = serve(&bus, received).await;
+                let _ = service(bus).await;
             });
         });
-        is_ready.recv().expect("the pretend UPower didn't start");
-        upower
+        is_ready.recv().expect("the pretend service didn't start");
+    }
+}
+
+pub struct UPower(UnboundedSender<Order>);
+
+impl UPower {
+    /// Starts plugged in.
+    pub fn start(bus: &Bus) -> Self {
+        let (orders, received) = unbounded_channel();
+        bus.serve(
+            UPOWER,
+            |bus| async move { serve_power(&bus, received).await },
+        );
+        Self(orders)
     }
 
     pub fn order(&self, order: Order) {
-        self.orders.send(order).unwrap();
+        self.0.send(order).unwrap();
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Notice {
+    Shown {
+        icon: String,
+        message: String,
+        lasts: i32,
+    },
+    Closed(u32),
+}
+
+pub struct Notifications {
+    notices: std::sync::mpsc::Receiver<Notice>,
+    answers: watch::Sender<bool>,
+}
+
+impl Notifications {
+    /// Numbers what it shows from 7.
+    pub fn start(bus: &Bus) -> Self {
+        let (notices, received) = std::sync::mpsc::channel();
+        let (answers, may_answer) = watch::channel(true);
+        bus.serve(NOTIFICATIONS, |bus| async move {
+            serve_notifications(&bus, notices, may_answer).await
+        });
+        Self {
+            notices: received,
+            answers,
+        }
+    }
+
+    pub fn next(&self) -> Notice {
+        let patience = std::time::Duration::from_secs(5);
+        self.notices
+            .recv_timeout(patience)
+            .expect("no notification came")
+    }
+
+    /// Whether it answers. Until then, everyone waits.
+    pub fn answers(&self, now: bool) {
+        self.answers.send_replace(now);
+    }
+
+    pub fn is_quiet(&self) -> bool {
+        self.notices.try_recv().is_err()
+    }
+}
+
+async fn serve_notifications(
+    bus: &Connection,
+    notices: std::sync::mpsc::Sender<Notice>,
+    mut may_answer: watch::Receiver<bool>,
+) -> zbus::Result<()> {
+    type Request<'a> = (
+        &'a str,
+        u32,
+        String,
+        String,
+        &'a str,
+        Vec<&'a str>,
+        HashMap<&'a str, Variant<'a>>,
+        i32,
+    );
+    let mut messages = MessageStream::from(bus);
+    let mut last = 6_u32;
+    while let Some(message) = poll_fn(|cx| Pin::new(&mut messages).poll_next(cx)).await {
+        let message = message?;
+        let header = message.header();
+        let member = header.member().map(|member| member.to_string());
+        let body = message.body();
+        match member.as_deref() {
+            Some("Notify") => {
+                let (_, _, icon, message, _, _, hints, lasts): Request = body.deserialize()?;
+                assert!(hints.contains_key("transient"));
+                last += 1;
+                let _ = notices.send(Notice::Shown {
+                    icon,
+                    message,
+                    lasts,
+                });
+                let _ = may_answer.wait_for(|now| *now).await;
+                bus.reply(&header, &last).await?;
+            }
+            Some("CloseNotification") => {
+                let _ = notices.send(Notice::Closed(body.deserialize()?));
+                bus.reply(&header, &()).await?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 async fn connect(address: &str) -> Connection {
@@ -100,7 +213,7 @@ async fn connect(address: &str) -> Connection {
     panic!("the bus didn't start");
 }
 
-async fn serve(bus: &Connection, mut orders: UnboundedReceiver<Order>) -> zbus::Result<()> {
+async fn serve_power(bus: &Connection, mut orders: UnboundedReceiver<Order>) -> zbus::Result<()> {
     let mut messages = MessageStream::from(bus);
     let mut on_battery = false;
     let mut fail = false;

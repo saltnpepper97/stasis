@@ -48,12 +48,15 @@ impl Clock {
         }
     }
 
-    /// The shortest time without input that a step waits for.
+    /// The shortest time without input that a step or its warning waits for.
     pub fn shortest_wait(&self) -> Option<Duration> {
-        self.usual_plan
-            .iter()
-            .chain(&self.lock_screen_plan)
+        let warning = |due: &Due| due.after.checked_sub(self.steps[due.step].warn?);
+        let usual = self.usual_plan.iter();
+        // There are no warnings on the lock screen.
+        let plans = usual.clone().chain(&self.lock_screen_plan);
+        plans
             .map(|due| due.after)
+            .chain(usual.filter_map(warning))
             .min()
     }
 
@@ -164,12 +167,29 @@ impl Clock {
 
     /// The place in the plan of the step that runs next, and when it is due.
     fn upcoming(&self) -> Option<(usize, Instant)> {
-        // `None` is less than any time, so `max` ignores a missing `not_before`.
-        let start = Some(self.idle_since?).max(self.not_before)?;
+        let start = self.start()?;
         let due = self.plan().iter().skip(self.done);
         let place = self.done + due.take_while(|due| self.is_spent(due.step)).count();
         // A time too far away to represent never comes.
         Some((place, start.checked_add(self.plan().get(place)?.after)?))
+    }
+
+    /// When the countdown started. `None` while the computer is in use.
+    fn start(&self) -> Option<Instant> {
+        // `None` is less than any time, so `max` ignores a missing `not_before`.
+        Some(self.idle_since?).max(self.not_before)
+    }
+
+    /// The steps still to come that have a warning, and when that starts.
+    pub fn warnings(&self) -> impl Iterator<Item = (&StepName, Instant)> {
+        let start = self.start();
+        let to_come = self.plan().iter().skip(self.done);
+        to_come.filter_map(move |due| {
+            let step = &self.steps[due.step];
+            let after = due.after.saturating_sub(step.warn?);
+            let at = start?.checked_add(after)?;
+            (!self.is_spent(due.step)).then_some((&step.name, at))
+        })
     }
 
     /// Whether a step must not run again before its resume. A custom one could
@@ -261,6 +281,7 @@ mod tests {
                 name: name(step),
                 at: secs(at),
                 enabled: true,
+                warn: None,
             })
             .collect();
         let mut clock = Clock::new(steps);
@@ -344,6 +365,7 @@ mod tests {
             name: StepName::Lock,
             at: Duration::MAX,
             enabled: true,
+            warn: None,
         }]);
         clock.idle(start);
 
