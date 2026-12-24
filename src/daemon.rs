@@ -3,7 +3,6 @@
 use std::error::Error;
 use std::fs::File;
 use std::future::pending;
-use std::io::ErrorKind;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::commands::{Job, Runner, Work};
@@ -61,7 +60,7 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
 /// Finds a config to start with, whatever state the file is in. With anything
 /// but the file, also says why.
 fn first_load() -> (Config, Option<String>) {
-    let error = match load() {
+    let mut error = match load() {
         Ok(config) => {
             saved::save(&config);
             return (config, None);
@@ -74,25 +73,33 @@ fn first_load() -> (Config, Option<String>) {
     }
 
     let locker = first::locker();
-    if locker.is_none() {
-        eprintln!("{}", first::no_locker());
-    }
-    let error = match first::write(locker) {
-        Ok(path) => {
+    match first::write(locker) {
+        Ok(Some(path)) => {
             eprintln!("config: there was none, so Stasis wrote {}", path.display());
             match load() {
                 Ok(config) => {
                     saved::save(&config);
+                    if locker.is_none() {
+                        eprintln!("{}", first::no_locker());
+                    }
                     return (config, None);
                 }
-                Err(error) => error,
+                Err(problem) => error = problem,
             }
         }
         // The file has a mistake, which is what to say.
-        Err(problem) if problem.kind() == ErrorKind::AlreadyExists => error,
-        Err(problem) => format!("{error}, and Stasis couldn't write one: {problem}"),
-    };
-    eprintln!("config: only locking the screen, as your config can't be used\n{error}");
+        Ok(None) => {}
+        Err(problem) => error = format!("{error}\nStasis couldn't write a first one: {problem}"),
+    }
+    match locker {
+        Some(locker) => eprintln!(
+            "config: only locking the screen, with {locker}, as your config can't be used\n{error}"
+        ),
+        None => eprintln!(
+            "config: yours can't be used\n{error}\n{}",
+            first::no_locker()
+        ),
+    }
     (first::config(locker), Some(error))
 }
 

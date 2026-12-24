@@ -64,6 +64,12 @@ impl Config {
         }
     }
 
+    /// Whether it does nothing at all, with or without a profile.
+    pub fn is_empty(&self) -> bool {
+        let mut plans = self.profiles.iter().map(|(_, plan)| plan);
+        self.main.is_empty() && plans.all(Plan::is_empty)
+    }
+
     pub fn has_profile(&self, name: &str) -> bool {
         self.profiles().any(|profile| profile == name)
     }
@@ -94,6 +100,12 @@ pub enum Power {
 struct Plan {
     ac: Settings,
     battery: Settings,
+}
+
+impl Plan {
+    fn is_empty(&self) -> bool {
+        self.ac.steps.is_empty() && self.battery.steps.is_empty()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -441,7 +453,12 @@ pub fn find() -> Result<String, String> {
     let path = path()?;
     // Any other problem, such as a folder that can't be read, shows on loading.
     if matches!(path.try_exists(), Ok(false)) {
-        return Err(format!("there is no config at {}", path.display()));
+        let place = path.display();
+        return Err(if path.is_symlink() {
+            format!("{place} is a link to a file that isn't there")
+        } else {
+            format!("there is no config at {place}. examples/stasis.kugi shows how to write one")
+        });
     }
     let path = path.into_os_string().into_string();
     path.map_err(|_| "the config path isn't valid UTF-8".into())

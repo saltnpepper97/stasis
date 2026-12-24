@@ -25,6 +25,11 @@ struct Copy<C> {
 /// Keeps a copy of a config that loaded. The profiles and every included file
 /// are worked out already, so it needs nothing else.
 pub fn save(config: &Config) {
+    // Going back to a config without steps would leave the screen unlocked,
+    // where a first config could lock it.
+    if config.is_empty() {
+        return;
+    }
     let saved = path().and_then(|path| {
         write(config, &path).map_err(|error| format!("{}: {error}", path.display()))
     });

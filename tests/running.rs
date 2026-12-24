@@ -31,14 +31,20 @@ impl Folder {
     fn new(name: &str) -> Self {
         let name = format!("stasis-{}-run-{name}", std::process::id());
         let folder = Self(std::env::temp_dir().join(name));
-        std::fs::create_dir_all(folder.0.join("stasis")).unwrap();
+        std::fs::create_dir_all(&folder.0).unwrap();
         std::fs::write(folder.0.join("log"), "").unwrap();
         folder
     }
 
+    fn config(&self) -> PathBuf {
+        self.0.join(".config/stasis/stasis.kugi")
+    }
+
     fn write_config(&self, config: &str) {
         let config = format!(":: version 1\n{config}");
-        std::fs::write(self.0.join("stasis/stasis.kugi"), config).unwrap();
+        let path = self.config();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, config).unwrap();
     }
 
     /// What the daemon had to say.
@@ -154,16 +160,21 @@ fn launch(folder: &Folder) -> (Compositor, Child) {
 
 fn command(folder: &Folder, args: &[&str]) -> Command {
     let folder = &folder.0;
-    // Pretend programs come before real ones.
-    let path = std::env::var("PATH").unwrap();
+    // With programs of its own, a test never runs a real locker by accident.
+    let programs = folder.join("bin");
+    let path = if programs.exists() {
+        programs.into_os_string()
+    } else {
+        std::env::var_os("PATH").unwrap()
+    };
     let mut command = Command::new(env!("CARGO_BIN_EXE_stasis"));
     command
         .args(args)
         .env("LOG", folder.join("log"))
-        .env("XDG_CONFIG_HOME", folder)
-        .env("PATH", format!("{}/bin:{path}", folder.display()))
+        .env("PATH", path)
         .env("XDG_RUNTIME_DIR", folder)
         .env("HOME", folder)
+        .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_STATE_HOME")
         .env("WAYLAND_DISPLAY", folder.join("wayland"))
         .env_remove("WAYLAND_SOCKET")
@@ -534,41 +545,69 @@ on-battery { step "dim" { at 3h } }
     let info = stasis.tell(&["info"]);
     assert!(info.ends_with("Steps: suspend at 4h"), "{info}");
 
-    std::fs::remove_file(stasis.folder.0.join("stasis/stasis.kugi")).unwrap();
+    std::fs::remove_file(stasis.folder.config()).unwrap();
     stasis.restart();
     let info = stasis.tell(&["info"]);
     assert!(info.contains("Steps: suspend at 4h"), "{info}");
     assert!(info.contains("there is no config"), "{info}");
 }
 
-/// A folder without a config, but with a pretend locker.
-fn first_start(name: &str) -> Folder {
+/// A folder without a config, where these are the only lockers.
+fn first_start(name: &str, lockers: &[&str]) -> Folder {
     let folder = Folder::new(name);
-    let locker = folder.0.join("bin/hyprlock");
-    std::fs::create_dir(folder.0.join("bin")).unwrap();
-    std::fs::write(&locker, "#!/bin/sh\necho locked >> $LOG; sleep 3\n").unwrap();
-    std::fs::set_permissions(&locker, Permissions::from_mode(0o755)).unwrap();
+    let programs = folder.0.join("bin");
+    std::fs::create_dir(&programs).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", programs.join("sh")).unwrap();
+    for locker in lockers {
+        let script = format!("#!/bin/sh\necho {locker} >> $LOG; exec /bin/sleep 3\n");
+        let file = programs.join(locker);
+        std::fs::write(&file, script).unwrap();
+        std::fs::set_permissions(&file, Permissions::from_mode(0o755)).unwrap();
+    }
     folder
 }
 
 #[test]
 fn the_first_start_writes_a_config_that_locks() {
-    let stasis = Stasis::launch_in(first_start("first"));
-    let file = stasis.folder.0.join("stasis/stasis.kugi");
+    let mut stasis = Stasis::launch_in(first_start("first", &["swaylock"]));
+    let file = stasis.folder.config();
     let written = std::fs::read_to_string(&file).unwrap();
-    assert!(written.contains("run \"hyprlock\""), "{written}");
+    assert!(written.contains("run \"swaylock\""), "{written}");
     let info = stasis.tell(&["info"]);
     assert!(info.ends_with("Steps: lock at 5m"), "{info}");
     stasis.tell(&["run", "lock"]);
-    stasis.wait_for_log(&["locked"]);
+    stasis.wait_for_log(&["swaylock"]);
+
+    // From now on there is a copy, so Stasis writes no new one.
+    std::fs::remove_file(&file).unwrap();
+    stasis.restart();
+    assert!(stasis.tell(&["info"]).contains("Steps: lock at 5m"));
+    assert!(!file.exists());
+}
+
+#[test]
+fn hyprlock_comes_first_only_with_a_config_of_its_own() {
+    if std::path::Path::new("/etc/xdg/hypr/hyprlock.conf").exists() {
+        return;
+    }
+    let lockers = &["hyprlock", "swaylock"];
+    let without = Stasis::launch_in(first_start("hypr-no", lockers));
+    let written = std::fs::read_to_string(without.folder.config()).unwrap();
+    assert!(written.contains("run \"swaylock\""), "{written}");
+
+    let folder = first_start("hypr", lockers);
+    std::fs::create_dir_all(folder.0.join(".config/hypr")).unwrap();
+    std::fs::write(folder.0.join(".config/hypr/hyprlock.conf"), "").unwrap();
+    let with = Stasis::launch_in(folder);
+    let written = std::fs::read_to_string(with.folder.config()).unwrap();
+    assert!(written.contains("run \"hyprlock\""), "{written}");
 }
 
 #[test]
 fn a_mistake_at_the_first_start_still_locks_and_stays_as_it_is() {
-    let folder = first_start("first-mistake");
+    let folder = first_start("mistake", &["swaylock"]);
     folder.write_config("lok { at 5m }");
     let mut stasis = Stasis::launch_in(folder);
-    let file = stasis.folder.0.join("stasis/stasis.kugi");
     for _ in 0..2 {
         let info = stasis.tell(&["info"]);
         assert!(info.contains("Steps: lock at 5m"), "{info}");
@@ -577,8 +616,43 @@ fn a_mistake_at_the_first_start_still_locks_and_stays_as_it_is() {
         assert!(!stasis.folder.0.join(".local/state").exists());
         stasis.restart();
     }
-    let text = std::fs::read_to_string(file).unwrap();
+    let text = std::fs::read_to_string(stasis.folder.config()).unwrap();
     assert_eq!(text, ":: version 1\nlok { at 5m }");
+}
+
+#[test]
+fn a_start_without_a_locker_is_not_worth_going_back_to() {
+    let mut stasis = Stasis::launch_in(first_start("no-locker", &[]));
+    assert!(stasis.folder.messages().contains("the screen won't lock"));
+    assert!(stasis.tell(&["info"]).ends_with("Steps: none"));
+    stasis.tell(&["reload"]);
+
+    // Installing one and making a typo must not bring back "never lock".
+    let programs = stasis.folder.0.join("bin");
+    std::os::unix::fs::symlink("/bin/true", programs.join("gtklock")).unwrap();
+    stasis.folder.write_config("lok { at 5m }");
+    stasis.restart();
+    let info = stasis.tell(&["info"]);
+    assert!(info.contains("Steps: lock at 5m"), "{info}");
+}
+
+#[test]
+fn a_first_config_that_cannot_be_written_still_locks() {
+    let folder = first_start("no-write", &["swaylock"]);
+    std::fs::write(folder.0.join(".config"), "in the way").unwrap();
+    let stasis = Stasis::launch_in(folder);
+    let info = stasis.tell(&["info"]);
+    assert!(info.contains("Steps: lock at 5m"), "{info}");
+    assert!(info.contains("couldn't write a first one"), "{info}");
+    drop(stasis);
+
+    let folder = first_start("link", &["swaylock"]);
+    std::fs::create_dir_all(folder.config().parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("gone", folder.config()).unwrap();
+    let stasis = Stasis::launch_in(folder);
+    let info = stasis.tell(&["info"]);
+    assert!(info.contains("Steps: lock at 5m"), "{info}");
+    assert!(info.contains("a link to a file that isn't there"), "{info}");
 }
 
 #[test]
