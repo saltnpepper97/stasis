@@ -156,9 +156,13 @@ fn summary(config: &Config) -> String {
                 format!("Profile {name} on battery\n"),
             ),
         };
-        parts.push(title + &settings_summary(ac));
-        if battery != ac {
-            parts.push(on_battery + &settings_summary(battery));
+        let (ac_summary, battery_summary) = (settings_summary(ac), settings_summary(battery));
+        let same_times = battery_summary == ac_summary;
+        parts.push(title + &ac_summary);
+        if !same_times {
+            parts.push(on_battery + &battery_summary);
+        } else if battery != ac {
+            parts.push(on_battery + "The same times, but other commands");
         }
     }
     parts.join("\n\n")

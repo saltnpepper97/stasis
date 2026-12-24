@@ -478,6 +478,14 @@ fn a_check_shows_what_a_battery_changes() {
     );
     assert!(shown.contains("\n\nProfile tv on battery\n"), "{shown}");
     assert!(!shown.contains("bare on battery"), "{shown}");
+
+    let command = "on-battery { lock { run \"other\" } }";
+    load("check-battery", &format!("{MAIN}{command}")).unwrap();
+    let shown = stasis::cli::check(Some(&path)).unwrap();
+    assert!(
+        shown.ends_with("On battery\nThe same times, but other commands"),
+        "{shown}"
+    );
 }
 
 #[test]
