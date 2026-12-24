@@ -8,7 +8,7 @@ use zbus::message::{Flags, Type};
 use zbus::{Connection, Message, MessageStream};
 
 use super::bus::{self, BUS, BUS_PATH};
-use super::screensaver::{MOST, Request, SERVICE};
+use super::screensaver::{Request, SERVICE};
 use crate::manager::Holder;
 
 pub enum Overheard {
@@ -20,6 +20,12 @@ pub enum Overheard {
         told: String,
     },
 }
+
+/// Where the service has its requests. Some programs use the short one.
+const PATHS: [&str; 2] = ["/org/freedesktop/ScreenSaver", "/ScreenSaver"];
+
+/// A desktop that never answers must not fill the memory.
+const MOST_UNANSWERED: usize = 1000;
 
 /// A connection that can only listen, as the bus wants it.
 pub struct Listener {
@@ -79,7 +85,14 @@ impl Unanswered {
         let header = message.header();
         let sender = header.sender()?.to_string();
         let body = message.body();
-        if header.interface().is_some_and(|name| name != SERVICE) {
+        // The same program can offer other things with the same names.
+        let is_ours = match header.interface() {
+            Some(name) => name == SERVICE,
+            None => header
+                .path()
+                .is_none_or(|path| PATHS.contains(&path.as_str())),
+        };
+        if !is_ours {
             return None;
         }
         match header.message_type() {
@@ -89,7 +102,7 @@ impl Unanswered {
                     return None;
                 }
                 let (name, reason) = body.deserialize::<(String, String)>().ok()?;
-                if self.0.len() >= MOST {
+                if self.0.len() >= MOST_UNANSWERED {
                     self.0.remove(0);
                 }
                 self.0.push(Asked {
@@ -116,6 +129,7 @@ impl Unanswered {
                     client: asked.client,
                     holder: asked.holder,
                     answered_by: sender,
+                    number: 0,
                 }))
             }
             Type::Signal => None,
@@ -159,6 +173,26 @@ mod tests {
     }
 
     #[test]
+    fn other_services_of_the_same_program_do_not_count() {
+        let asks = |path: &str, interface: Option<&str>| {
+            let mut asked = Unanswered::default();
+            let call = Message::method_call(path, "Inhibit").sender(":1.5");
+            let call = match interface {
+                Some(interface) => call.interface(interface),
+                None => call,
+            };
+            asked.hear(&call.build(&("film", "")).unwrap());
+            !asked.0.is_empty()
+        };
+        assert!(asks("/ScreenSaver", None));
+        assert!(asks("/org/freedesktop/ScreenSaver", None));
+        assert!(asks("/anywhere", Some(SERVICE)));
+        assert!(!asks("/org/freedesktop/PowerManagement/Inhibit", None));
+        let other = "org.freedesktop.PowerManagement.Inhibit";
+        assert!(!asks("/ScreenSaver", Some(other)));
+    }
+
+    #[test]
     fn a_refused_request_counts_for_nothing() {
         let mut asked = Unanswered::default();
         let film = ask(":1.5", "film");
@@ -172,9 +206,9 @@ mod tests {
     #[test]
     fn questions_without_an_answer_do_not_pile_up() {
         let mut asked = Unanswered::default();
-        for _ in 0..3 * MOST {
+        for _ in 0..3 * MOST_UNANSWERED {
             asked.hear(&ask(":1.5", "film"));
         }
-        assert_eq!(asked.0.len(), MOST);
+        assert_eq!(asked.0.len(), MOST_UNANSWERED);
     }
 }

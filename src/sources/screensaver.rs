@@ -46,6 +46,8 @@ pub struct Request {
     pub holder: Holder,
     /// The bus name of the program that gave the number.
     pub answered_by: String,
+    /// Counts up with every request that another program answered.
+    pub number: u64,
 }
 
 struct Requests {
@@ -55,14 +57,15 @@ struct Requests {
     last_cookie: u32,
     /// Whether apps that ask reach Stasis, and not another program.
     is_ours: bool,
-    /// The bus name of the program they reach, as far as it is known.
-    owner: String,
+    /// The number of the last request that another program answered.
+    last_number: u64,
 }
 
 /// What the bus was asked in the background.
 enum Later {
     Gone(String),
-    Owner(String),
+    /// The program that answers, asked after the request with this number.
+    Owner(String, u64),
 }
 
 async fn serve(send: &impl Fn(Vec<Holder>)) -> zbus::Result<()> {
@@ -91,7 +94,15 @@ async fn serve(send: &impl Fn(Vec<Holder>)) -> zbus::Result<()> {
             .unwrap_or_default(),
         last_cookie: 0,
         is_ours: false,
-        owner: String::new(),
+        last_number: 0,
+    };
+    let ask_owner = |requests: &Requests| {
+        let (bus, sender, number) = (bus.clone(), sender.clone(), requests.last_number);
+        tokio::spawn(async move {
+            // It is an error if there is none.
+            let owner = owner(&bus).await.unwrap_or_default();
+            let _ = sender.send(Later::Owner(owner, number));
+        });
     };
     // Dropping the sender ends the wait for an app to leave.
     let mut watched: HashMap<String, oneshot::Sender<()>> = HashMap::new();
@@ -108,15 +119,12 @@ async fn serve(send: &impl Fn(Vec<Holder>)) -> zbus::Result<()> {
             message = bus::next(&mut messages) => requests.hear(&bus, &message?).await?,
             news = overheard => match news {
                 Ok(Overheard::Added(request)) => {
-                    // The listener may be ahead of the news, or behind it.
-                    if request.answered_by != requests.owner {
-                        let (bus, sender) = (bus.clone(), sender.clone());
-                        tokio::spawn(async move {
-                            let owner = owner(&bus).await.unwrap_or_default();
-                            let _ = sender.send(Later::Owner(owner));
-                        });
+                    let is_new = requests.add(request);
+                    // Its program may have lost the service by now.
+                    if is_new {
+                        ask_owner(&requests);
                     }
-                    requests.add(request)
+                    is_new
                 }
                 Ok(Overheard::Ended { client, cookie, told }) => {
                     requests.end_elsewhere(&client, cookie, &told)
@@ -124,15 +132,18 @@ async fn serve(send: &impl Fn(Vec<Holder>)) -> zbus::Result<()> {
                 Err(error) => {
                     log!("apps: no longer hears what apps ask of other programs: {error}");
                     listener = None;
-                    requests.answered_only_by(String::new())
+                    requests.answered_only_by("", u64::MAX)
                 }
             },
+            // This may be old news, and the listener ahead of it.
             change = bus::next(&mut owners) => {
-                requests.answered_only_by(bus::new_owner(&change?)?)
+                change?;
+                ask_owner(&requests);
+                false
             }
             Some(news) = later.recv() => match news {
                 Later::Gone(client) => requests.end(|request| request.client == client),
-                Later::Owner(owner) => requests.answered_only_by(owner),
+                Later::Owner(owner, number) => requests.answered_only_by(&owner, number),
             },
         };
         if !changed {
@@ -200,9 +211,11 @@ impl Requests {
 
     /// Adds what another program answered. Returns whether the list changed, as
     /// what Stasis itself answered is known already.
-    fn add(&mut self, request: Request) -> bool {
+    fn add(&mut self, mut request: Request) -> bool {
         let is_new = request.answered_by != self.me;
         if is_new {
+            self.last_number += 1;
+            request.number = self.last_number;
             self.list.push(request);
         }
         is_new
@@ -219,12 +232,14 @@ impl Requests {
         })
     }
 
-    /// Another program answers from now on, or none if it is empty. Stasis hears
-    /// first-hand when that ends its own answers.
-    fn answered_only_by(&mut self, owner: String) -> bool {
+    /// Ends what programs answered that no longer have the service, up to the
+    /// request with this number. Nobody has it if `owner` is empty. Stasis hears
+    /// first-hand when it loses the service itself.
+    fn answered_only_by(&mut self, owner: &str, number: u64) -> bool {
         let me = self.me.clone();
-        self.owner.clone_from(&owner);
-        self.end(|request| request.answered_by != me && request.answered_by != owner)
+        self.end(|request| {
+            request.answered_by != me && request.answered_by != owner && request.number <= number
+        })
     }
 
     fn answer(&mut self, call: &Message) -> Result<Answer, (&'static str, &'static str)> {
@@ -261,6 +276,7 @@ impl Requests {
                     client: client.to_owned(),
                     holder: Holder::new(&name, &reason),
                     answered_by: self.me.clone(),
+                    number: 0,
                 });
                 Ok(Answer::Added(self.last_cookie))
             }
@@ -344,23 +360,36 @@ mod tests {
             client: ":1.5".into(),
             holder: Holder::default(),
             answered_by: answered_by.into(),
+            number: 0,
         };
         Requests {
             list: vec![request("me"), request("desktop")],
             me: "me".into(),
             last_cookie: 1,
             is_ours: true,
-            owner: String::new(),
+            last_number: 0,
         }
     }
 
     #[test]
     fn a_new_owner_ends_only_what_others_answered() {
         let mut requests = requests();
-        assert!(!requests.answered_only_by("desktop".into()));
-        assert!(requests.answered_only_by(String::new()));
+        assert!(!requests.answered_only_by("desktop", 0));
+        assert!(requests.answered_only_by("", 0));
         assert_eq!(requests.list.len(), 1);
         assert_eq!(requests.list[0].answered_by, "me");
+    }
+
+    #[test]
+    fn old_news_of_an_owner_ends_nothing_new() {
+        let mut requests = requests();
+        let mut newer = requests.list.remove(1);
+        newer.answered_by = "newer".into();
+        assert!(requests.add(newer));
+        // This was asked before the newer desktop answered anything.
+        assert!(!requests.answered_only_by("desktop", 0));
+        assert!(!requests.answered_only_by("newer", 1));
+        assert!(requests.answered_only_by("desktop", 1));
     }
 
     #[test]
