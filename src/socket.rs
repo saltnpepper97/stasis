@@ -98,7 +98,9 @@ pub async fn serve(listener: UnixListener, asked: mpsc::UnboundedSender<Asked>) 
 }
 
 fn refuse(stream: &UnixStream) {
-    let reply = Reply::error("too many programs are connected to Stasis");
+    let reply = Reply::error(
+        "too many programs are connected to Stasis. One of them may not be closing its connections",
+    );
     if let Ok(mut line) = serde_json::to_vec(&reply) {
         line.push(b'\n');
         // It fits in the empty buffer, or the other program already left.
@@ -148,31 +150,37 @@ async fn answer(line: &[u8], asked: &mpsc::UnboundedSender<Asked>) -> Reply {
 
 /// Asks the running Stasis something, and waits for the answer.
 pub fn ask(folder: &Path, request: &Request) -> Result<Reply, String> {
-    let mut stream = BlockingStream::connect(path_in(folder)).map_err(|error| {
+    let stream = BlockingStream::connect(path_in(folder)).map_err(|error| {
         use io::ErrorKind::{ConnectionRefused, NotFound};
         match error.kind() {
             NotFound | ConnectionRefused => "Stasis isn't running".to_owned(),
             _ => format!("couldn't reach Stasis: {error}"),
         }
     })?;
-    let mut exchange = || -> io::Result<Reply> {
-        stream.set_read_timeout(Some(PATIENCE))?;
-        let mut line = serde_json::to_vec(request)?;
-        line.push(b'\n');
-        stream.write_all(&line)?;
-        let mut reply = String::new();
-        BufReader::new(&stream).read_line(&mut reply)?;
-        Ok(serde_json::from_str(&reply)?)
-    };
-    let reply = exchange().map_err(|error| match error.kind() {
-        io::ErrorKind::WouldBlock => "Stasis didn't answer".to_owned(),
-        io::ErrorKind::UnexpectedEof => "Stasis stopped before it answered".to_owned(),
-        _ => format!("couldn't understand the answer from Stasis: {error}"),
+    let reply = exchange(&stream, request).map_err(|error| {
+        use io::ErrorKind::{ConnectionReset, UnexpectedEof, WouldBlock};
+        match error.kind() {
+            WouldBlock => "Stasis didn't answer".to_owned(),
+            ConnectionReset | UnexpectedEof => "Stasis stopped before it answered".to_owned(),
+            _ => format!("couldn't understand the answer from Stasis: {error}"),
+        }
     })?;
     match reply.error {
         Some(error) => Err(error),
         None => Ok(reply),
     }
+}
+
+fn exchange(mut stream: &BlockingStream, request: &Request) -> io::Result<Reply> {
+    stream.set_read_timeout(Some(PATIENCE))?;
+    let mut line = serde_json::to_vec(request)?;
+    line.push(b'\n');
+    // Stasis may have refused and hung up already. The reason is still there to
+    // read, and without one, reading fails as well.
+    let _ = stream.write_all(&line);
+    let mut reply = String::new();
+    BufReader::new(stream).read_line(&mut reply)?;
+    Ok(serde_json::from_str(&reply)?)
 }
 
 /// Where the socket lives.
@@ -319,5 +327,16 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let replies = say(&folder, b"{\"cmd\":\"resume\"}\n", 1).await;
         assert_eq!(replies[0], r#"{"ok":true}"#);
+    }
+
+    #[test]
+    fn a_refusal_is_read_even_if_stasis_already_hung_up() {
+        let (ours, theirs) = BlockingStream::pair().unwrap();
+        (&theirs)
+            .write_all(b"{\"ok\":false,\"error\":\"full\"}\n")
+            .unwrap();
+        drop(theirs);
+        let reply = exchange(&ours, &Request::Info {}).unwrap();
+        assert_eq!(reply, Reply::error("full"));
     }
 }
