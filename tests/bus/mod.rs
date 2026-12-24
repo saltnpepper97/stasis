@@ -114,16 +114,26 @@ impl Bus {
     }
 }
 
-pub struct UPower(UnboundedSender<Order>);
+pub struct UPower(UnboundedSender<Order>, std::sync::mpsc::Receiver<bool>);
 
 impl UPower {
     /// Starts plugged in.
     pub fn start(bus: &Bus) -> Self {
+        Self::with_battery(bus, false)
+    }
+
+    pub fn with_battery(bus: &Bus, on_battery: bool) -> Self {
         let (orders, received) = unbounded_channel();
-        bus.serve(UPOWER, |bus, messages| async move {
-            serve_power(&bus, messages, received).await
+        let (answers, sent) = std::sync::mpsc::channel();
+        bus.serve(UPOWER, move |bus, messages| async move {
+            serve_power(&bus, messages, received, on_battery, answers).await
         });
-        Self(orders)
+        Self(orders, sent)
+    }
+
+    /// Waits for the service to answer, even when nothing should run.
+    pub fn answer(&self) -> bool {
+        self.1.recv_timeout(super::PATIENCE).unwrap()
     }
 
     pub fn order(&self, order: Order) {
@@ -232,8 +242,9 @@ async fn serve_power(
     bus: &Connection,
     mut messages: MessageStream,
     mut orders: UnboundedReceiver<Order>,
+    mut on_battery: bool,
+    answers: std::sync::mpsc::Sender<bool>,
 ) -> zbus::Result<()> {
-    let mut on_battery = false;
     let mut fail = false;
     let changed = async || {
         let changed = HashMap::<&str, Variant>::new();
@@ -255,6 +266,7 @@ async fn serve_power(
                     bus.reply_error(&header, error, &"not now").await?;
                 } else {
                     bus.reply(&header, &Variant::from(on_battery)).await?;
+                    let _ = answers.send(on_battery);
                 }
             }
             Some(order) = orders.recv() => match order {

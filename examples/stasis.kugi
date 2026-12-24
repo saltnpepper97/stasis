@@ -11,6 +11,18 @@
 ! log "info"
 
 
+// At startup and when the power source changes
+//
+// start runs once, even without UPower. When UPower first answers, ac or
+// battery runs too. Reloading the config runs none of these.
+
+! run-on {
+  start "echo Started"
+  ac "echo Plugged in"
+  battery "echo On battery"
+}
+
+
 // Notifications from Stasis itself
 
 notifications {

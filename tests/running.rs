@@ -1708,3 +1708,56 @@ profile "tv" {{ log "info" }}
         assert!((1023..=1024).contains(&line.len()));
     }
 }
+
+#[test]
+fn run_on_uses_the_new_settings_once() {
+    let folder = Folder::new("once");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let upower = UPower::start(&bus);
+    let config = r#"
+run-on {
+  start "sleep 0.1; echo start >> $LOG"
+  ac "echo ac >> $LOG"
+  battery "echo wrong >> $LOG"
+}
+on-battery { run-on { ac "echo wrong >> $LOG", battery "echo low >> $LOG" } }
+profile "tv" { run-on { battery "echo tv >> $LOG" } }
+"#;
+    let stasis = Stasis::start_in(folder, config);
+    assert!(!upower.answer());
+    stasis.wait_for_log(&["start", "ac"]);
+    upower.order(Order::Stop);
+    upower.order(Order::Start(false));
+    assert!(!upower.answer());
+    upower.order(Order::Battery(true));
+    stasis.wait_for_log(&["start", "ac", "low"]);
+
+    stasis
+        .folder
+        .write_config(&config.replace("echo ac", "echo new"));
+    stasis.tell(&["reload"]);
+    stasis.tell(&["profile", "tv"]);
+    upower.order(Order::Battery(false));
+    stasis.wait_for_log(&["start", "ac", "low", "new"]);
+    upower.order(Order::Battery(true));
+    stasis.wait_for_log(&["start", "ac", "low", "new", "tv"]);
+}
+
+#[test]
+fn the_first_power_command_waits_for_upower() {
+    let folder = Folder::new("late");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let stasis = Stasis::start_in(
+        folder,
+        r#"
+run-on { start "echo start >> $LOG", ac "echo ac >> $LOG" }
+step "test" { at 1h, run "true" }
+on-battery { step "test" { at 2h }, run-on { battery "echo battery >> $LOG" } }
+"#,
+    );
+    stasis.wait_for_log(&["start"]);
+    let upower = UPower::with_battery(&bus, true);
+    stasis.wait_for_log(&["start", "battery"]);
+    upower.order(Order::Battery(false));
+    stasis.wait_for_log(&["start", "battery", "ac"]);
+}

@@ -26,6 +26,7 @@ If a section is blank, ask. Don't invent a look. Delete sections that don't appl
 - **What `stasis blame` says**, picked by an agent: "Staying awake because of:" and a line such as "Blender (Rendering), for 5m, suspend only".
 - **Config mistakes in the log**, picked by an agent: "Run stasis check" for the full report, as it may show private commands.
 - **Help for `stasis log`**, picked by an agent: "Show the last 500 log lines, oldest first". An empty log prints nothing.
+- **Command names in the log**, picked by an agent: "run-on start", "run-on ac" and "run-on battery".
 
 ## Feel (open)
 

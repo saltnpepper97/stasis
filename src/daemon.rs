@@ -69,6 +69,8 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
         window_news,
         open_apps: Vec::new(),
     };
+    let actions = daemon.manager.handle(Event::Started, Instant::now());
+    daemon.carry_out(actions);
     daemon.watch_windows();
     if let Some(problem) = problem {
         daemon.show_mistake(problem.title, &problem.error);
@@ -228,6 +230,7 @@ fn what_runs(settings: &Settings) -> (&[StepConfig], &config::Sleep, &KeepAwake,
         no_suspend,
         notifications: _,
         log: _,
+        run_on: _,
     } = settings;
     (steps, sleep, keep_awake, no_suspend)
 }
@@ -329,7 +332,7 @@ impl Daemon {
                 Some(event) = events.recv() => Some(event),
                 Some(power) = power.recv() => {
                     self.power(power);
-                    continue;
+                    Some(Event::PowerChanged(power))
                 }
                 Some(apps) = open_apps.recv() => {
                     self.open_apps = apps;
@@ -555,7 +558,20 @@ impl Daemon {
         let step = |name: &StepName| settings.steps.iter().find(|step| step.name == *name);
         let mut jobs = Vec::new();
         for action in actions {
+            let mut queue = |label: &str, command: &Option<String>| {
+                if let Some(command) = command {
+                    jobs.push(Job {
+                        label: label.into(),
+                        work: Work::Command(command.clone()),
+                    });
+                }
+            };
             match action {
+                Action::RunOnStart => queue("run-on start", &settings.run_on.start),
+                Action::RunOnPower(Power::Ac) => queue("run-on ac", &settings.run_on.ac),
+                Action::RunOnPower(Power::Battery) => {
+                    queue("run-on battery", &settings.run_on.battery)
+                }
                 Action::Run(name) => {
                     let Some(step) = step(&name) else { continue };
                     let Some(work) = work(step) else { continue };
@@ -609,14 +625,7 @@ impl Daemon {
                         });
                     }
                 }
-                Action::RunAfterSleep => {
-                    if let Some(command) = settings.sleep.after.clone() {
-                        jobs.push(Job {
-                            label: "sleep after".into(),
-                            work: Work::Command(command),
-                        });
-                    }
-                }
+                Action::RunAfterSleep => queue("sleep after", &settings.sleep.after),
                 Action::AllowSleep { id } => {
                     // Without logind there is nobody to tell.
                     let _ = self.allow_sleep.send(id);

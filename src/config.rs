@@ -45,6 +45,7 @@ impl Config {
             },
             keep_awake: KeepAwake::default(),
             no_suspend: NoSuspend::default(),
+            run_on: RunOn::default(),
             log: Level::default(),
             notifications: Notifications::default(),
         };
@@ -129,6 +130,8 @@ pub struct Settings {
     pub notifications: Notifications,
     #[serde(default)]
     pub log: Level,
+    #[serde(default)]
+    pub run_on: RunOn,
 }
 
 impl Settings {
@@ -185,6 +188,15 @@ pub struct NoSuspend {
     pub apps: Vec<String>,
 }
 
+/// Commands for startup and changes of power source.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunOn {
+    pub start: Option<String>,
+    pub ac: Option<String>,
+    pub battery: Option<String>,
+}
+
 /// What to do around any sleep, whoever started it.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -226,6 +238,7 @@ struct Layer {
     suspend: Option<Block>,
     step: Vec<(String, Block)>,
     sleep: SleepBlock,
+    run_on: RunOn,
     keep_awake: KeepAwakeBlock,
     no_suspend: NoSuspendBlock,
     notifications: NotificationsBlock,
@@ -503,6 +516,7 @@ fn refuse(table: &Table, key: &str, message: &str) -> Result<(), kugi::Error> {
 struct Draft {
     steps: Vec<Written>,
     sleep: SleepBlock,
+    run_on: RunOn,
     keep_awake: KeepAwakeBlock,
     no_suspend: NoSuspendBlock,
     notifications: NotificationsBlock,
@@ -516,6 +530,7 @@ impl Draft {
             keep_awake: layer.keep_awake.clone(),
             no_suspend: layer.no_suspend.clone(),
             log: layer.log,
+            run_on: layer.run_on.clone(),
             notifications: layer.notifications.clone(),
             steps: written(layer, table)?,
         })
@@ -524,6 +539,10 @@ impl Draft {
     /// Changes what a later layer mentions.
     fn change(&mut self, later: Draft) {
         self.log = later.log.or(self.log);
+        let run = &mut self.run_on;
+        run.start = later.run_on.start.or(run.start.take());
+        run.ac = later.run_on.ac.or(run.ac.take());
+        run.battery = later.run_on.battery.or(run.battery.take());
         let sleep = &mut self.sleep;
         sleep.lock_first = later.sleep.lock_first.or(sleep.lock_first);
         sleep.before = later.sleep.before.or(sleep.before.take());
@@ -562,6 +581,7 @@ impl Draft {
                 apps: self.no_suspend.apps.unwrap_or_default(),
             },
             log: self.log.unwrap_or_default(),
+            run_on: self.run_on,
             notifications: Notifications {
                 resume: self.notifications.resume.unwrap_or(usual.resume),
                 icon: self.notifications.icon.unwrap_or(usual.icon),
