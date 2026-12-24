@@ -32,3 +32,5 @@ Bad:  "Refactored SleepManager::prepare()." -->
 - If your config has a mistake when Stasis starts, it uses the last one that worked, and `stasis info` shows what to fix. The copy is in `~/.local/state/stasis`.
 - On the first start, Stasis writes a config that locks the screen after 5 minutes and before sleep, using `hyprlock`, `swaylock` or `gtklock`, whichever it finds first. If your first config has a mistake, it does the same without touching your file.
 - `warn { before 10s, message "Locking in 10 seconds" }` in a step shows a notification before it. The step still runs exactly at its time, and any input closes the notification. `icon` is optional.
+- A mistake in your config also shows as a notification, with the file and line. It stays until you close it or `stasis reload` works.
+- A notification says when a timed pause ends. `notifications { resume false }` turns that off, and `icon` there changes the icon of all notifications.

@@ -563,3 +563,23 @@ fn a_mistake_is_blamed_on_the_layer_that_made_it() {
     let error = load("late-main", text).unwrap_err();
     assert!(error.contains("late-main.kugi:2"), "{error}");
 }
+
+#[test]
+fn notification_settings_change_one_by_one() {
+    let text = r#"
+notifications { resume false, icon "main" }
+on-battery { notifications { icon "battery" } }
+profile "tv" { notifications { resume true } }
+profile "own" { inherit false }
+"#;
+    let config = load("notifications", text).unwrap();
+    let settings = |mode: &Mode| {
+        let settings = &config.settings(mode).notifications;
+        (settings.resume, settings.icon.clone())
+    };
+    assert_eq!(settings(&Mode::default()), (false, "main".into()));
+    assert_eq!(settings(&on_battery(None)), (false, "battery".into()));
+    assert_eq!(settings(&with_profile("tv")), (true, "main".into()));
+    assert_eq!(settings(&on_battery(Some("tv"))), (true, "battery".into()));
+    assert_eq!(settings(&with_profile("own")), (true, "stasis".into()));
+}

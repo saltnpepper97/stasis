@@ -1,4 +1,4 @@
-//! What the sources on the system bus share.
+//! What everything on the system and session bus shares.
 
 use std::future::poll_fn;
 use std::pin::Pin;
@@ -46,5 +46,5 @@ pub fn new_owner(change: &Message) -> zbus::Result<String> {
 pub async fn next(signals: &mut MessageStream) -> zbus::Result<Message> {
     poll_fn(|cx| Pin::new(&mut *signals).poll_next(cx))
         .await
-        .unwrap_or_else(|| Err(zbus::Error::Failure("the system bus went away".into())))
+        .unwrap_or_else(|| Err(zbus::Error::Failure("the bus went away".into())))
 }

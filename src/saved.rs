@@ -113,6 +113,7 @@ lock { at 5m, run "c", resume "d", enabled false }
 suspend { at 6m }
 screen-off { at 5m, run "e" }
 sleep { lock-first false, before "f", after "g" }
+notifications { resume false, icon "j" }
 on-battery { lock { at 1m, enabled true } }
 profile "tv" { inherit false, sleep { before "h" } }
 "#;
@@ -130,6 +131,22 @@ profile "tv" { inherit false, sleep { before "h" } }
             assert_eq!(read(&path).unwrap(), Some(config));
             let mode = fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
+        });
+    }
+
+    #[test]
+    fn a_copy_from_before_the_notification_settings_still_works() {
+        in_folder("before", |folder| {
+            let path = folder.join("last-config.json");
+            write(&some_config(folder), &path).unwrap();
+            let now = fs::read_to_string(&path).unwrap();
+            let before = now
+                .replace(r#","notifications":{"resume":false,"icon":"j"}"#, "")
+                .replace(r#","notifications":{"resume":true,"icon":"stasis"}"#, "");
+            assert!(!before.contains("notifications"), "{before}");
+            fs::write(&path, before).unwrap();
+            let config = read(&path).unwrap().unwrap();
+            assert!(config.settings(&Default::default()).notifications.resume);
         });
     }
 
