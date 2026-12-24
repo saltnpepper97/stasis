@@ -2124,3 +2124,40 @@ lid { on-close "echo close >> $LOG", on-open "echo open >> $LOG" }
     upower.order(Order::Lid(Some(false)));
     stasis.wait_for_log(&["open", "close", "open"]);
 }
+
+#[test]
+fn a_quiet_time_wakes_nothing() {
+    let folder = Folder::new("quiet-time");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let _upower = UPower::start(&bus);
+    folder.write_config(
+        r#"
+keep-awake { apps ["mpv"] }
+step "dim" { at 1s, run "echo dim >> $LOG" }
+lock { at 1h, run "true" }
+"#,
+    );
+    write_program(&folder, "sh", "exec /bin/sh \"$@\"");
+    write_program(&folder, "pw-dump", "exec tail -n +1 -f $HOME/nodes");
+    append(&folder, "nodes", &node(5, "foot", "idle"));
+    let stasis = Stasis::launch_in(folder);
+    stasis.compositor.open("foot");
+    stasis.wait_for_log(&["dim"]);
+    // How often it went to sleep, which is once for every time it woke up.
+    let sleeps = || -> u64 {
+        let tasks = std::fs::read_dir(format!("/proc/{}/task", stasis.daemon.id())).unwrap();
+        let count = |task: std::io::Result<std::fs::DirEntry>| {
+            let status = std::fs::read_to_string(task.unwrap().path().join("status")).unwrap();
+            let line = status
+                .lines()
+                .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"));
+            line.unwrap().trim().parse::<u64>().unwrap()
+        };
+        tasks.map(count).sum()
+    };
+    // The last idle signal and the helpers of the step need a moment.
+    sleep(ms(5500));
+    let before = sleeps();
+    sleep(ms(4000));
+    assert_eq!(sleeps() - before, 0);
+}
