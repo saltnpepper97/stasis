@@ -15,7 +15,9 @@ Usage:
   stasis                  Start Stasis
   stasis info [--json]    Show what Stasis is doing
   stasis blame [--json]   Show what keeps the computer awake
-  stasis pause [for 30m]  Run no steps for a while, or until you resume
+  stasis pause            Pause until you resume
+  stasis pause for 30m    Pause for a while
+  stasis pause until 17:00  Pause until the next 17:00 on your clock
   stasis resume           End a pause
   stasis toggle           Pause, or end a pause
   stasis run <step>       Run a step now, such as lock or dim
@@ -34,6 +36,7 @@ pub enum Command {
     Info { json: bool },
     Blame { json: bool },
     Pause { time: Option<Duration> },
+    PauseUntil { clock: String, ms: u64 },
     Resume,
     Toggle,
     Run { step: String },
@@ -59,6 +62,10 @@ pub fn parse(args: &[&str]) -> Result<Command, String> {
                 "\"{time}\" isn't a time. Write it like 30m or 1h30m"
             )),
         },
+        ["pause", "until", clock] => Ok(Command::PauseUntil {
+            clock: (*clock).into(),
+            ms: until(clock)?,
+        }),
         ["resume"] => Ok(Command::Resume),
         // The second names are from 1.7, for keys that are already set up.
         ["toggle" | "toggle-inhibit"] => Ok(Command::Toggle),
@@ -99,6 +106,45 @@ fn parse_time(text: &str) -> Option<Duration> {
     (seconds > 0).then(|| Duration::from_secs(seconds))
 }
 
+/// Milliseconds to the next occurrence on the local clock.
+fn until(clock: &str) -> Result<u64, String> {
+    let valid = matches!(
+        clock.as_bytes(),
+        [b'0'..=b'9', b':', b'0'..=b'5', b'0'..=b'9']
+            | [b'0'..=b'1', b'0'..=b'9', b':', b'0'..=b'5', b'0'..=b'9']
+            | [b'2', b'0'..=b'3', b':', b'0'..=b'5', b'0'..=b'9']
+    );
+    if !valid {
+        return Err(format!(
+            "\"{clock}\" isn't a 24-hour time. Write it like 7:05 or 17:00"
+        ));
+    }
+
+    // A day can be an hour shorter or longer when the clocks change.
+    for when in [clock.to_owned(), format!("tomorrow {clock}")] {
+        let output = std::process::Command::new("date")
+            .args(["-d", &when, "+%s"])
+            .output()
+            .map_err(|error| format!("couldn't run date: {error}. Try stasis pause for 30m"))?;
+        let seconds = String::from_utf8_lossy(&output.stdout);
+        let at = seconds
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .and_then(|s| s.checked_mul(1000));
+        let Some(at) = at.filter(|_| output.status.success()) else {
+            return Err(format!(
+                "date -d couldn't read {when}. Try stasis pause for 30m"
+            ));
+        };
+        let now = now_ms();
+        if at > now {
+            return Ok(at - now);
+        }
+    }
+    Err(format!("date didn't give a future time for {clock}"))
+}
+
 /// What to ask Stasis, if the command needs it.
 fn request(command: &Command) -> Option<Request> {
     match command {
@@ -107,6 +153,7 @@ fn request(command: &Command) -> Option<Request> {
         Command::Pause { time } => Some(Request::Pause {
             for_ms: time.map(ms),
         }),
+        Command::PauseUntil { ms, .. } => Some(Request::Pause { for_ms: Some(*ms) }),
         Command::Resume => Some(Request::Resume {}),
         Command::Toggle => Some(Request::Toggle {}),
         Command::Run { step } => Some(Request::Run { step: step.clone() }),
@@ -218,6 +265,7 @@ pub fn ask(command: &Command) -> Result<String, String> {
             }
         }
         Command::Pause { time: Some(time) } => format!("Paused for {}", show_time(*time)),
+        Command::PauseUntil { clock, .. } => format!("Paused until {clock}"),
         Command::Pause { time: None } => PAUSED.into(),
         Command::Toggle if reply.paused == Some(true) => PAUSED.into(),
         Command::Run { step } => format!("Running {step}"),
@@ -405,6 +453,17 @@ mod tests {
         let endless = Request::Pause { for_ms: None };
         assert_eq!(asks(&["pause"]), Some(endless));
         assert_eq!(asks(&["resume"]), Some(Request::Resume {}));
+    }
+
+    #[test]
+    fn pause_until_takes_only_hours_and_minutes() {
+        for time in [
+            "", "17", "7:5", "017:00", "24:00", "2:60", "+1:00", "1:+5", "12:00:00", " 1:00",
+            "é:00", "noon",
+        ] {
+            let error = parse(&["pause", "until", time]).unwrap_err();
+            assert!(error.contains("24-hour"), "{time}: {error}");
+        }
     }
 
     #[test]

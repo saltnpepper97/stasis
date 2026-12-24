@@ -25,6 +25,7 @@ If a section is blank, ask. Don't invent a look. Delete sections that don't appl
 - **How long they show**, picked by an agent: a config mistake until you close it or a reload works, the end of a pause for 5 seconds.
 - **What `stasis blame` says**, picked by an agent: "Staying awake because of:" and a line such as "Blender (Rendering), for 5m, suspend only".
 - **When logind is gone**, picked by an agent: "logind: not available, so Stasis can't lock before sleep". The compositor may still report locks.
+- **Clock times**, picked by an agent: "Paused until 7:05", keeping the time as typed. Mistakes show "Write it like 7:05 or 17:00". If `date` fails, say so.
 
 ## Feel (open)
 

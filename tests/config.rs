@@ -180,6 +180,8 @@ fn the_example_loads() {
         "lock at 2m → suspend at 5m"
     );
     assert!(all.settings(&usual).sleep.before.is_some());
+    assert!(as_it_is.settings(&usual).notifications.resume);
+    assert!(!all.settings(&usual).notifications.resume);
 }
 
 #[test]

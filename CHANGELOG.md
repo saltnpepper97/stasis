@@ -20,6 +20,7 @@ Bad:  "Refactored SleepManager::prepare()." -->
 - Starts a fresh countdown after the computer wakes.
 - `stasis info` shows what Stasis is doing, which step comes next and when. `stasis info --json` prints the same for scripts.
 - `stasis pause` stops the countdown until `stasis resume`, and `stasis pause for 30m` for a while. The screen still locks before sleep.
+- `stasis pause until 17:00` pauses until the next 17:00 on your clock.
 - Other programs can ask for the same over a socket, at `$XDG_RUNTIME_DIR/stasis/stasis.sock`.
 - `stasis watch` prints a line of JSON on every change, so bars don't have to ask again and again. On the socket, `subscribe` does the same.
 - `stasis toggle` pauses or ends a pause, `stasis run <step>` runs a step now, and `stasis stop` stops Stasis but leaves a running lock screen alone. `toggle-inhibit` and `trigger` from 1.7 still work.
