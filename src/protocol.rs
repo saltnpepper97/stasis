@@ -4,9 +4,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::manager::{Manager, State};
+use crate::manager::{Manager, State, Status};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Request {
     // The braces make serde refuse unknown fields here too.
@@ -21,6 +21,16 @@ pub enum Request {
         for_ms: Option<u64>,
     },
     Resume {},
+    /// Pauses, or ends a pause.
+    Toggle {},
+    /// Runs a step now.
+    Run {
+        step: String,
+    },
+    /// After the reply comes the state, and then the new state whenever it
+    /// changes, until the other side closes its half of the connection.
+    Subscribe {},
+    Stop {},
 }
 
 /// A script with an empty variable shouldn't start an endless pause.
@@ -33,6 +43,9 @@ pub struct Reply {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// What `toggle` did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<bool>,
     #[serde(flatten)]
     pub info: Option<Info>,
 }
@@ -42,6 +55,13 @@ impl Reply {
         Self {
             ok: true,
             ..Self::default()
+        }
+    }
+
+    pub fn paused(paused: bool) -> Self {
+        Self {
+            paused: Some(paused),
+            ..Self::done()
         }
     }
 
@@ -104,11 +124,11 @@ impl Info {
             let future = at.saturating_duration_since(now);
             ms((since_1970 + future).saturating_sub(past))
         };
-        let pause = manager.pause();
+        let Status { state, next, pause } = manager.status();
         Self {
             v: 1,
-            state: manager.state(),
-            next: manager.next_step().map(|(step, at)| Next {
+            state,
+            next: next.map(|(step, at)| Next {
                 step: step.as_str().into(),
                 at_ms: on_clock(at),
             }),
@@ -155,6 +175,13 @@ mod tests {
                 },
             ),
             (r#"{"cmd":"resume"}"#, Request::Resume {}),
+            (r#"{"cmd":"toggle"}"#, Request::Toggle {}),
+            (
+                r#"{"cmd":"run","step":"dim"}"#,
+                Request::Run { step: "dim".into() },
+            ),
+            (r#"{"cmd":"subscribe"}"#, Request::Subscribe {}),
+            (r#"{"cmd":"stop"}"#, Request::Stop {}),
         ] {
             assert_eq!(serde_json::from_str::<Request>(line).unwrap(), request);
             assert_eq!(serde_json::to_string(&request).unwrap(), line);
@@ -165,6 +192,7 @@ mod tests {
             r#"{"cmd":"pause","for_ms":null}"#,
             r#"{"cmd":"resume","for_ms":5}"#,
             r#"{"cmd":"info","x":5}"#,
+            r#"{"cmd":"run"}"#,
         ] {
             let read = serde_json::from_str::<Request>(mistake);
             assert!(read.is_err(), "{mistake}");
@@ -206,6 +234,7 @@ mod tests {
         );
 
         assert_eq!(line(&Reply::done()), r#"{"ok":true}"#);
+        assert_eq!(line(&Reply::paused(true)), r#"{"ok":true,"paused":true}"#);
         assert_eq!(line(&Reply::error("no")), r#"{"ok":false,"error":"no"}"#);
         assert_eq!(
             serde_json::from_str::<Reply>(r#"{"ok":true}"#).unwrap(),

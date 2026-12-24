@@ -18,7 +18,7 @@ pub use sleep::SleepRules;
 use sleep::{Preparing, Sleep};
 
 /// Something that happened. Events say what is true, never what to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// There has been no input since `last_input`.
     Idle { last_input: Instant },
@@ -44,6 +44,8 @@ pub enum Event {
     Paused { until: Option<Instant> },
     /// The user ended the pause.
     Unpaused,
+    /// The user wants a step to run now.
+    StepRequested(StepName),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +85,16 @@ pub struct Pause {
     pub until: Option<Instant>,
 }
 
+/// What other programs can see of Stasis. It changes only when something
+/// happens, never just because time passes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    pub state: State,
+    /// The step that runs next and when.
+    pub next: Option<(StepName, Instant)>,
+    pub pause: Option<Pause>,
+}
+
 #[derive(Debug)]
 pub struct Manager {
     clock: Clock,
@@ -100,6 +112,14 @@ impl Manager {
             sleep: Sleep::default(),
             sleep_rules,
             pause: None,
+        }
+    }
+
+    pub fn status(&self) -> Status {
+        Status {
+            state: self.state(),
+            next: self.next_step().map(|(name, at)| (name.clone(), at)),
+            pause: self.pause,
         }
     }
 
@@ -197,6 +217,11 @@ impl Manager {
                 self.restart(now)
             }
             Event::Unpaused => self.end_pause(now),
+            Event::StepRequested(StepName::Lock) => self.react(Event::LockRequested, now),
+            Event::StepRequested(name) => {
+                let step = self.clock.run_now(&name);
+                step.map(Action::Run).into_iter().collect()
+            }
         }
     }
 
@@ -1020,5 +1045,91 @@ mod tests {
         desk.lock_exits(false).send(Event::Active);
         assert_eq!(desk.manager.state(), State::Awake);
         assert_eq!(desk.manager.next_step(), None);
+    }
+
+    #[test]
+    fn a_step_can_run_by_hand_and_resumes_on_input() {
+        let mut desk = spec_desk();
+        desk.send(Event::Active);
+        desk.send(Event::StepRequested(ScreenOff));
+        assert_eq!(desk.done(), [(0, Run(ScreenOff))]);
+        assert_eq!(desk.input().done(), [(0, Resume(ScreenOff))]);
+    }
+
+    #[test]
+    fn a_step_run_by_hand_does_not_run_again_until_you_are_back() {
+        let mut desk = spec_desk();
+        desk.send(Event::StepRequested(dim()));
+        assert_eq!(desk.manager.next_step(), Some((&Lock, desk.at(300))));
+        desk.wait_until(300);
+        assert_eq!(desk.done(), [(0, Run(dim())), (300, Run(Lock))]);
+        desk.wait_until(310).input().lock_exits(true).done();
+        assert_eq!(desk.wait_until(550).done(), [(550, Run(dim()))]);
+    }
+
+    #[test]
+    fn locking_by_hand_is_a_real_lock() {
+        let mut desk = spec_desk();
+        desk.wait_until(100).send(Event::StepRequested(Lock));
+        assert_eq!(desk.manager.state(), State::Locked);
+        // A second one would only start another locker.
+        desk.send(Event::StepRequested(Lock));
+        assert_eq!(
+            desk.wait_until(160).done(),
+            [(100, Run(Lock)), (160, Run(ScreenOff))]
+        );
+    }
+
+    #[test]
+    fn a_step_can_run_by_hand_during_a_pause() {
+        let mut desk = spec_desk();
+        desk.send(Event::Paused { until: None });
+        desk.send(Event::StepRequested(ScreenOff));
+        assert_eq!(desk.wait_until(900).done(), [(0, Run(ScreenOff))]);
+    }
+
+    #[test]
+    fn a_step_that_does_not_exist_does_nothing() {
+        let mut desk = Desk::new(&[(Suspend, 300)]);
+        desk.send(Event::StepRequested(dim()));
+        desk.send(Event::StepRequested(Lock));
+        assert_eq!(desk.done(), []);
+        assert_eq!(desk.manager.state(), State::Counting);
+    }
+
+    // A new idle signal counts from when Stasis asked for it, not from input.
+    #[test]
+    fn a_second_idle_signal_does_not_put_off_the_lock() {
+        let mut desk = spec_desk();
+        desk.wait_until(200).send(Event::StepRequested(dim()));
+        let last_input = desk.at(200);
+        desk.wait_until(201).send(Event::Idle { last_input });
+        assert_eq!(
+            desk.wait_until(300).done(),
+            [(200, Run(dim())), (300, Run(Lock))]
+        );
+    }
+
+    #[test]
+    fn the_earliest_idle_time_counts_whichever_signal_comes_first() {
+        let mut desk = spec_desk();
+        desk.wait_until(100).send(Event::Active);
+        for second in [102, 100] {
+            let last_input = desk.at(second);
+            desk.wait_until(105).send(Event::Idle { last_input });
+        }
+        assert_eq!(desk.wait_until(340).done(), [(340, Run(dim()))]);
+    }
+
+    // The compositor may have turned it back on without Stasis noticing.
+    #[test]
+    fn a_screen_turned_off_by_hand_is_turned_off_again_at_its_time() {
+        let mut desk = Desk::new(&[(ScreenOff, 60)]);
+        desk.send(Event::StepRequested(ScreenOff));
+        assert_eq!(
+            desk.wait_until(90).done(),
+            [(0, Run(ScreenOff)), (60, Run(ScreenOff))]
+        );
+        assert_eq!(desk.input().done(), [(90, Resume(ScreenOff))]);
     }
 }

@@ -18,14 +18,25 @@ use wayland_protocols::ext::idle_notify::v1::client::{
 
 use crate::manager;
 
+/// How soon to look for input after a step that the user ran. Long enough to
+/// let go of the keys that ran it.
+const SOON: Duration = Duration::from_secs(1);
+
 pub struct IdleWatch {
+    notifier: ExtIdleNotifierV1,
+    seat: WlSeat,
     queue: EventQueue<State>,
     state: State,
     fd: AsyncFd<OwnedFd>,
 }
 
-struct State {
+/// What a request for idle signals was for.
+struct Wanted {
     after: Duration,
+    once: bool,
+}
+
+struct State {
     events: VecDeque<manager::Event>,
 }
 
@@ -42,22 +53,37 @@ impl IdleWatch {
         let seat: WlSeat = globals
             .bind(&handle, 1..=1, ())
             .map_err(|error| format!("this compositor has no seat: {error}"))?;
-        let millis = u32::try_from(after.as_millis()).unwrap_or(u32::MAX);
-        notifier.get_idle_notification(millis, &seat, &handle, ());
-
         let fd = connection.as_fd().try_clone_to_owned()?;
         // SAFETY: an `OwnedFd` stays open, and is the same descriptor, until
         // the `AsyncFd` that owns it is dropped.
         let fd = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE)? };
 
-        Ok(Self {
+        let watch = Self {
+            notifier,
+            seat,
             fd,
             queue,
             state: State {
-                after,
                 events: VecDeque::new(),
             },
-        })
+        };
+        watch.want(Wanted { after, once: false });
+        Ok(watch)
+    }
+
+    /// Also signals the next input that comes after a short break, so that a
+    /// screen the user just turned off doesn't stay off.
+    pub fn watch_soon(&self) {
+        self.want(Wanted {
+            after: SOON,
+            once: true,
+        });
+    }
+
+    fn want(&self, wanted: Wanted) {
+        let millis = u32::try_from(wanted.after.as_millis()).unwrap_or(u32::MAX);
+        self.notifier
+            .get_idle_notification(millis, &self.seat, &self.queue.handle(), wanted);
     }
 
     /// Waits for the next event. Safe to cancel: no event is lost.
@@ -83,12 +109,12 @@ impl IdleWatch {
     }
 }
 
-impl Dispatch<ExtIdleNotificationV1, ()> for State {
+impl Dispatch<ExtIdleNotificationV1, Wanted> for State {
     fn event(
         state: &mut Self,
-        _: &ExtIdleNotificationV1,
+        notification: &ExtIdleNotificationV1,
         event: Event,
-        _: &(),
+        wanted: &Wanted,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -96,10 +122,15 @@ impl Dispatch<ExtIdleNotificationV1, ()> for State {
             Event::Idled => {
                 let now = Instant::now();
                 state.events.push_back(manager::Event::Idle {
-                    last_input: now.checked_sub(state.after).unwrap_or(now),
+                    last_input: now.checked_sub(wanted.after).unwrap_or(now),
                 });
             }
-            Event::Resumed => state.events.push_back(manager::Event::Active),
+            Event::Resumed => {
+                state.events.push_back(manager::Event::Active);
+                if wanted.once {
+                    notification.destroy();
+                }
+            }
             _ => {}
         }
     }
