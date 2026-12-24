@@ -72,7 +72,10 @@ async fn listen(
                         coming = None;
                         // Steps can go on even if logind is slow to answer.
                         let _ = events.send(Event::Woke);
-                        session.delay = delay_sleep(&bus).await;
+                        // A sleep called off early leaves the old delay in place.
+                        if session.delay.is_none() {
+                            session.delay = delay_sleep(&bus).await;
+                        }
                     }
                 }
                 Some(id) = allow_sleep.recv() => {

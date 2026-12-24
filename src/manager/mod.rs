@@ -832,4 +832,14 @@ mod tests {
         desk.wait_until(300).send(SLEEP);
         assert_eq!(desk.done(), [(300, Run(Lock)), (300, ALLOW)]);
     }
+
+    #[test]
+    fn without_lock_first_an_unlock_before_sleep_is_left_alone() {
+        let mut desk = Desk::with_sleep(&[(Lock, 300)], false, true);
+        desk.wait_until(100).hint(true).send(SLEEP);
+        desk.wait_until(101)
+            .hint(false)
+            .send(Event::BeforeSleepExited);
+        assert_eq!(desk.done(), [(100, RunBeforeSleep), (101, ALLOW)]);
+    }
 }

@@ -235,4 +235,14 @@ mod tests {
 
         assert_eq!(lines(&log, 2).await, ["before", "after"]);
     }
+
+    #[tokio::test]
+    async fn a_stuck_command_before_sleep_holds_up_later_ones_only_for_a_while() {
+        let log = log("stuck-sleep");
+        let mut runner = runner(Duration::from_millis(200));
+        runner.start_before_sleep(jobs(&["sleep 5"]).remove(0));
+        runner.start(jobs(&[&format!("echo after >> {log}")]));
+
+        assert_eq!(lines(&log, 1).await, ["after"]);
+    }
 }
