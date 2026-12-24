@@ -85,6 +85,16 @@ pub struct Pause {
     pub until: Option<Instant>,
 }
 
+/// What other programs can see of Stasis. It changes only when something
+/// happens, never just because time passes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    pub state: State,
+    /// The step that runs next and when.
+    pub next: Option<(StepName, Instant)>,
+    pub pause: Option<Pause>,
+}
+
 #[derive(Debug)]
 pub struct Manager {
     clock: Clock,
@@ -102,6 +112,14 @@ impl Manager {
             sleep: Sleep::default(),
             sleep_rules,
             pause: None,
+        }
+    }
+
+    pub fn status(&self) -> Status {
+        Status {
+            state: self.state(),
+            next: self.next_step().map(|(name, at)| (name.clone(), at)),
+            pause: self.pause,
         }
     }
 

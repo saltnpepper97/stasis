@@ -9,8 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
 use crate::protocol::{Reply, Request};
 
@@ -71,8 +72,13 @@ pub fn listen(folder: &Path) -> io::Result<UnixListener> {
     UnixListener::bind(&path)
 }
 
-/// Passes on every request, until Stasis stops.
-pub async fn serve(listener: UnixListener, asked: mpsc::UnboundedSender<Asked>) {
+/// Passes on every request, until Stasis stops. `state` is a line of JSON for
+/// those who subscribe.
+pub async fn serve(
+    listener: UnixListener,
+    asked: mpsc::UnboundedSender<Asked>,
+    state: watch::Receiver<String>,
+) {
     let places = Arc::new(Semaphore::new(MOST));
     loop {
         match listener.accept().await {
@@ -81,10 +87,10 @@ pub async fn serve(listener: UnixListener, asked: mpsc::UnboundedSender<Asked>) 
                     refuse(&stream);
                     continue;
                 };
-                let asked = asked.clone();
+                let (asked, state) = (asked.clone(), state.clone());
                 tokio::spawn(async move {
                     // An error here means that the other program left.
-                    let _ = talk(stream, asked).await;
+                    let _ = talk(stream, asked, state).await;
                     drop(place);
                 });
             }
@@ -108,48 +114,92 @@ fn refuse(stream: &UnixStream) {
     }
 }
 
-/// Answers one program, line by line, until it leaves.
-async fn talk(stream: UnixStream, asked: mpsc::UnboundedSender<Asked>) -> io::Result<()> {
+/// Answers one program, line by line, until it leaves. A subscriber also gets
+/// every new state, or only the newest if it reads slowly.
+async fn talk(
+    stream: UnixStream,
+    asked: mpsc::UnboundedSender<Asked>,
+    mut state: watch::Receiver<String>,
+) -> io::Result<()> {
     let (from, mut to) = stream.into_split();
     let mut from = tokio::io::BufReader::new(from);
+    let mut line = Vec::new();
+    let mut subscribed = false;
     loop {
-        let mut line = Vec::new();
-        (&mut from)
-            .take(LONGEST)
-            .read_until(b'\n', &mut line)
-            .await?;
+        // What was read so far stays in `line` when a new state comes first.
+        let left = LONGEST - line.len() as u64;
+        let mut rest = (&mut from).take(left);
+        tokio::select! {
+            read = rest.read_until(b'\n', &mut line) => {
+                read?;
+            }
+            Ok(()) = state.changed(), if subscribed => {
+                let new = state.borrow_and_update().clone();
+                to.write_all(new.as_bytes()).await?;
+                continue;
+            }
+        }
         if line.is_empty() {
             return Ok(());
         }
-        let too_long = line.len() as u64 == LONGEST && !line.ends_with(b"\n");
-        let reply = if too_long {
-            Reply::error("the request is too long")
-        } else {
-            answer(&line, &asked).await
-        };
-        let mut reply = serde_json::to_vec(&reply)?;
-        reply.push(b'\n');
-        to.write_all(&reply).await?;
-        if too_long {
-            return Ok(());
+        if line.len() as u64 == LONGEST && !line.ends_with(b"\n") {
+            return say(&mut to, &Reply::error("the request is too long")).await;
         }
+        match serde_json::from_slice(&line) {
+            Ok(Request::Subscribe {}) => {
+                say(&mut to, &Reply::done()).await?;
+                subscribed = true;
+                state.mark_changed();
+            }
+            Ok(request) => {
+                let stop = request == Request::Stop {};
+                if stop {
+                    // Afterwards there is nobody left to say it.
+                    say(&mut to, &Reply::done()).await?;
+                }
+                let (sender, reply) = oneshot::channel();
+                let _ = asked.send((request, sender));
+                let stopping = |_| Reply::error("Stasis is stopping");
+                let reply = reply.await.unwrap_or_else(stopping);
+                if !stop {
+                    say(&mut to, &reply).await?;
+                }
+            }
+            Err(error) => say(&mut to, &Reply::error(error)).await?,
+        }
+        line.clear();
     }
 }
 
-async fn answer(line: &[u8], asked: &mpsc::UnboundedSender<Asked>) -> Reply {
-    let request = match serde_json::from_slice(line) {
-        Ok(request) => request,
-        Err(error) => return Reply::error(error),
-    };
-    let (sender, reply) = oneshot::channel();
-    let _ = asked.send((request, sender));
-    reply
-        .await
-        .unwrap_or_else(|_| Reply::error("Stasis is stopping"))
+async fn say(to: &mut OwnedWriteHalf, reply: &Reply) -> io::Result<()> {
+    let mut line = serde_json::to_vec(reply)?;
+    line.push(b'\n');
+    to.write_all(&line).await
 }
 
 /// Asks the running Stasis something, and waits for the answer.
 pub fn ask(folder: &Path, request: &Request) -> Result<Reply, String> {
+    let mut stream = connect(folder)?;
+    exchange(&mut stream, request)
+}
+
+/// Passes on the state, and every new one as a line of JSON, until `show` has
+/// had enough or Stasis stops.
+pub fn subscribe(folder: &Path, mut show: impl FnMut(&str) -> bool) -> Result<(), String> {
+    let mut stream = connect(folder)?;
+    exchange(&mut stream, &Request::Subscribe {})?;
+    // The next change may be hours away.
+    let lost = |error: io::Error| format!("lost Stasis: {error}");
+    stream.get_ref().set_read_timeout(None).map_err(lost)?;
+    for line in stream.lines() {
+        if !show(&line.map_err(lost)?) {
+            return Ok(());
+        }
+    }
+    Err("Stasis stopped".into())
+}
+
+fn connect(folder: &Path) -> Result<BufReader<BlockingStream>, String> {
     let stream = BlockingStream::connect(path_in(folder)).map_err(|error| {
         use io::ErrorKind::{ConnectionRefused, NotFound};
         match error.kind() {
@@ -157,7 +207,22 @@ pub fn ask(folder: &Path, request: &Request) -> Result<Reply, String> {
             _ => format!("couldn't reach Stasis: {error}"),
         }
     })?;
-    let reply = exchange(&stream, request).map_err(|error| {
+    Ok(BufReader::new(stream))
+}
+
+fn exchange(stream: &mut BufReader<BlockingStream>, request: &Request) -> Result<Reply, String> {
+    let mut exchange = || -> io::Result<Reply> {
+        stream.get_ref().set_read_timeout(Some(PATIENCE))?;
+        let mut line = serde_json::to_vec(request)?;
+        line.push(b'\n');
+        // Stasis may have refused and hung up already. The reason is still
+        // there to read, and without one, reading fails as well.
+        let _ = stream.get_mut().write_all(&line);
+        let mut reply = String::new();
+        stream.read_line(&mut reply)?;
+        Ok(serde_json::from_str(&reply)?)
+    };
+    let reply = exchange().map_err(|error| {
         use io::ErrorKind::{ConnectionReset, UnexpectedEof, WouldBlock};
         match error.kind() {
             WouldBlock => "Stasis didn't answer".to_owned(),
@@ -169,18 +234,6 @@ pub fn ask(folder: &Path, request: &Request) -> Result<Reply, String> {
         Some(error) => Err(error),
         None => Ok(reply),
     }
-}
-
-fn exchange(mut stream: &BlockingStream, request: &Request) -> io::Result<Reply> {
-    stream.set_read_timeout(Some(PATIENCE))?;
-    let mut line = serde_json::to_vec(request)?;
-    line.push(b'\n');
-    // Stasis may have refused and hung up already. The reason is still there to
-    // read, and without one, reading fails as well.
-    let _ = stream.write_all(&line);
-    let mut reply = String::new();
-    BufReader::new(stream).read_line(&mut reply)?;
-    Ok(serde_json::from_str(&reply)?)
 }
 
 /// Where the socket lives.
@@ -219,10 +272,11 @@ mod tests {
     }
 
     /// Opens a socket that answers `info` with an error and the rest with ok.
-    fn serve(folder: &Folder) {
+    fn serve(folder: &Folder) -> watch::Sender<String> {
         std::fs::create_dir(&folder.0).unwrap();
         let (sender, mut asked) = mpsc::unbounded_channel::<Asked>();
-        tokio::spawn(super::serve(listen(&folder.0).unwrap(), sender));
+        let (states, state) = watch::channel("first\n".to_owned());
+        tokio::spawn(super::serve(listen(&folder.0).unwrap(), sender, state));
         tokio::spawn(async move {
             while let Some((request, reply)) = asked.recv().await {
                 let _ = reply.send(match request {
@@ -231,6 +285,7 @@ mod tests {
                 });
             }
         });
+        states
     }
 
     async fn say(folder: &Folder, text: &[u8], replies: usize) -> Vec<String> {
@@ -250,7 +305,7 @@ mod tests {
     #[tokio::test]
     async fn every_line_gets_one_line_back() {
         let folder = Folder::new("lines");
-        serve(&folder);
+        let _states = serve(&folder);
         let text = b"{\"cmd\":\"resume\"}\n{\"cmd\":\"dance\"}\nnot json\n{\"cmd\":\"info\"}\n";
         let replies = say(&folder, text, 4).await;
         assert_eq!(replies[0], r#"{"ok":true}"#);
@@ -262,7 +317,7 @@ mod tests {
     #[tokio::test]
     async fn an_endless_line_is_refused() {
         let folder = Folder::new("endless");
-        serve(&folder);
+        let _states = serve(&folder);
         let replies = say(&folder, &[b'x'; LONGEST as usize], 1).await;
         assert!(replies[0].contains("too long"));
     }
@@ -314,7 +369,7 @@ mod tests {
     #[tokio::test]
     async fn a_program_that_leaks_connections_runs_into_a_limit() {
         let folder = Folder::new("leak");
-        serve(&folder);
+        let _states = serve(&folder);
         let mut leaked = Vec::new();
         for _ in 0..200 {
             leaked.push(UnixStream::connect(path_in(&folder.0)).await.unwrap());
@@ -336,7 +391,44 @@ mod tests {
             .write_all(b"{\"ok\":false,\"error\":\"full\"}\n")
             .unwrap();
         drop(theirs);
-        let reply = exchange(&ours, &Request::Info {}).unwrap();
-        assert_eq!(reply, Reply::error("full"));
+        let refused = exchange(&mut BufReader::new(ours), &Request::Info {});
+        assert_eq!(refused, Err("full".into()));
+    }
+
+    #[tokio::test]
+    async fn a_subscriber_gets_the_state_and_every_change() {
+        let folder = Folder::new("subscribe");
+        let states = serve(&folder);
+        let stream = UnixStream::connect(path_in(&folder.0)).await.unwrap();
+        let (from, mut to) = stream.into_split();
+        let mut lines = tokio::io::BufReader::new(from).lines();
+        let mut next = async || {
+            let line = tokio::time::timeout(PATIENCE, lines.next_line()).await;
+            line.unwrap().unwrap().unwrap()
+        };
+
+        to.write_all(b"{\"cmd\":\"subscribe\"}\n").await.unwrap();
+        assert_eq!(next().await, r#"{"ok":true}"#);
+        assert_eq!(next().await, "first");
+
+        // A change in the middle of a request doesn't lose its first half.
+        to.write_all(b"{\"cmd\":\"re").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        states.send("second\n".into()).unwrap();
+        assert_eq!(next().await, "second");
+        to.write_all(b"sume\"}\n").await.unwrap();
+        assert_eq!(next().await, r#"{"ok":true}"#);
+    }
+
+    #[tokio::test]
+    async fn only_a_subscriber_hears_about_changes() {
+        let folder = Folder::new("quiet");
+        let states = serve(&folder);
+        let stream = UnixStream::connect(path_in(&folder.0)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        states.send("second\n".into()).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let read = stream.try_read(&mut [0; 10]);
+        assert_eq!(read.unwrap_err().kind(), io::ErrorKind::WouldBlock);
     }
 }

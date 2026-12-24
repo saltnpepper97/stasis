@@ -14,7 +14,7 @@ use crate::sources::logind;
 use crate::sources::wayland::IdleWatch;
 use crate::step::{Step, StepName};
 use tokio::net::UnixListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// Long enough not to fire between keystrokes.
 const IDLE_SIGNAL: Duration = Duration::from_secs(5);
@@ -90,8 +90,10 @@ async fn run(
     let (allow_sleep, sleep_allowed) = mpsc::unbounded_channel();
     tokio::spawn(logind::watch(sender, sleep_allowed));
     let (asked, mut requests) = mpsc::unbounded_channel();
+    let mut shown = manager.status();
+    let (states, state) = watch::channel(state_line(&manager));
     if let Some(listener) = listener {
-        tokio::spawn(socket::serve(listener, asked));
+        tokio::spawn(socket::serve(listener, asked, state));
     }
     let mut runner = Runner::default();
     loop {
@@ -101,6 +103,10 @@ async fn run(
             succeeded = runner.lock.exited() => Some(Event::LockCommandExited { succeeded }),
             _ = runner.before_sleep.exited() => Some(Event::BeforeSleepExited),
             Some((request, reply)) = requests.recv() => {
+                if request == (Request::Stop {}) {
+                    eprintln!("stasis: stopped by a command");
+                    return Ok(());
+                }
                 let (event, answer) = answer(request, &manager, Instant::now());
                 // An error means that the other program left.
                 let _ = reply.send(answer);
@@ -109,13 +115,32 @@ async fn run(
             }
             () = until(manager.next_wake()) => None,
         };
+        // The clock that counts stops during sleep, so all times shown before
+        // are too early now.
+        let woke = event == Some(Event::Woke);
+        if let Some(Event::StepRequested(_)) = event {
+            idle.watch_soon();
+        }
         let now = Instant::now();
         let actions = match event {
             Some(event) => manager.handle(event, now),
             None => manager.wake(now),
         };
         carry_out(config, &mut runner, &allow_sleep, actions);
+        let status = manager.status();
+        if status != shown || woke {
+            shown = status;
+            states.send_replace(state_line(&manager));
+        }
     }
+}
+
+/// The state as subscribers get it.
+fn state_line(manager: &Manager) -> String {
+    let info = Info::new(manager, Instant::now(), SystemTime::now());
+    // Plain numbers and text always fit into JSON.
+    let line = serde_json::to_string(&info).unwrap_or_default();
+    line + "\n"
 }
 
 /// What a request changes, if anything, and what to say.
@@ -132,6 +157,19 @@ fn answer(request: Request, manager: &Manager, now: Instant) -> (Option<Event>, 
             None => (None, Reply::error("for_ms is too long")),
         },
         Request::Resume {} => (Some(Event::Unpaused), Reply::done()),
+        Request::Toggle {} if manager.pause().is_some() => {
+            (Some(Event::Unpaused), Reply::paused(false))
+        }
+        Request::Toggle {} => (Some(Event::Paused { until: None }), Reply::paused(true)),
+        Request::Run { step } => match manager.steps().iter().find(|s| s.name.as_str() == step) {
+            Some(step) => (Some(Event::StepRequested(step.name.clone())), Reply::done()),
+            None => (
+                None,
+                Reply::error(format!("there is no step \"{step}\" in your config")),
+            ),
+        },
+        // The socket and the main loop take care of these.
+        Request::Subscribe {} | Request::Stop {} => (None, Reply::done()),
     }
 }
 
@@ -245,7 +283,11 @@ mod tests {
             lock_first: true,
             before: false,
         };
-        let manager = Manager::new(Vec::new(), rules);
+        let lock = Step {
+            name: StepName::Lock,
+            at: Duration::from_secs(300),
+        };
+        let mut manager = Manager::new(vec![lock], rules);
         let now = Instant::now();
         let pause = |for_ms| answer(Request::Pause { for_ms }, &manager, now);
 
@@ -265,5 +307,19 @@ mod tests {
             (Some(Event::Unpaused), Reply::done())
         );
         assert!(answer(Request::Info {}, &manager, now).1.info.is_some());
+
+        let run = |step: &str| answer(Request::Run { step: step.into() }, &manager, now);
+        let requested = Event::StepRequested(StepName::Lock);
+        assert_eq!(run("lock"), (Some(requested), Reply::done()));
+        let (event, reply) = run("dim");
+        assert_eq!((event, reply.ok), (None, false));
+
+        let (event, reply) = answer(Request::Toggle {}, &manager, now);
+        assert_eq!(reply, Reply::paused(true));
+        manager.handle(event.unwrap(), now);
+        assert_eq!(
+            answer(Request::Toggle {}, &manager, now),
+            (Some(Event::Unpaused), Reply::paused(false))
+        );
     }
 }

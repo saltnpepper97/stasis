@@ -15,6 +15,13 @@ When a decision changes, add a new entry and mark the old one "Replaced by" with
 
 -->
 
+## 2026-12-24: A step that already ran is skipped until you are back
+
+- **Why:** `stasis run dim` followed by the countdown would dim twice. `brightnessctl -s` would then save the dimmed brightness as the usual one. The spec says the same: steps that already ran don't run again until you come back
+- **Also:** `stasis run lock` is a real lock. After `stasis run`, Stasis looks for input after 1 second instead of 5, so a screen turned off by hand comes back
+- **Cost:** `stasis run screen-off` while you keep moving the mouse without a 1-second break leaves the screen off until there is one
+- **Decided by:** agent, except that `stasis run lock` is a real lock, which the owner agreed to
+
 ## 2026-12-24: A pause stops the countdown and nothing else
 
 - **Why:** a forgotten pause shouldn't leave a sleeping laptop unlocked. Going to sleep and `loginctl lock-session` still lock the screen

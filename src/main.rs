@@ -12,6 +12,7 @@ fn main() -> ExitCode {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let result = match cli::parse(&args) {
         Ok(Command::Start) => daemon::start().map_err(|error| error.to_string()),
+        Ok(Command::Watch) => cli::watch(),
         Ok(command) => cli::ask(&command).map(|text| {
             // Nobody has to read it to the end, as with `stasis info | head -1`.
             let _ = writeln!(std::io::stdout(), "{text}");

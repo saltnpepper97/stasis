@@ -1,5 +1,6 @@
 //! The commands that talk to a running Stasis.
 
+use std::io::Write;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::manager::State;
@@ -11,7 +12,13 @@ Usage:
   stasis                  Start Stasis
   stasis info [--json]    Show what Stasis is doing
   stasis pause [for 30m]  Run no steps for a while, or until you resume
-  stasis resume           End a pause";
+  stasis resume           End a pause
+  stasis toggle           Pause, or end a pause
+  stasis run <step>       Run a step now, such as lock or dim
+  stasis watch            Print a line of JSON on every change
+  stasis stop             Stop Stasis";
+
+const PAUSED: &str = "Paused until you run: stasis resume";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -20,6 +27,10 @@ pub enum Command {
     Info { json: bool },
     Pause { time: Option<Duration> },
     Resume,
+    Toggle,
+    Run { step: String },
+    Watch,
+    Stop,
 }
 
 pub fn parse(args: &[&str]) -> Result<Command, String> {
@@ -36,6 +47,13 @@ pub fn parse(args: &[&str]) -> Result<Command, String> {
             )),
         },
         ["resume"] => Ok(Command::Resume),
+        // The second names are from 1.7, for keys that are already set up.
+        ["toggle" | "toggle-inhibit"] => Ok(Command::Toggle),
+        ["run" | "trigger", step] => Ok(Command::Run {
+            step: (*step).into(),
+        }),
+        ["watch"] => Ok(Command::Watch),
+        ["stop"] => Ok(Command::Stop),
         _ => Err(format!("unknown command \"{}\"\n\n{HELP}", args.join(" "))),
     }
 }
@@ -68,7 +86,19 @@ fn request(command: &Command) -> Option<Request> {
             for_ms: time.map(ms),
         }),
         Command::Resume => Some(Request::Resume {}),
+        Command::Toggle => Some(Request::Toggle {}),
+        Command::Run { step } => Some(Request::Run { step: step.clone() }),
+        Command::Watch => Some(Request::Subscribe {}),
+        Command::Stop => Some(Request::Stop {}),
     }
+}
+
+/// Prints the state of the running Stasis, and every new one.
+pub fn watch() -> Result<(), String> {
+    socket::subscribe(&socket::folder()?, |line| {
+        // An error means that nobody reads this any more.
+        writeln!(std::io::stdout(), "{line}").is_ok()
+    })
 }
 
 /// Asks the running Stasis, and returns what to print.
@@ -88,7 +118,10 @@ pub fn ask(command: &Command) -> Result<String, String> {
             }
         }
         Command::Pause { time: Some(time) } => format!("Paused for {}", show_time(ms(*time))),
-        Command::Pause { time: None } => "Paused until you run: stasis resume".into(),
+        Command::Pause { time: None } => PAUSED.into(),
+        Command::Toggle if reply.paused == Some(true) => PAUSED.into(),
+        Command::Run { step } => format!("Running {step}"),
+        Command::Stop => "Stopped".into(),
         _ => "Not paused".into(),
     })
 }
@@ -101,7 +134,7 @@ fn describe(info: &Info, now_ms: u64) -> String {
         .map(|next| format!("{} in {}", next.step, left(next.at_ms)));
     let pause = match info.paused_until_ms {
         Some(until) => format!("Paused for another {}", left(until)),
-        None => "Paused until you run: stasis resume".into(),
+        None => PAUSED.into(),
     };
     let mut lines = vec![match (info.state, next) {
         (State::Awake, _) => "Awake: you're using the computer".into(),
@@ -158,6 +191,16 @@ mod tests {
             (&["pause", "for", "30m"], pause(1800)),
             (&["pause", "for", "1h30m"], pause(5400)),
             (&["resume"], Command::Resume),
+            (&["toggle-inhibit"], Command::Toggle),
+            (&["run", "dim"], Command::Run { step: "dim".into() }),
+            (
+                &["trigger", "lock"],
+                Command::Run {
+                    step: "lock".into(),
+                },
+            ),
+            (&["watch"], Command::Watch),
+            (&["stop"], Command::Stop),
         ] {
             assert_eq!(parse(args), Ok(command));
         }
