@@ -12,6 +12,7 @@ publish = false
 futures-core = { version = "0.3.34", default-features = false }
 # Local until Kugi is published.
 kugi = { path = "../kugi", features = ["serde"] }
+rustix = { version = "1", features = ["process", "fs"] }
 serde = { version = "1.0.230", features = ["derive"] }
 # Speaks JSON on the socket.
 serde_json = "1.0.157"

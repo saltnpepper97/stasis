@@ -2,6 +2,7 @@
 
 pub mod apps;
 pub mod bus;
+pub(crate) mod games;
 pub mod idle;
 pub mod inhibitors;
 pub mod logind;

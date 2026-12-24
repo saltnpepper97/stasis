@@ -24,7 +24,7 @@ If a section is blank, ask. Don't invent a look. Delete sections that don't appl
 - **Titles of notifications**, picked by an agent: "The pause is over", "Not reloaded, so nothing changed", "Your config can't be used, so Stasis uses the last one that worked", "… so Stasis only locks the screen", "Your config can't be used and there is no locker, so the screen won't lock", "The screen won't lock, as there is no locker".
 - **How long they show**, picked by an agent: a config mistake until you close it or a reload works, the end of a pause for 5 seconds.
 - **What `stasis blame` says**, picked by an agent: "Staying awake because of:" and a line such as "Blender (Rendering), for 5m, suspend only".
-- **Games**, picked by an agent: "Extra games" for games you added, the app id for a Steam window. Without a window list, "games and the apps in your config don't keep the computer awake".
+- **Games**, picked by an agent: "Extra games" for games you added, "umu" when only the runner is known and the app id until a Steam game has a name. Without a window list, "games and the apps in your config don't keep the computer awake".
 
 ## Feel (open)
 
