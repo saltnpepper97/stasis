@@ -69,7 +69,10 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
     daemon.watch_screens();
     let actions = daemon.manager.handle(Event::Started, Instant::now());
     daemon.carry_out(actions);
-    daemon.watches.follow(daemon.config.settings(&daemon.mode));
+    daemon.watches.follow(
+        daemon.config.settings(&daemon.mode),
+        daemon.manager.shortest_wait(),
+    );
     if let Some(problem) = problem {
         daemon.show_mistake(problem.title, &problem.error);
         daemon.config_error = problem.not_in_use.then_some(problem.error);
@@ -315,9 +318,7 @@ impl Daemon {
                     }
                     Some(Event::Lid(reading.closed))
                 }
-                source = self.watches.changed() => {
-                    Some(self.watches.held(source, self.settings()))
-                }
+                event = self.watches.changed(self.config.settings(&self.mode)) => Some(event),
                 succeeded = self.runner.lock.exited() => {
                     Some(Event::LockCommandExited { succeeded })
                 }
@@ -473,7 +474,7 @@ impl Daemon {
         self.mode = mode;
         self.watch_screens();
         let settings = self.config.settings(&self.mode);
-        self.watches.follow(settings);
+        self.watches.follow(settings, self.manager.shortest_wait());
         for held in self.watches.all(settings) {
             let actions = self.manager.handle(held, Instant::now());
             self.carry_out(actions);

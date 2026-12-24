@@ -49,6 +49,8 @@ keep-awake {
   // Apps that play something do, too. Browsers ask by themselves for a video, so
   // they only count here while they use the microphone, as in a call.
   media true
+  // Using a controller counts as input. Remove the "!" to ignore it.
+  ! gamepad false
 }
 
 // These only hold off suspend, for work that shouldn't be cut short.

@@ -2,6 +2,7 @@
 //! it, and works out what that holds off.
 
 use std::future::pending;
+use std::time::Duration;
 
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
@@ -10,37 +11,58 @@ use crate::config::Settings;
 use crate::manager::{Blocks, Event, Holder, Source};
 use crate::pattern;
 use crate::sources::media::{self, Sound, Stream};
-use crate::sources::windows;
+use crate::sources::{gamepad, windows};
 
 #[derive(Default)]
 pub struct Watches {
     /// The apps with a window open.
     windows: Watch<Vec<String>>,
     media: Watch<Vec<Stream>>,
+    gamepad: Watch<Option<gamepad::Input>>,
+    delay: tokio::sync::watch::Sender<Duration>,
 }
 
 impl Watches {
     /// Starts and stops to listen, so that only what the settings need can wake
     /// Stasis up.
-    pub fn follow(&mut self, settings: &Settings) {
+    pub fn follow(&mut self, settings: &Settings, shortest: Option<Duration>) {
         let (keep_awake, no_suspend) = (&settings.keep_awake, &settings.no_suspend);
         let apps = !keep_awake.apps.is_empty() || !no_suspend.apps.is_empty();
         self.windows.follow(apps, windows::watch);
         let media = keep_awake.media || !no_suspend.media.is_empty();
         self.media.follow(media, media::watch);
+        // Read queued input well before even the earliest warning.
+        let rest = gamepad::MAX_REST;
+        self.delay
+            .send_replace(shortest.map_or(rest, |wait| rest.min(wait / 2)));
+        self.gamepad.follow(keep_awake.gamepad, |news| {
+            gamepad::watch(news, self.delay.subscribe())
+        });
     }
 
-    /// Waits for news, and says what about.
-    pub async fn changed(&mut self) -> Source {
+    pub async fn changed(&mut self, settings: &Settings) -> Event {
         tokio::select! {
-            () = self.windows.changed() => Source::Window,
-            () = self.media.changed() => Source::Media,
+            () = self.windows.changed() => self.held(Source::Window, settings),
+            () = self.media.changed() => self.held(Source::Media, settings),
+            () = self.gamepad.changed() => self.input().unwrap(),
         }
     }
 
-    /// Everything that these sources hold off with some settings.
-    pub fn all(&self, settings: &Settings) -> [Event; 2] {
-        [Source::Window, Source::Media].map(|source| self.held(source, settings))
+    fn input(&self) -> Option<Event> {
+        self.gamepad.now.map(|input| Event::Used {
+            at: input.at,
+            until: input.until,
+        })
+    }
+
+    /// A held control still counts after changing profiles.
+    pub fn all(&self, settings: &Settings) -> Vec<Event> {
+        let mut events = vec![
+            self.held(Source::Window, settings),
+            self.held(Source::Media, settings),
+        ];
+        events.extend(self.input());
+        events
     }
 
     /// What one source holds off.
@@ -192,6 +214,35 @@ mod tests {
         assert_eq!(names(&settings(|_| {})), ["mpv"]);
         let remote = settings(|settings| settings.ignore.remote_media = false);
         assert_eq!(names(&remote), ["mpv", "AirPlay"]);
+    }
+
+    #[tokio::test]
+    async fn a_gamepad_reports_input_and_forgets_it_when_switched_off() {
+        let mut watches = Watches::default();
+        let at = std::time::Instant::now();
+        let until = Some(at + Duration::from_secs(120));
+        watches.gamepad.follow(true, |news| async move {
+            news.send(Some(gamepad::Input { at, until })).unwrap();
+            pending().await
+        });
+        let on = settings(|s| s.keep_awake.media = false);
+        let wait = Duration::from_secs(1);
+        watches.follow(&on, Some(wait));
+        assert_eq!(*watches.delay.borrow(), wait / 2);
+        let input = Event::Used { at, until };
+        let heard = tokio::time::timeout(wait, watches.changed(&on))
+            .await
+            .unwrap();
+        assert_eq!(heard, input);
+        assert!(watches.all(&on).contains(&input));
+
+        let off = settings(|s| {
+            s.keep_awake.media = false;
+            s.keep_awake.gamepad = false;
+        });
+        watches.follow(&off, None);
+        assert!(!watches.all(&off).contains(&input));
+        assert!(watches.gamepad.task.is_none());
     }
 
     #[test]

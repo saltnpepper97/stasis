@@ -2263,3 +2263,35 @@ fn a_first_config_next_to_rune_says_where_to_find_it_once() {
     stasis.daemon.wait().unwrap();
     assert!(notifications.is_quiet());
 }
+
+#[test]
+fn switching_gamepads_on_and_off_keeps_listening_for_input() {
+    let folder = Folder::new("pad");
+    let _bus = Bus::start(&folder.0.join("bus"));
+    let stasis = Stasis::start_in(
+        folder,
+        r#"
+keep-awake { gamepad true, media false }
+profile "off" { keep-awake { gamepad false } }
+step "dim" { at 500ms, run "echo dim >> $LOG", resume "echo back >> $LOG" }
+suspend { at 1h, run "true" }
+"#,
+    );
+    // Even without a controller, the directory watch starts and stops.
+    let listening = || {
+        let fds = format!("/proc/{}/fd", stasis.daemon.id());
+        std::fs::read_dir(fds).unwrap().flatten().any(|fd| {
+            std::fs::read_link(fd.path())
+                .is_ok_and(|target| target == std::path::Path::new("anon_inode:inotify"))
+        })
+    };
+    wait_for("the gamepad watch", listening);
+    stasis.tell(&["profile", "off"]);
+    wait_for("the gamepad watch to stop", || !listening());
+    stasis.wait_for_log(&["dim"]);
+    stasis.tell(&["profile", "none"]);
+    wait_for("the gamepad watch again", listening);
+    stasis.wait_for_log(&["dim", "back", "dim"]);
+    stasis.compositor.input();
+    stasis.wait_for_log(&["dim", "back", "dim", "back"]);
+}

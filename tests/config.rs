@@ -763,3 +763,16 @@ fn copies_from_before_lid_settings_still_load() {
     .unwrap();
     assert_eq!(settings.lid, config::Lid::default());
 }
+
+#[test]
+fn a_gamepad_counts_unless_switched_off() {
+    let text = r#"
+on-battery { keep-awake { gamepad false } }
+profile "play" { keep-awake { gamepad true } }
+"#;
+    let config = load("gamepad", text).unwrap();
+    let counts = |mode: &Mode| config.settings(mode).keep_awake.gamepad;
+    assert!(counts(&Mode::default()));
+    assert!(!counts(&on_battery(None)));
+    assert!(counts(&on_battery(Some("play"))));
+}

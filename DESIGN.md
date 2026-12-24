@@ -31,6 +31,7 @@ If a section is blank, ask. Don't invent a look. Delete sections that don't appl
 - **What Stasis says about screen power**, picked by an agent: "screen-off needs run and resume on this compositor" when the compositor can't do it.
 - **When logind is gone**, picked by an agent: "logind: not available, so Stasis can't lock before sleep". The compositor may still report locks.
 - **Clock times**, picked by an agent: "Paused until 7:05", keeping the time as typed. Mistakes show "Write it like 7:05 or 17:00". If `date` fails, say so.
+- **Gamepad messages**, picked by an agent: "gamepad: no permission to read some controllers in /dev/input" and "gamepad: couldn't listen for controllers: …".
 
 ## Feel (open)
 

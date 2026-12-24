@@ -178,6 +178,9 @@ pub struct KeepAwake {
     /// Whether an app that plays something does so.
     #[serde(default = "yes")]
     pub media: bool,
+    /// Whether using a controller counts as input.
+    #[serde(default = "yes")]
+    pub gamepad: bool,
 }
 
 /// What older copies mean without a setting.
@@ -191,6 +194,7 @@ impl Default for KeepAwake {
             inhibitors: true,
             apps: Vec::new(),
             media: true,
+            gamepad: true,
         }
     }
 }
@@ -358,6 +362,7 @@ struct KeepAwakeBlock {
     #[serde(deserialize_with = "patterns")]
     apps: Option<Vec<String>>,
     media: Option<bool>,
+    gamepad: Option<bool>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -648,6 +653,7 @@ impl Draft {
         old.inhibitors = later_on.inhibitors.or(old.inhibitors);
         old.apps = later_on.apps.or(old.apps.take());
         old.media = later_on.media.or(old.media);
+        old.gamepad = later_on.gamepad.or(old.gamepad);
         let (old, later_on) = (&mut self.no_suspend, later.no_suspend);
         old.apps = later_on.apps.or(old.apps.take());
         old.media = later_on.media.or(old.media.take());
@@ -684,6 +690,7 @@ impl Draft {
                 inhibitors: self.keep_awake.inhibitors.unwrap_or(true),
                 apps: self.keep_awake.apps.unwrap_or_default(),
                 media: self.keep_awake.media.unwrap_or(true),
+                gamepad: self.keep_awake.gamepad.unwrap_or(true),
             },
             no_suspend: NoSuspend {
                 apps: self.no_suspend.apps.unwrap_or_default(),
