@@ -163,7 +163,8 @@ pub fn load(path: &str) -> Result<Config, kugi::LoadError> {
 /// The config that Stasis uses, if there is one.
 pub fn find() -> Result<String, String> {
     let path = path()?;
-    if !path.exists() {
+    // Any other problem, such as a folder that can't be read, shows on loading.
+    if matches!(path.try_exists(), Ok(false)) {
         return Err(format!(
             "there is no config at {}. Copy examples/stasis.kugi there to start",
             path.display()

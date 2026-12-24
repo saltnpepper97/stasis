@@ -151,3 +151,22 @@ fn names_of_built_in_steps_are_reserved() {
         assert_eq!(config.steps[0].name, StepName::Custom(name.into()));
     }
 }
+
+#[test]
+fn check_reads_the_file_it_is_given() {
+    let check = |name: &str, text: &str| {
+        let _ = load(name, text);
+        let path = format!("{}/{name}.kugi", env!("CARGO_TARGET_TMPDIR"));
+        stasis::cli::check(Some(&path))
+    };
+    let good = check("check-good", "suspend { at 7m }").unwrap();
+    assert!(good.contains("No mistakes found"), "{good}");
+    assert!(good.contains("Steps: suspend at 7m"), "{good}");
+
+    let odd = check("check-odd", "! suspend { at 5m, at 6m }").unwrap();
+    assert!(odd.contains("defined twice"), "{odd}");
+    assert!(!odd.contains("No mistakes"), "{odd}");
+
+    let bad = check("check-bad", "lok { at 5m }").unwrap_err();
+    assert!(bad.contains("lok"), "{bad}");
+}
