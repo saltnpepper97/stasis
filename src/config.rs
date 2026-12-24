@@ -6,6 +6,7 @@ use std::time::Duration;
 use kugi::{Code, Data, Item, Label, Span, Style, Table};
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
 
+pub use crate::log::Level;
 use crate::step::StepName;
 use crate::text::show_steps;
 
@@ -42,9 +43,12 @@ impl Config {
                 before: None,
                 after: None,
             },
+            lid: Lid::default(),
             keep_awake: KeepAwake::default(),
             no_suspend: NoSuspend::default(),
             ignore: Ignore::default(),
+            run_on: RunOn::default(),
+            log: Level::default(),
             notifications: Notifications::default(),
         };
         Self {
@@ -128,6 +132,12 @@ pub struct Settings {
     pub ignore: Ignore,
     #[serde(default)]
     pub notifications: Notifications,
+    #[serde(default)]
+    pub log: Level,
+    #[serde(default)]
+    pub run_on: RunOn,
+    #[serde(default)]
+    pub lid: Lid,
 }
 
 impl Settings {
@@ -215,6 +225,31 @@ impl Default for Ignore {
     }
 }
 
+/// Commands for startup and changes of power source.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunOn {
+    pub start: Option<String>,
+    pub ac: Option<String>,
+    pub battery: Option<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lid {
+    pub on_close: Option<String>,
+    pub on_open: Option<String>,
+    pub when_closed: WhenClosed,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WhenClosed {
+    #[default]
+    Pause,
+    Run,
+}
+
 /// What to do around any sleep, whoever started it.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -229,7 +264,7 @@ pub struct Sleep {
 pub struct StepConfig {
     pub name: StepName,
     pub at: Duration,
-    /// Only `suspend` can go without, and then logind suspends the computer.
+    /// `screen-off` and `suspend` can run without a command.
     pub run: Option<String>,
     pub resume: Option<String>,
     /// Whether it runs by itself.
@@ -256,10 +291,14 @@ struct Layer {
     suspend: Option<Block>,
     step: Vec<(String, Block)>,
     sleep: SleepBlock,
+    run_on: RunOn,
+    lid: LidBlock,
     keep_awake: KeepAwakeBlock,
     no_suspend: NoSuspendBlock,
     ignore: IgnoreBlock,
     notifications: NotificationsBlock,
+    #[serde(deserialize_with = "level")]
+    log: Option<Level>,
     /// Only in the file itself, as is `profile`.
     on_battery: Option<Box<Layer>>,
     profile: Vec<(String, Layer)>,
@@ -285,6 +324,23 @@ struct WarnBlock {
     before: Option<Duration>,
     message: Option<String>,
     icon: Option<String>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields, default)]
+struct LidBlock {
+    on_close: Option<String>,
+    on_open: Option<String>,
+    #[serde(deserialize_with = "when_closed")]
+    when_closed: Option<WhenClosed>,
+}
+
+fn when_closed<'de, D: Deserializer<'de>>(value: D) -> Result<Option<WhenClosed>, D::Error> {
+    match String::deserialize(value).as_deref() {
+        Ok("pause") => Ok(Some(WhenClosed::Pause)),
+        Ok("run") => Ok(Some(WhenClosed::Run)),
+        _ => Err(D::Error::custom(r#"when-closed must be "pause" or "run""#)),
+    }
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -375,7 +431,13 @@ impl Written {
                 .with_hint(format!("add something like {key} {example}"))
         };
         let at = block.at.ok_or_else(|| missing("at", "5m"))?;
-        if block.run.is_none() && name != StepName::Suspend {
+        let works_alone = match name {
+            // With only resume, it isn't clear who turns the screen off.
+            StepName::ScreenOff => block.resume.is_none(),
+            StepName::Suspend => true,
+            _ => false,
+        };
+        if block.run.is_none() && !works_alone {
             return Err(missing("run", "\"a command\""));
         }
         let warn = match block.warn {
@@ -435,6 +497,14 @@ fn some_time<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Duration>, D:
         return Err(D::Error::custom("the time must be more than zero"));
     }
     Ok(Some(time))
+}
+
+/// Kugi reads an enum without quotes, but log takes text.
+fn level<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Level>, D::Error> {
+    use serde::de::IntoDeserializer;
+
+    let text = String::deserialize(value)?;
+    Level::deserialize(text.into_deserializer()).map(Some)
 }
 
 /// Reads patterns for names.
@@ -535,19 +605,25 @@ fn refuse(table: &Table, key: &str, message: &str) -> Result<(), kugi::Error> {
 struct Draft {
     steps: Vec<Written>,
     sleep: SleepBlock,
+    run_on: RunOn,
+    lid: LidBlock,
     keep_awake: KeepAwakeBlock,
     no_suspend: NoSuspendBlock,
     ignore: IgnoreBlock,
     notifications: NotificationsBlock,
+    log: Option<Level>,
 }
 
 impl Draft {
     fn read(layer: Layer, table: &Table) -> Result<Self, kugi::Error> {
         Ok(Self {
             sleep: layer.sleep.clone(),
+            lid: layer.lid.clone(),
             keep_awake: layer.keep_awake.clone(),
             no_suspend: layer.no_suspend.clone(),
             ignore: layer.ignore.clone(),
+            log: layer.log,
+            run_on: layer.run_on.clone(),
             notifications: layer.notifications.clone(),
             steps: written(layer, table)?,
         })
@@ -555,6 +631,15 @@ impl Draft {
 
     /// Changes what a later layer mentions.
     fn change(&mut self, later: Draft) {
+        self.log = later.log.or(self.log);
+        let run = &mut self.run_on;
+        run.start = later.run_on.start.or(run.start.take());
+        run.ac = later.run_on.ac.or(run.ac.take());
+        run.battery = later.run_on.battery.or(run.battery.take());
+        let lid = &mut self.lid;
+        lid.on_close = later.lid.on_close.or(lid.on_close.take());
+        lid.on_open = later.lid.on_open.or(lid.on_open.take());
+        lid.when_closed = later.lid.when_closed.or(lid.when_closed);
         let sleep = &mut self.sleep;
         sleep.lock_first = later.sleep.lock_first.or(sleep.lock_first);
         sleep.before = later.sleep.before.or(sleep.before.take());
@@ -590,6 +675,11 @@ impl Draft {
                 before: self.sleep.before,
                 after: self.sleep.after,
             },
+            lid: Lid {
+                on_close: self.lid.on_close,
+                on_open: self.lid.on_open,
+                when_closed: self.lid.when_closed.unwrap_or_default(),
+            },
             keep_awake: KeepAwake {
                 inhibitors: self.keep_awake.inhibitors.unwrap_or(true),
                 apps: self.keep_awake.apps.unwrap_or_default(),
@@ -603,6 +693,8 @@ impl Draft {
                 media: self.ignore.media.unwrap_or_default(),
                 remote_media: self.ignore.remote_media.unwrap_or(true),
             },
+            log: self.log.unwrap_or_default(),
+            run_on: self.run_on,
             notifications: Notifications {
                 resume: self.notifications.resume.unwrap_or(usual.resume),
                 icon: self.notifications.icon.unwrap_or(usual.icon),

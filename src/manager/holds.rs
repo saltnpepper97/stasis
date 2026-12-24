@@ -18,6 +18,7 @@ pub enum Source {
     Window,
     /// It plays something, or uses the microphone.
     Media,
+    Lid,
 }
 
 impl Source {

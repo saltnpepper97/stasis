@@ -7,6 +7,22 @@
 // A "!" switches off what comes after it. Remove it to switch that part on.
 
 
+// How much Stasis says, from least to most: error, warn, info or debug
+! log "info"
+
+
+// At startup and when the power source changes
+//
+// start runs once, even without UPower. When UPower first answers, ac or
+// battery runs too. Reloading the config runs none of these.
+
+! run-on {
+  start "echo Started"
+  ac "echo Plugged in"
+  battery "echo On battery"
+}
+
+
 // Notifications from Stasis itself
 
 notifications {
@@ -50,6 +66,17 @@ ignore {
 }
 
 
+// Closing the lid pauses the countdown by default, even without this block.
+// Use "run" to start a fresh countdown instead. Opening cancels it.
+// A lid already closed at startup does nothing. logind still decides about sleep.
+
+! lid {
+  on-close "echo closed"
+  on-open "echo open"
+  when-closed "pause"
+}
+
+
 // Around sleep, also when you close the lid or suspend by hand
 
 sleep {
@@ -83,15 +110,12 @@ lock {
   warn { before 10s, message "Locking in 10 seconds" }
 }
 
-// The commands depend on your compositor. These are for niri. For others, change
-// both lines, with on or enable in resume:
-//   sway                run "swaymsg 'output * power off'"
-//   Hyprland            run "hyprctl dispatch 'hl.dsp.dpms({ action = \"disable\" })'"
-//   Hyprland up to 0.54 run "hyprctl dispatch dpms off"
+// Turns all screens off until you come back. On niri, also remove the two
+// marks inside the block. With your own commands, Stasis only runs those.
 ! screen-off {
   at 6m
-  run "niri msg action power-off-monitors"
-  resume "niri msg action power-on-monitors"
+  ! run "niri msg action power-off-monitors"
+  ! resume "niri msg action power-on-monitors"
 }
 
 // Works without a command, and then asks the system to suspend.

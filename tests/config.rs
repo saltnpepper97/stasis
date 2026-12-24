@@ -79,7 +79,11 @@ fn mistakes_name_the_setting_and_the_line() {
     for (name, text, expected) in [
         ("typo", "lock { at 5m, rum \"x\" }", "rum"),
         ("no-run", "lock { at 5m }", "run"),
-        ("no-run-screen", "screen-off { at 5m }", "run"),
+        (
+            "no-run-screen",
+            r#"screen-off { at 5m, resume "true" }"#,
+            "run",
+        ),
         ("no-run-step", "step \"dim\" { at 5m }", "run"),
         ("quoted-time", "lock { at \"5m\", run \"x\" }", "lock.at"),
         ("zero", "lock { at 0s, run \"x\" }", "more than zero"),
@@ -88,6 +92,14 @@ fn mistakes_name_the_setting_and_the_line() {
         assert!(error.contains(expected), "{error}");
         assert!(error.contains(&format!("{name}.kugi:2")), "{error}");
     }
+}
+
+#[test]
+fn screen_off_works_without_commands() {
+    let config = load("screens", "screen-off { at 5m }").unwrap();
+    let step = &config.settings(&Mode::default()).steps[0];
+    assert_eq!(step.name, StepName::ScreenOff);
+    assert_eq!((&step.run, &step.resume), (&None, &None));
 }
 
 #[test]
@@ -671,4 +683,81 @@ profile "own" { inherit false }
     assert!(!count(&with_profile("same")));
     assert!(count(&on_battery(None)));
     assert!(count(&with_profile("own")));
+}
+
+#[test]
+fn log_takes_only_the_four_levels() {
+    for level in ["error", "warn", "info", "debug"] {
+        load("level", &format!("log \"{level}\"")).unwrap();
+    }
+    assert!(load("level", r#"log "quiet""#).is_err());
+}
+
+#[test]
+fn run_on_changes_one_command_at_a_time() {
+    let config = load(
+        "run-on",
+        r#"
+run-on { start "true", ac "echo ac", battery "echo low" }
+on-battery { run-on { battery "echo battery" } }
+profile "tv" { run-on { ac "echo tv" } }
+profile "own" { inherit false }
+"#,
+    )
+    .unwrap();
+    let commands = &config.settings(&on_battery(Some("tv"))).run_on;
+    assert_eq!(commands.start.as_deref(), Some("true"));
+    assert_eq!(commands.ac.as_deref(), Some("echo tv"));
+    assert_eq!(commands.battery.as_deref(), Some("echo battery"));
+    assert_eq!(
+        config.settings(&with_profile("own")).run_on,
+        Default::default()
+    );
+    assert!(load("unknown-event", r#"run-on { plug "true" }"#).is_err());
+}
+
+#[test]
+fn a_mistake_in_when_closed_names_both_choices() {
+    let error = load("lid-error", r#"lid { when-closed "wait" }"#).unwrap_err();
+    for word in ["when-closed", "pause", "run"] {
+        assert!(error.contains(word), "{error}");
+    }
+}
+
+#[test]
+fn lid_commands_can_stand_alone() {
+    load("lid-only", r#"lid { on-open "true" }"#).unwrap();
+}
+
+#[test]
+fn lid_settings_change_one_at_a_time() {
+    use config::WhenClosed::{Pause, Run};
+    let config = load(
+        "lid",
+        r#"
+lid { on-close "echo close", on-open "echo open" }
+on-battery { lid { when-closed "run", on-open "echo battery" } }
+profile "work" { lid { on-close "true" } }
+profile "empty" { inherit false }
+"#,
+    )
+    .unwrap();
+    assert_eq!(config.settings(&Mode::default()).lid.when_closed, Pause);
+    let lid = &config.settings(&on_battery(Some("work"))).lid;
+    assert_eq!(lid.on_open.as_deref(), Some("echo battery"));
+    assert_eq!(lid.on_close.as_deref(), Some("true"));
+    assert_eq!(lid.when_closed, Run);
+    assert_eq!(
+        config.settings(&on_battery(Some("empty"))).lid,
+        config::Lid::default()
+    );
+}
+
+#[test]
+fn copies_from_before_lid_settings_still_load() {
+    let settings: config::Settings = serde_json::from_str(
+        r#"{"steps":[],"sleep":{"lock_first":true,"before":null,"after":null}}"#,
+    )
+    .unwrap();
+    assert_eq!(settings.lid, config::Lid::default());
 }

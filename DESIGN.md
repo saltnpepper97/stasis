@@ -24,6 +24,10 @@ If a section is blank, ask. Don't invent a look. Delete sections that don't appl
 - **Titles of notifications**, picked by an agent: "The pause is over", "Not reloaded, so nothing changed", "Your config can't be used, so Stasis uses the last one that worked", "… so Stasis only locks the screen", "Your config can't be used and there is no locker, so the screen won't lock", "The screen won't lock, as there is no locker".
 - **How long they show**, picked by an agent: a config mistake until you close it or a reload works, the end of a pause for 5 seconds.
 - **What `stasis blame` says**, picked by an agent: "Staying awake because of:" and a line such as "Blender (Rendering), for 5m, suspend only".
+- **Help for `stasis log`**, picked by an agent: "Show the last 500 log lines, oldest first". An empty log prints nothing.
+- **Command names in the log**, picked by an agent: "run-on start", "run-on ac" and "run-on battery".
+- **Lid wording** (proposed). `info` says "Kept awake by the closed lid". A mistake says 'when-closed must be "pause" or "run"'. Commands appear as "lid on-close" and "lid on-open" in the log. Power errors mention both the power source and the lid.
+- **What Stasis says about screen power**, picked by an agent: "screen-off needs run and resume on this compositor" when the compositor can't do it.
 
 ## Feel (open)
 

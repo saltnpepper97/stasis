@@ -14,7 +14,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use bus::{App, Bus, Desktop, Logind, Notice, Notifications, Order, Portal, UPower};
-use compositor::{Compositor, EXT_WINDOWS, WLR_WINDOWS};
+use compositor::{Compositor, EXT_WINDOWS, Power::*, Screen::*, WLR_WINDOWS};
 
 /// How long to wait for something that should happen right away. Only a slow
 /// computer or a bug takes this long.
@@ -186,8 +186,8 @@ fn command(folder: &Folder, args: &[&str]) -> Command {
         .env("PATH", path)
         .env("XDG_RUNTIME_DIR", folder)
         .env("HOME", folder)
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("XDG_STATE_HOME")
+        .env("XDG_CONFIG_HOME", folder.join(".config"))
+        .env("XDG_STATE_HOME", folder.join(".local/state"))
         .env("WAYLAND_DISPLAY", folder.join("wayland"))
         .env_remove("WAYLAND_SOCKET")
         // The same goes for sound.
@@ -267,7 +267,138 @@ fn a_screen_turned_off_by_hand_comes_back_on_input() {
     assert!(asked.elapsed() < ms(4000), "the signal came late");
     stasis.compositor.input();
     stasis.wait_for_log(&["off", "on"]);
+    assert_eq!(stasis.compositor.connections(), 1);
     wait_for("the extra timer to go", || stasis.compositor.timers() == 1);
+}
+
+fn with_screens(folder: Folder, config: &str) -> Stasis {
+    folder.write_config(config);
+    let compositor = Compositor::with_screens(&folder.0.join("wayland"));
+    let stasis = Stasis::launch_with(folder, compositor);
+    stasis.wait_until_ready();
+    stasis
+}
+
+#[test]
+fn screens_come_back_without_waiting_for_a_slow_command() {
+    let stasis = with_screens(
+        Folder::new("screens"),
+        r#"
+screen-off { at 300ms }
+step "slow" { at 300ms, run "echo slow >> $LOG; sleep 3" }
+"#,
+    );
+    let desk = &stasis.compositor;
+    stasis.wait_for_log(&["slow"]);
+    wait_for("both screens off", || desk.power() == [Off(5), Off(6)]);
+    desk.screen(Lit(5));
+    desk.screen(Plug(7));
+    wait_for("the new screen off", || desk.power().contains(&Off(7)));
+    let start = Instant::now();
+    desk.input();
+    wait_for("all screens on", || desk.power().contains(&On(7)));
+    assert!(start.elapsed() < ms(1000));
+    assert_eq!(desk.power(), [Off(5), Off(6), Off(7), On(5), On(6), On(7)]);
+}
+
+#[test]
+fn losing_two_screens_does_not_stop_the_third_coming_back() {
+    let mut stasis = with_screens(Folder::new("unplug"), "screen-off { at 1h }");
+    let desk = &stasis.compositor;
+    stasis.tell(&["run", "screen-off"]);
+    wait_for("both screens off", || desk.power().len() == 2);
+    desk.screen(Plug(7));
+    desk.screen(Unplug(5));
+    desk.screen(Failed(6));
+    wait_for("both controls gone", || desk.power().contains(&Destroy(6)));
+    assert_eq!(
+        desk.power(),
+        [Off(5), Off(6), Off(7), Destroy(5), Destroy(6)]
+    );
+    terminate(&stasis.daemon);
+    assert!(stasis.daemon.wait().unwrap().success());
+    wait_for("the last screen on", || desk.power().contains(&On(7)));
+    assert!(!desk.power().contains(&On(5)));
+}
+
+#[test]
+fn screens_come_back_on_stop() {
+    let mut stasis = with_screens(Folder::new("lights"), "screen-off { at 1h }");
+    stasis.tell(&["run", "screen-off"]);
+    wait_for("both screens off", || stasis.compositor.power().len() == 2);
+    stasis.tell(&["stop"]);
+    assert!(stasis.daemon.wait().unwrap().success());
+    wait_for("the connection to close", || {
+        stasis.compositor.power().contains(&Disconnected)
+    });
+    assert_eq!(
+        stasis.compositor.power(),
+        [Off(5), Off(6), On(5), On(6), Disconnected]
+    );
+}
+
+#[test]
+fn stopping_does_not_wait_forever_for_the_compositor() {
+    let mut stasis = with_screens(Folder::new("no-sync"), "screen-off { at 1h }");
+    stasis.tell(&["run", "screen-off"]);
+    wait_for("both screens off", || stasis.compositor.power().len() == 2);
+    stasis.compositor.stop_answering_sync();
+    terminate(&stasis.daemon);
+    wait_for("Stasis to stop", || {
+        stasis.daemon.try_wait().unwrap().is_some()
+    });
+    assert!(
+        stasis
+            .folder
+            .messages()
+            .contains("didn't confirm it got the requests")
+    );
+    assert!(
+        stasis
+            .compositor
+            .power()
+            .starts_with(&[Off(5), Off(6), On(5), On(6)])
+    );
+}
+
+#[test]
+fn only_the_settings_without_commands_need_screen_controls() {
+    let folder = Folder::new("outputs");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let upower = UPower::start(&bus);
+    let stasis = with_screens(
+        folder,
+        r#"
+screen-off { at 1h }
+on-battery { screen-off { run "echo off >> $LOG", resume "echo on >> $LOG" } }
+"#,
+    );
+    wait_for("the power source", || {
+        stasis.tell(&["info", "--json"]).contains(r#""power":"ac""#)
+    });
+    stasis.tell(&["run", "screen-off"]);
+    let desk = &stasis.compositor;
+    wait_for("both screens off", || desk.power().len() == 2);
+    upower.order(Order::Battery(true));
+    wait_for("the connection to close", || {
+        desk.power().contains(&Disconnected)
+    });
+    stasis.tell(&["run", "screen-off"]);
+    stasis.tell(&["pause"]);
+    stasis.wait_for_log(&["off", "on"]);
+    assert_eq!(desk.power(), [Off(5), Off(6), On(5), On(6), Disconnected]);
+    assert_eq!(desk.connections(), 2);
+}
+
+#[test]
+fn a_compositor_without_screen_controls_needs_commands() {
+    let stasis = Stasis::start("no-power", "screen-off { at 1h }");
+    for _ in 0..2 {
+        stasis.tell(&["run", "screen-off"]);
+        stasis.tell(&["reload"]);
+    }
+    let message = "screen-off needs run and resume on this compositor";
+    assert_eq!(stasis.folder.messages().matches(message).count(), 1);
 }
 
 #[test]
@@ -1730,4 +1861,266 @@ esac"#,
     std::fs::write(path.join("inputs"), playing.replacen("false", "true", 1)).unwrap();
     append(&stasis.folder, "events", "Event 'change' on sink-input #5");
     wait_for("the pause", || blame().starts_with("Nothing"));
+}
+
+#[test]
+fn the_log_level_follows_the_settings_in_use() {
+    let stasis = Stasis::start(
+        "levels",
+        r#"
+log "error"
+step "test" { at 1h, run "false private" }
+profile "more" { log "debug" }
+"#,
+    );
+    stasis.tell(&["run", "test"]);
+    wait_for("the failure", || {
+        stasis.folder.messages().contains("the command failed")
+    });
+    let messages = stasis.folder.messages();
+    assert!(!messages.contains("ready") && !messages.contains("running"));
+    assert!(!messages.contains("power:"));
+    stasis.tell(&["profile", "more"]);
+    stasis.tell(&["run", "test"]);
+    wait_for("the command", || {
+        stasis.folder.messages().contains("step \"test\": running")
+    });
+    assert!(
+        stasis
+            .folder
+            .messages()
+            .contains("switched to profile more")
+    );
+    stasis
+        .folder
+        .write_config(r#"profile "more" { log "warn" }"#);
+    stasis.tell(&["reload"]);
+    let messages = stasis.folder.messages();
+    assert!(!messages.contains("reloaded") && !messages.contains("private"));
+}
+
+#[test]
+fn the_log_shows_what_stasis_said_but_not_what_it_ran() {
+    let stasis = Stasis::start(
+        "recent",
+        r#"
+log "debug"
+! step "off" { at 1h, at 2h, run "echo secret" }
+step "test" { at 1h, run "false private" }
+"#,
+    );
+    stasis.tell(&["run", "test"]);
+    wait_for("the failure", || {
+        stasis.folder.messages().contains("the command failed")
+    });
+    let log = stasis.tell(&["log"]);
+    assert!(log.contains("defined twice"));
+    assert!(log.contains("stasis: ready"));
+    assert!(log.contains("the command failed"));
+    // A mistake comes with its place.
+    assert!(log.contains("stasis.kugi:"), "{log}");
+    assert!(!log.contains("private"), "{log}");
+    assert_eq!(stasis.tell(&["log"]), log);
+    assert_eq!(log, stasis.folder.messages().trim());
+}
+
+#[test]
+fn an_empty_log_prints_nothing() {
+    let stasis = Stasis::start("quiet", r#"log "error""#);
+    let answer = stasis.ask(&["log"]);
+    assert!(answer.status.success());
+    assert!(answer.stdout.is_empty());
+}
+
+#[test]
+fn even_a_full_log_fits_in_one_reply() {
+    use stasis::protocol::Request;
+
+    let name = "é".repeat(600);
+    let config = format!(
+        r#"
+step "{name}" {{ at 1h, run "true" }}
+profile "tv" {{ log "info" }}
+"#
+    );
+    let stasis = Stasis::start("full", &config);
+    let folder = stasis.folder.0.join("stasis");
+    for name in ["tv", "none"].into_iter().cycle().take(502) {
+        let request = Request::Profile {
+            name: Some(name.into()),
+        };
+        assert!(stasis::socket::ask(&folder, &request).unwrap().ok);
+    }
+    let log = stasis.tell(&["log"]);
+    assert_eq!(log.lines().count(), 500);
+    for (line, name) in log.lines().zip(["tv", "none"].into_iter().cycle()) {
+        assert!(line.contains(&format!("profile {name}.")));
+        assert!((1023..=1024).contains(&line.len()));
+    }
+}
+
+#[test]
+fn run_on_uses_the_new_settings_once() {
+    let folder = Folder::new("once");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let upower = UPower::start(&bus);
+    let config = r#"
+run-on {
+  start "sleep 0.1; echo start >> $LOG"
+  ac "echo ac >> $LOG"
+  battery "echo wrong >> $LOG"
+}
+on-battery { run-on { ac "echo wrong >> $LOG", battery "echo low >> $LOG" } }
+profile "tv" { run-on { battery "echo tv >> $LOG" } }
+"#;
+    let stasis = Stasis::start_in(folder, config);
+    assert!(!upower.answer());
+    stasis.wait_for_log(&["start", "ac"]);
+    upower.order(Order::Stop);
+    upower.order(Order::Start(false));
+    assert!(!upower.answer());
+    upower.order(Order::Battery(true));
+    stasis.wait_for_log(&["start", "ac", "low"]);
+
+    stasis
+        .folder
+        .write_config(&config.replace("echo ac", "echo new"));
+    stasis.tell(&["reload"]);
+    stasis.tell(&["profile", "tv"]);
+    upower.order(Order::Battery(false));
+    stasis.wait_for_log(&["start", "ac", "low", "new"]);
+    upower.order(Order::Battery(true));
+    stasis.wait_for_log(&["start", "ac", "low", "new", "tv"]);
+}
+
+#[test]
+fn the_first_power_command_waits_for_upower() {
+    let folder = Folder::new("late");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let stasis = Stasis::start_in(
+        folder,
+        r#"
+run-on { start "echo start >> $LOG", ac "echo ac >> $LOG" }
+step "test" { at 1h, run "true" }
+on-battery { step "test" { at 2h }, run-on { battery "echo battery >> $LOG" } }
+"#,
+    );
+    stasis.wait_for_log(&["start"]);
+    let upower = UPower::with_battery(&bus, true);
+    stasis.wait_for_log(&["start", "battery"]);
+    upower.order(Order::Battery(false));
+    stasis.wait_for_log(&["start", "battery", "ac"]);
+}
+
+#[test]
+fn a_restarted_upower_answers_even_if_the_old_one_never_did() {
+    let folder = Folder::new("restart");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let upower = UPower::start(&bus);
+    let stasis = Stasis::start_in(folder, "");
+    wait_for("the power source", || {
+        stasis.tell(&["info", "--json"]).contains(r#""power":"ac""#)
+    });
+    upower.order(Order::RestartDuringRead);
+    wait_for("the new UPower", || {
+        stasis.tell(&["info"]).contains("On battery")
+    });
+}
+
+#[test]
+fn the_lid_follows_the_current_settings() {
+    let folder = Folder::new("lid");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let upower = UPower::with_lid(&bus, Some(false));
+    let stasis = Stasis::start_in(
+        folder,
+        r#"
+keep-awake { inhibitors false }
+lid { on-close "echo close >> $LOG", on-open "echo open >> $LOG" }
+step "dim" { at 1h, run "echo dim >> $LOG", resume "echo back >> $LOG" }
+on-battery { lid { when-closed "run" } }
+profile "desk" { lid { when-closed "pause" } }
+"#,
+    );
+    wait_for("the power source", || {
+        stasis.tell(&["info", "--json"]).contains(r#""power":"ac""#)
+    });
+    let held = || stasis.tell(&["blame"]).contains("the lid is closed");
+    upower.order(Order::Lid(Some(true)));
+    wait_for("the lid", held);
+    stasis.wait_for_log(&["close"]);
+    assert!(
+        stasis
+            .tell(&["blame", "--json"])
+            .contains(r#""source":"lid","blocks":"everything""#)
+    );
+    upower.order(Order::Battery(true));
+    wait_for("the countdown", || !held());
+    stasis.tell(&["profile", "desk"]);
+    assert!(held());
+    stasis.tell(&["profile", "none"]);
+    assert!(!held());
+    stasis.folder.write_config(
+        r#"
+lid { on-open "echo open >> $LOG" }
+step "dim" { at 500ms, run "echo dim >> $LOG", resume "echo back >> $LOG" }
+lock { at 1h, run "echo lock >> $LOG; false" }
+"#,
+    );
+    stasis.tell(&["reload"]);
+    assert!(held());
+    stasis.tell(&["run", "lock"]);
+    stasis.wait_for_log(&["close", "lock"]);
+    let config = r#"
+lid { when-closed "run", on-open "echo open >> $LOG" }
+step "dim" { at 500ms, run "echo dim >> $LOG", resume "echo back >> $LOG" }
+"#;
+    stasis.folder.write_config(config);
+    stasis.tell(&["reload"]);
+    assert!(!held());
+    stasis.wait_for_log(&["close", "lock", "dim"]);
+    upower.order(Order::Lid(Some(false)));
+    stasis.wait_for_log(&["close", "lock", "dim", "open", "back"]);
+}
+
+#[test]
+fn the_first_lid_reading_counts_only_as_a_starting_point() {
+    let folder = Folder::new("dock");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let upower = UPower::with_lid(&bus, Some(true));
+    let stasis = Stasis::start_in(
+        folder,
+        r#"
+lid { on-close "echo close >> $LOG", on-open "echo open >> $LOG" }
+"#,
+    );
+    wait_for("the power source", || {
+        stasis.tell(&["info", "--json"]).contains(r#""power":"ac""#)
+    });
+    let held = || stasis.tell(&["blame"]).contains("the lid is closed");
+    assert!(!held());
+    upower.order(Order::Lid(Some(false)));
+    stasis.wait_for_log(&["open"]);
+    upower.order(Order::Lid(Some(true)));
+    wait_for("the lid", held);
+    upower.order(Order::Stop);
+    wait_for("UPower to leave", || !held());
+    upower.order(Order::Start(true));
+    wait_for("UPower to return", || {
+        stasis.tell(&["info"]).contains("On battery")
+    });
+    assert!(!held());
+    upower.order(Order::Lid(None));
+    upower.order(Order::Battery(false));
+    wait_for("the plug", || {
+        !stasis.tell(&["info"]).contains("On battery")
+    });
+    upower.order(Order::Lid(Some(true)));
+    upower.order(Order::Battery(true));
+    wait_for("the battery", || {
+        stasis.tell(&["info"]).contains("On battery")
+    });
+    assert!(!held());
+    upower.order(Order::Lid(Some(false)));
+    stasis.wait_for_log(&["open", "close", "open"]);
 }

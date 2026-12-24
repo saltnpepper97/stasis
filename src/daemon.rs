@@ -8,12 +8,14 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::commands::{Job, Runner, Work};
 use crate::config::{self, Config, Mode, NO_PROFILE, Power, Settings, StepConfig};
 use crate::first;
+use crate::log;
 use crate::manager::{Action, Event, Manager, Rules, State, Status};
 use crate::notify::{Lasts, Notification, Notifier};
 use crate::protocol::{Info, Reply, Request};
 use crate::saved;
 use crate::socket::{self, Asked, OpenError};
 use crate::sources::idle::{IdleWatch, When};
+use crate::sources::screens::Screens;
 use crate::sources::{apps, inhibitors, logind, upower};
 use crate::step::{Step, StepName};
 use crate::watches::Watches;
@@ -38,7 +40,7 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
     let settings = config.settings(&mode);
     let manager = Manager::new(steps(settings), rules(settings));
     let idle = IdleWatch::connect(idle_when(&manager, settings))?;
-    log!("stasis: ready. Steps: {}", settings.order());
+    log!(Info, "stasis: ready. Steps: {}", settings.order());
 
     let (sender, events) = mpsc::unbounded_channel();
     let (allow_sleep, sleep_allowed) = mpsc::unbounded_channel();
@@ -56,12 +58,16 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
         mode,
         manager,
         idle,
+        screens: Screens::default(),
         runner: Runner::default(),
         notifier: Notifier::default(),
         allow_sleep,
         states,
         watches: Watches::default(),
     };
+    daemon.watch_screens();
+    let actions = daemon.manager.handle(Event::Started, Instant::now());
+    daemon.carry_out(actions);
     daemon.watches.follow(daemon.config.settings(&daemon.mode));
     if let Some(problem) = problem {
         daemon.show_mistake(problem.title, &problem.error);
@@ -74,6 +80,7 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
         by = daemon.run(events, power, requests) => by,
         () = system_stops() => Ok("the system"),
     };
+    daemon.screens.stop().await;
     // Another Stasis may start from here on, even while a slow notification
     // service keeps this one waiting.
     if let Some(server) = server {
@@ -82,7 +89,7 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
     }
     drop(claim);
     if let Ok(by) = &stopped_by {
-        log!("stasis: stopped by {by}");
+        log!(Info, "stasis: stopped by {by}");
     }
     daemon.notifier.stop().await;
     stopped_by.map(drop)
@@ -98,7 +105,7 @@ struct Problem {
 
 /// Finds a config to start with, whatever state the file is in.
 fn first_load() -> (Config, Option<Problem>) {
-    let mut error = match load() {
+    let mut error = match load(&Mode::default()) {
         Ok(config) => {
             saved::save(&config);
             return (config, None);
@@ -106,7 +113,11 @@ fn first_load() -> (Config, Option<Problem>) {
         Err(error) => error,
     };
     if let Some(config) = saved::load() {
-        log!("config: using the last one that worked, as this one can't be used\n{error}");
+        log::set(config.settings(&Mode::default()).log);
+        log!(
+            Error,
+            "config: using the last one that worked, as this one can't be used\n{error}"
+        );
         let title = "Your config can't be used, so Stasis uses the last one that worked";
         return (
             config,
@@ -121,13 +132,17 @@ fn first_load() -> (Config, Option<Problem>) {
     let locker = first::locker();
     match first::write(locker) {
         Ok(Some(path)) => {
-            log!("config: there was none, so Stasis wrote {}", path.display());
-            match load() {
+            log!(
+                Info,
+                "config: there was none, so Stasis wrote {}",
+                path.display()
+            );
+            match load(&Mode::default()) {
                 Ok(config) => {
                     saved::save(&config);
                     let problem = locker.is_none().then(|| {
                         let error = first::no_locker_yet(&path);
-                        log!("lock: the screen won't lock. {error}");
+                        log!(Error, "lock: the screen won't lock. {error}");
                         Problem {
                             title: "The screen won't lock, as there is no locker",
                             error,
@@ -146,13 +161,14 @@ fn first_load() -> (Config, Option<Problem>) {
     let title = match locker {
         Some(locker) => {
             log!(
-                "config: only locking the screen, with {locker}, as your config can't be used\n\
-                 {error}"
+                Error,
+                "config: only locking the screen, with {locker}, as your config can't be used\n{error}"
             );
             "Your config can't be used, so Stasis only locks the screen"
         }
         None => {
             log!(
+                Error,
                 "config: yours can't be used\n{error}\n{}",
                 first::no_locker()
             );
@@ -169,10 +185,11 @@ fn first_load() -> (Config, Option<Problem>) {
     )
 }
 
-fn load() -> Result<Config, String> {
+fn load(mode: &Mode) -> Result<Config, String> {
     let config = config::load(&config::find()?).map_err(|error| error.to_string())?;
+    log::set(config.settings(mode).log);
     for warning in &config.warnings {
-        log!("config: {warning}");
+        log!(Warn, "config: {warning}");
     }
     Ok(config)
 }
@@ -194,6 +211,7 @@ fn rules(settings: &Settings) -> Rules {
         lock_first: settings.sleep.lock_first,
         before: settings.sleep.before.is_some(),
         inhibitors: settings.keep_awake.inhibitors,
+        pause_on_close: settings.lid.when_closed == config::WhenClosed::Pause,
     }
 }
 
@@ -202,12 +220,16 @@ fn runs_the_same(old: &Settings, new: &Settings) -> bool {
     let Settings {
         steps,
         sleep,
+        lid,
         keep_awake,
         no_suspend,
         ignore,
         notifications: _,
+        log: _,
+        run_on: _,
     } = old;
-    (steps, sleep, keep_awake) == (&new.steps, &new.sleep, &new.keep_awake)
+    (steps, sleep, lid) == (&new.steps, &new.sleep, &new.lid)
+        && keep_awake == &new.keep_awake
         && (no_suspend, ignore) == (&new.no_suspend, &new.ignore)
 }
 
@@ -224,7 +246,10 @@ fn idle_when(manager: &Manager, settings: &Settings) -> When {
 /// without a socket, so only a second Stasis is an error.
 fn open_socket() -> Result<(Option<File>, Option<UnixListener>), &'static str> {
     let unavailable = |problem: String| {
-        log!("socket: not available, so commands such as \"stasis info\" won't work: {problem}");
+        log!(
+            Error,
+            "socket: not available, so commands such as \"stasis info\" won't work: {problem}"
+        );
     };
     let folder = match socket::folder() {
         Ok(folder) => folder,
@@ -253,6 +278,7 @@ struct Daemon {
     mode: Mode,
     manager: Manager,
     idle: IdleWatch,
+    screens: Screens,
     runner: Runner,
     notifier: Notifier,
     /// Tells logind which sleep may go ahead.
@@ -268,16 +294,22 @@ impl Daemon {
     async fn run(
         &mut self,
         mut events: mpsc::UnboundedReceiver<Event>,
-        mut power: mpsc::UnboundedReceiver<Power>,
+        mut power: mpsc::UnboundedReceiver<upower::Reading>,
         mut requests: mpsc::UnboundedReceiver<Asked>,
     ) -> Result<&'static str, Box<dyn Error>> {
         loop {
             let event = tokio::select! {
+                () = self.screens.listen() => continue,
                 event = self.idle.next() => Some(event?),
                 Some(event) = events.recv() => Some(event),
-                Some(power) = power.recv() => {
-                    self.power(power);
-                    continue;
+                Some(reading) = power.recv() => {
+                    if let Some(power) = reading.power && self.mode.power != Some(power) {
+                        self.power(power);
+                        let event = Event::PowerChanged(power);
+                        let actions = self.manager.handle(event, Instant::now());
+                        self.carry_out(actions);
+                    }
+                    Some(Event::Lid(reading.closed))
                 }
                 source = self.watches.changed() => {
                     Some(self.watches.held(source, self.settings()))
@@ -339,7 +371,7 @@ impl Daemon {
     /// Starts to use the config as it is now. With a mistake in it, nothing
     /// changes.
     fn reload(&mut self) -> Reply {
-        let new = match load() {
+        let new = match load(&self.mode) {
             Ok(new) => new,
             Err(error) => {
                 if self.config_error.as_ref().is_some_and(|old| *old != error) {
@@ -348,7 +380,7 @@ impl Daemon {
                 }
                 self.show_mistake("Not reloaded, so nothing changed", &error);
                 let error = format!("not reloaded, so nothing changed\n{error}");
-                log!("config: {error}");
+                log!(Error, "config: {error}");
                 return Reply::error(error);
             }
         };
@@ -357,14 +389,14 @@ impl Daemon {
         if let Some(gone) = mode.profile.take_if(|name| !new.has_profile(name)) {
             let warning =
                 format!("the profile \"{gone}\" is gone, so your main settings are in use");
-            log!("config: {warning}");
+            log!(Warn, "config: {warning}");
             warnings.push(warning);
         }
         saved::save(&new);
         self.config_error = None;
         self.notifier.close(MISTAKE);
         self.change_settings(Some(new), mode);
-        log!("stasis: reloaded. Steps: {}", self.settings().order());
+        log!(Info, "stasis: reloaded. Steps: {}", self.settings().order());
         Reply {
             warnings,
             ..Reply::info(self.info())
@@ -391,7 +423,7 @@ impl Daemon {
                 self.change_settings(None, mode);
                 let name = self.mode.profile.as_deref().unwrap_or(NO_PROFILE);
                 let order = self.settings().order();
-                log!("stasis: switched to profile {name}. Steps: {order}");
+                log!(Info, "stasis: switched to profile {name}. Steps: {order}");
             }
         }
         Reply {
@@ -408,6 +440,7 @@ impl Daemon {
         // Without a change to what runs and when, a loose plug shouldn't restart
         // the clock.
         if runs_the_same(self.settings(), self.config.settings(&mode)) {
+            log::set(self.config.settings(&mode).log);
             self.mode = mode;
             self.publish();
             return;
@@ -417,13 +450,14 @@ impl Daemon {
             Power::Ac => "plugged in",
             Power::Battery => "on battery",
         };
-        log!("stasis: {source}. Steps: {}", self.settings().order());
+        log!(Info, "stasis: {source}. Steps: {}", self.settings().order());
     }
 
     /// Follows another config, mode or both from now on.
     fn change_settings(&mut self, config: Option<Config>, mode: Mode) {
         let new = config.as_ref().unwrap_or(&self.config);
         let new = new.settings(&mode);
+        log::set(new.log);
         let actions = self
             .manager
             .reconfigure(steps(new), rules(new), Instant::now());
@@ -433,6 +467,7 @@ impl Daemon {
             self.config = config;
         }
         self.mode = mode;
+        self.watch_screens();
         let settings = self.config.settings(&self.mode);
         self.watches.follow(settings);
         for held in self.watches.all(settings) {
@@ -441,6 +476,15 @@ impl Daemon {
         }
         self.idle.change(idle_when(&self.manager, self.settings()));
         self.publish();
+    }
+
+    fn watch_screens(&mut self) {
+        let needed = self
+            .settings()
+            .steps
+            .iter()
+            .any(|step| step.name == StepName::ScreenOff && step.run.is_none());
+        self.screens.watch(needed);
     }
 
     fn settings(&self) -> &Settings {
@@ -482,9 +526,26 @@ impl Daemon {
         let step = |name: &StepName| settings.steps.iter().find(|step| step.name == *name);
         let mut jobs = Vec::new();
         for action in actions {
+            let mut queue = |label: &str, command: &Option<String>| {
+                if let Some(command) = command {
+                    jobs.push(Job {
+                        label: label.into(),
+                        work: Work::Command(command.clone()),
+                    });
+                }
+            };
             match action {
+                Action::RunOnStart => queue("run-on start", &settings.run_on.start),
+                Action::RunOnPower(Power::Ac) => queue("run-on ac", &settings.run_on.ac),
+                Action::RunOnPower(Power::Battery) => {
+                    queue("run-on battery", &settings.run_on.battery)
+                }
                 Action::Run(name) => {
                     let Some(step) = step(&name) else { continue };
+                    if name == StepName::ScreenOff && step.run.is_none() {
+                        self.screens.off();
+                        continue;
+                    }
                     let Some(work) = work(step) else { continue };
                     let job = Job {
                         label: name.to_string(),
@@ -497,6 +558,9 @@ impl Daemon {
                     }
                 }
                 Action::Resume(name) => {
+                    if name == StepName::ScreenOff {
+                        self.screens.on();
+                    }
                     if let Some(command) = step(&name).and_then(|step| step.resume.clone()) {
                         jobs.push(Job {
                             label: format!("{name} resume"),
@@ -528,6 +592,19 @@ impl Daemon {
                         self.notifier.show("pause".into(), notification);
                     }
                 }
+                Action::RunOnClose | Action::RunOnOpen => {
+                    let (label, command) = if action == Action::RunOnClose {
+                        ("lid on-close", &settings.lid.on_close)
+                    } else {
+                        ("lid on-open", &settings.lid.on_open)
+                    };
+                    if let Some(command) = command {
+                        jobs.push(Job {
+                            label: label.into(),
+                            work: Work::Command(command.clone()),
+                        });
+                    }
+                }
                 Action::RunBeforeSleep => {
                     if let Some(command) = settings.sleep.before.clone() {
                         self.runner.start_before_sleep(Job {
@@ -536,23 +613,18 @@ impl Daemon {
                         });
                     }
                 }
-                Action::RunAfterSleep => {
-                    if let Some(command) = settings.sleep.after.clone() {
-                        jobs.push(Job {
-                            label: "sleep after".into(),
-                            work: Work::Command(command),
-                        });
-                    }
-                }
+                Action::RunAfterSleep => queue("sleep after", &settings.sleep.after),
                 Action::AllowSleep { id } => {
                     // Without logind there is nobody to tell.
                     let _ = self.allow_sleep.send(id);
                 }
                 Action::ExplainUnsureSleep => log!(
+                    Error,
                     "sleep: nothing confirmed the lock in time, so your screen may be visible after \
                  waking"
                 ),
                 Action::ExplainUnconfirmedLock => log!(
+                    Error,
                     "lock: the command finished within 2 seconds and nothing confirmed the lock, so \
                  the screen counts as unlocked. If you didn't unlock it yourself, use a command \
                  that runs until you do, without \"&\" or a daemon option"
@@ -566,6 +638,13 @@ impl Daemon {
 /// What a request changes, if anything, and what to say.
 fn answer(request: Request, manager: &Manager, now: Instant) -> (Option<Event>, Reply) {
     match request {
+        Request::Log {} => (
+            None,
+            Reply {
+                lines: Some(log::recent()),
+                ..Reply::done()
+            },
+        ),
         Request::Pause { for_ms: None } => (Some(Event::Paused { until: None }), Reply::done()),
         Request::Pause { for_ms: Some(0) } => (None, Reply::error("for_ms must be more than 0")),
         Request::Pause { for_ms: Some(ms) } => match now.checked_add(Duration::from_millis(ms)) {
@@ -617,7 +696,10 @@ async fn system_stops() {
         }
         // It still stops, only without closing its notifications.
         Err(error) => {
-            log!("stasis: can't notice when the system wants it to stop: {error}");
+            log!(
+                Warn,
+                "stasis: can't notice when the system wants it to stop: {error}"
+            );
             pending().await
         }
     }
@@ -635,7 +717,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_suspend_does_something_without_a_command() {
+    fn only_suspend_needs_a_job_without_a_command() {
         let step = |name, run: Option<&str>| StepConfig {
             name,
             at: Duration::from_secs(1),
@@ -661,6 +743,7 @@ mod tests {
             lock_first: true,
             before: false,
             inhibitors: true,
+            pause_on_close: true,
         };
         let lock = Step {
             name: StepName::Lock,

@@ -6,6 +6,7 @@ pub mod idle;
 pub mod inhibitors;
 pub mod logind;
 pub mod media;
+pub(crate) mod screens;
 pub mod upower;
 mod wayland;
 pub mod windows;

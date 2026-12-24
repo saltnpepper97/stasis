@@ -39,11 +39,13 @@ const CONFIG: &str = r#"<busconfig>
 pub enum Order {
     /// Changes the power source and says so.
     Battery(bool),
+    Lid(Option<bool>),
     /// Answers the next question with an error, after saying something changed.
     Fail,
     /// Says that something changed, this many times in a row.
     Repeat(usize),
     Stop,
+    RestartDuringRead,
     /// Starts again, on battery or not.
     Start(bool),
 }
@@ -114,16 +116,34 @@ impl Bus {
     }
 }
 
-pub struct UPower(UnboundedSender<Order>);
+pub struct UPower(UnboundedSender<Order>, std::sync::mpsc::Receiver<bool>);
 
 impl UPower {
     /// Starts plugged in.
     pub fn start(bus: &Bus) -> Self {
+        Self::with(bus, false, None)
+    }
+
+    pub fn with_battery(bus: &Bus, on_battery: bool) -> Self {
+        Self::with(bus, on_battery, None)
+    }
+
+    pub fn with_lid(bus: &Bus, closed: Option<bool>) -> Self {
+        Self::with(bus, false, closed)
+    }
+
+    fn with(bus: &Bus, on_battery: bool, closed: Option<bool>) -> Self {
         let (orders, received) = unbounded_channel();
-        bus.serve(UPOWER, |bus, messages| async move {
-            serve_power(&bus, messages, received).await
+        let (answers, sent) = std::sync::mpsc::channel();
+        bus.serve(UPOWER, move |bus, messages| async move {
+            serve_power(&bus, messages, received, (on_battery, closed), answers).await
         });
-        Self(orders)
+        Self(orders, sent)
+    }
+
+    /// Waits for the service to answer, even when nothing should run.
+    pub fn answer(&self) -> bool {
+        self.1.recv_timeout(super::PATIENCE).unwrap()
     }
 
     pub fn order(&self, order: Order) {
@@ -232,12 +252,18 @@ async fn serve_power(
     bus: &Connection,
     mut messages: MessageStream,
     mut orders: UnboundedReceiver<Order>,
+    (mut on_battery, mut closed): (bool, Option<bool>),
+    answers: std::sync::mpsc::Sender<bool>,
 ) -> zbus::Result<()> {
-    let mut on_battery = false;
     let mut fail = false;
+    let mut restart = false;
     let changed = async || {
         let changed = HashMap::<&str, Variant>::new();
-        let body = (UPOWER, changed, ["OnBattery"]);
+        let body = (
+            UPOWER,
+            changed,
+            ["OnBattery", "LidIsPresent", "LidIsClosed"],
+        );
         bus.emit_signal(None::<&str>, PATH, PROPERTIES, "PropertiesChanged", &body)
             .await
     };
@@ -250,14 +276,33 @@ async fn serve_power(
                 if header.message_type() != Type::MethodCall {
                     continue;
                 }
+                if std::mem::take(&mut restart) {
+                    bus.release_name(UPOWER).await?;
+                    on_battery = true;
+                    bus.request_name(UPOWER).await?;
+                    continue;
+                }
                 if std::mem::take(&mut fail) {
                     let error = "org.freedesktop.DBus.Error.Failed";
                     bus.reply_error(&header, error, &"not now").await?;
                 } else {
-                    bus.reply(&header, &Variant::from(on_battery)).await?;
+                    assert_eq!(header.member().unwrap().as_str(), "GetAll");
+                    let (interface,): (String,) = message.body().deserialize()?;
+                    assert_eq!(interface, UPOWER);
+                    let properties = HashMap::from([
+                        ("OnBattery", Variant::from(on_battery)),
+                        ("LidIsPresent", Variant::from(closed.is_some())),
+                        ("LidIsClosed", Variant::from(closed.unwrap_or(false))),
+                    ]);
+                    bus.reply(&header, &properties).await?;
+                    let _ = answers.send(on_battery);
                 }
             }
             Some(order) = orders.recv() => match order {
+                Order::Lid(now) => {
+                    closed = now;
+                    changed().await?;
+                }
                 Order::Battery(on) => {
                     on_battery = on;
                     changed().await?;
@@ -269,6 +314,10 @@ async fn serve_power(
                 Order::Repeat(times) => for _ in 0..times {
                     changed().await?;
                 },
+                Order::RestartDuringRead => {
+                    restart = true;
+                    changed().await?;
+                }
                 Order::Stop => {
                     bus.release_name(UPOWER).await?;
                 }

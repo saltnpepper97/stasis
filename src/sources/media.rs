@@ -58,6 +58,7 @@ pub async fn watch(streams: UnboundedSender<Vec<Stream>>) {
         }
         if wait > LAST_WAIT {
             log!(
+                Warn,
                 "media: can't tell what plays, so it doesn't keep the computer awake. PipeWire: \
                  {pipewire}. PulseAudio: {pulse}"
             );

@@ -19,6 +19,7 @@ Usage:
   stasis resume           End a pause
   stasis toggle           Pause, or end a pause
   stasis run <step>       Run a step now, such as lock or dim
+  stasis log              Show the last 500 log lines, oldest first
   stasis watch            Print a line of JSON on every change
   stasis profile [name]   Show the profiles, or switch to one. none switches back
   stasis reload           Use the config as it is now
@@ -37,6 +38,7 @@ pub enum Command {
     Resume,
     Toggle,
     Run { step: String },
+    Log,
     Watch,
     Profile { name: Option<String> },
     Reload,
@@ -65,6 +67,7 @@ pub fn parse(args: &[&str]) -> Result<Command, String> {
         ["run" | "trigger", step] => Ok(Command::Run {
             step: (*step).into(),
         }),
+        ["log"] => Ok(Command::Log),
         ["watch"] => Ok(Command::Watch),
         ["profile"] => Ok(Command::Profile { name: None }),
         ["profile", name] => Ok(Command::Profile {
@@ -110,6 +113,7 @@ fn request(command: &Command) -> Option<Request> {
         Command::Resume => Some(Request::Resume {}),
         Command::Toggle => Some(Request::Toggle {}),
         Command::Run { step } => Some(Request::Run { step: step.clone() }),
+        Command::Log => Some(Request::Log {}),
         Command::Watch => Some(Request::Subscribe {}),
         Command::Profile { name } => Some(Request::Profile { name: name.clone() }),
         Command::Reload => Some(Request::Reload {}),
@@ -237,6 +241,10 @@ pub fn ask(command: &Command) -> Result<String, String> {
             lines.push(format!("Reloaded. {}", steps_line(&info)));
             lines.join("\n\n")
         }
+        Command::Log => reply
+            .lines
+            .ok_or("the answer from Stasis has no log")?
+            .join("\n"),
         Command::Stop => "Stopped".into(),
         _ => "Not paused".into(),
     })
@@ -265,7 +273,12 @@ fn steps_line(info: &Info) -> String {
 fn holders(info: &Info, blocks: Blocks) -> String {
     let holds = info.holds.iter();
     let apps = holds.filter(|hold| hold.kind != Kind::Pause && hold.blocks == blocks);
-    apps.map(hold_name).collect::<Vec<_>>().join(", ")
+    apps.map(|hold| match hold.kind {
+        Kind::Lid => "the closed lid".into(),
+        _ => hold_name(hold),
+    })
+    .collect::<Vec<_>>()
+    .join(", ")
 }
 
 fn now_ms() -> u64 {
@@ -295,6 +308,7 @@ fn blame(holds: &[Hold], now_ms: u64) -> String {
 fn hold_name(hold: &Hold) -> String {
     match (&hold.name, hold.kind, hold.source) {
         (Some(name), _, _) => on_one_line(name),
+        (None, Kind::Lid, _) => "the lid is closed".into(),
         (None, Kind::Pause, _) => "your pause".into(),
         (None, _, Some(Source::Compositor)) => "an app, through the compositor".into(),
         (None, _, _) => "an app without a name".into(),
@@ -373,6 +387,7 @@ mod tests {
                     step: "lock".into(),
                 },
             ),
+            (&["log"], Command::Log),
             (&["watch"], Command::Watch),
             (&["profile"], Command::Profile { name: None }),
             (

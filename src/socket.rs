@@ -95,7 +95,7 @@ pub async fn serve(
                 });
             }
             Err(error) => {
-                log!("socket: couldn't take a connection: {error}");
+                log!(Warn, "socket: couldn't take a connection: {error}");
                 // Too many open files, for one, needs time to pass.
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }

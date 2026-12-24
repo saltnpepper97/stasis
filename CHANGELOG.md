@@ -10,11 +10,13 @@ Bad:  "Refactored SleepManager::prepare()." -->
 
 ### Added
 
+- Closing the lid pauses the countdown. Set `when-closed "run"` in `lid` to start a fresh countdown instead. Use `on-close` and `on-open` to run commands.
 - Runs your commands from `stasis.kugi` after you stop using the computer, and their `resume` commands when you come back.
 - Knows the screen is locked while your `lock` command runs. Input on the lock screen turns the screen back on, and then off again after the usual time. The `resume` command of `lock` waits until you unlock.
 - Follows the lock state that logind reports, so lock screens from shells such as Noctalia work when they report it. Locking by hand also turns the screen off at its usual time.
 - `loginctl lock-session` runs your `lock` command.
 - Locks the screen before any sleep, whoever started it. `sleep { lock-first false }` turns that off, and `before` and `after` run your own commands around it.
+- `screen-off` turns all screens off and back on without commands on compositors that support it. With a `run` command, only your own commands run.
 - `suspend` works without a `run` command.
 - Starts a fresh countdown after the computer wakes.
 - `stasis info` shows what Stasis is doing, which step comes next and when. `stasis info --json` prints the same for scripts.
@@ -43,3 +45,10 @@ Bad:  "Refactored SleepManager::prepare()." -->
 - Apps that ask the desktop portal, as many Flatpak apps do, keep the computer awake too. If one only asks not to suspend, only `suspend` waits. If one only asks not to log out, nothing does.
 - `keep-awake { apps ["mpv", "steam_app_*"] }` keeps the computer awake while such an app has a window open. `no-suspend { apps [...] }` only holds off `suspend`. Your compositor has to share its list of windows, and Stasis logs it if it doesn't.
 - Apps that play something keep the computer awake, through PipeWire or PulseAudio. `no-suspend { media ["spotify"] }` lets the screen lock and turn off during music, `ignore { media [...] }` leaves apps out, and `keep-awake { media false }` turns it off. A browser counts while it uses the microphone.
+- `log "info"` sets how much Stasis says. Choose `error`, `warn`, `info` (the usual amount) or `debug`.
+- `stasis log` shows the last 500 log lines, oldest first. Stasis keeps them in memory only.
+- `run-on` runs a command at startup and one for the power source when UPower first answers and whenever it changes.
+
+### Fixed
+
+- Stasis keeps following the power source if UPower restarts in the middle of a request.
