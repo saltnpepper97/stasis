@@ -1,19 +1,39 @@
-//! A pretend compositor with just enough Wayland for Stasis: a seat, and idle
-//! timers that fire like real ones.
+//! A pretend compositor with just enough Wayland for Stasis: a seat, idle
+//! timers that fire like real ones, and a list of windows.
 
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub struct Compositor {
-    happens: Sender<Happens>,
+    /// One for each connection.
+    happens: Arc<Mutex<Vec<Sender<Happens>>>>,
     counts: Arc<Counts>,
+    windows: Windows,
 }
 
+type Windows = Arc<Mutex<Vec<Window>>>;
+
+#[derive(Clone, PartialEq, Eq)]
+struct Window {
+    number: u32,
+    /// The id of its app.
+    app: String,
+    /// Whether that is all there is to say for now.
+    is_done: bool,
+}
+
+pub const EXT_WINDOWS: &str = "ext_foreign_toplevel_list_v1";
+pub const WLR_WINDOWS: &str = "zwlr_foreign_toplevel_manager_v1";
+
+/// Numbers from here on are for objects that the compositor makes.
+const MADE_HERE: u32 = 0xff00_0000;
+
+#[derive(Clone, Copy)]
 enum Happens {
     Input,
     /// An app asks for the computer to stay awake, or no longer does.
@@ -22,6 +42,7 @@ enum Happens {
 
 #[derive(Default)]
 struct Counts {
+    lists: AtomicUsize,
     timers: AtomicUsize,
     idle: AtomicUsize,
 }
@@ -29,41 +50,98 @@ struct Counts {
 impl Compositor {
     /// Serves one program, until it leaves or this is dropped.
     pub fn start(socket: &Path) -> Self {
-        Self::with_version(socket, 2)
+        Self::with(socket, 2, Some(EXT_WINDOWS))
     }
 
-    /// Only from version 2 on can Stasis tell input from what apps ask for.
-    pub fn with_version(socket: &Path, version: u32) -> Self {
+    /// Only from version 2 on can Stasis tell input from what apps ask for. The
+    /// windows are what the list of them is called, if there is one.
+    pub fn with(socket: &Path, version: u32, window_list: Option<&'static str>) -> Self {
         let listener = UnixListener::bind(socket).unwrap();
-        let (happens, news) = channel();
-        let counts = Arc::new(Counts::default());
-        let shared = counts.clone();
+        let new = Self {
+            happens: Arc::default(),
+            counts: Arc::default(),
+            windows: Arc::default(),
+        };
+        let connections = Arc::downgrade(&new.happens);
+        let (counts, windows) = (new.counts.clone(), new.windows.clone());
         std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            // Short enough to be on time with input and timers.
-            let wait = Some(Duration::from_millis(5));
-            stream.set_read_timeout(wait).unwrap();
-            let mut client = Client {
-                stream,
-                objects: vec![(1, Object::Display)],
-                last_input: Instant::now(),
-                inhibited: false,
-                version,
-            };
-            // An error means that Stasis left.
-            let _ = client.serve(&news, &shared);
+            for stream in listener.incoming() {
+                let stream = stream.unwrap();
+                // Short enough to be on time with input and timers.
+                let wait = Some(Duration::from_millis(5));
+                stream.set_read_timeout(wait).unwrap();
+                let mut client = Client {
+                    stream,
+                    objects: vec![(1, Object::Display)],
+                    last_input: Instant::now(),
+                    inhibited: false,
+                    version,
+                    window_list,
+                    windows: windows.clone(),
+                    told: 0,
+                };
+                let (happens, news) = channel();
+                let Some(connections) = connections.upgrade() else {
+                    return;
+                };
+                connections.lock().unwrap().push(happens);
+                let counts = counts.clone();
+                std::thread::spawn(move || {
+                    // An error means that Stasis left.
+                    let _ = client.serve(&news, &counts);
+                    if client.has_list() {
+                        counts.lists.fetch_sub(1, Ordering::Relaxed);
+                    }
+                });
+            }
         });
-        Self { happens, counts }
+        new
+    }
+
+    fn tell(&self, happens: Happens) {
+        for connection in &*self.happens.lock().unwrap() {
+            let _ = connection.send(happens);
+        }
+    }
+
+    /// Opens a window of an app. Returns its number.
+    pub fn open(&self, app: &str) -> u32 {
+        static LAST: AtomicU32 = AtomicU32::new(0);
+        let number = LAST.fetch_add(1, Ordering::Relaxed);
+        self.windows.lock().unwrap().push(Window {
+            number,
+            app: app.into(),
+            is_done: true,
+        });
+        number
+    }
+
+    /// Gives a window to another app. That only counts once it is done.
+    pub fn rename(&self, window: u32, app: &str, is_done: bool) {
+        let mut windows = self.windows.lock().unwrap();
+        let window = windows.iter_mut().find(|open| open.number == window);
+        let window = window.unwrap();
+        (window.app, window.is_done) = (app.into(), is_done);
+    }
+
+    pub fn close(&self, window: u32) {
+        let mut windows = self.windows.lock().unwrap();
+        windows.retain(|open| open.number != window);
+    }
+
+    /// How many connections follow the windows.
+    pub fn window_lists(&self) -> usize {
+        self.counts.lists.load(Ordering::Relaxed)
     }
 
     /// Someone touches the keyboard or mouse.
     pub fn input(&self) {
-        let _ = self.happens.send(Happens::Input);
+        self.tell(Happens::Input);
     }
 
     /// An app asks for the computer to stay awake, or no longer does.
     pub fn inhibit(&self, inhibited: bool) {
-        let _ = self.happens.send(Happens::Inhibited(inhibited));
+        self.tell(Happens::Inhibited(inhibited));
     }
 
     /// How many idle timers Stasis has, not counting the one that
@@ -83,6 +161,9 @@ enum Object {
     Registry,
     Seat,
     Notifier,
+    WindowList,
+    /// As this connection knows it.
+    Window(Window),
     Timer {
         /// Whether it ignores what apps ask for.
         input_only: bool,
@@ -98,6 +179,10 @@ struct Client {
     last_input: Instant,
     inhibited: bool,
     version: u32,
+    window_list: Option<&'static str>,
+    windows: Windows,
+    /// How many windows this connection was told about.
+    told: u32,
 }
 
 impl Client {
@@ -118,6 +203,7 @@ impl Client {
                 Err(TryRecvError::Empty) => {}
             }
             self.tell_timers(true)?;
+            self.tell_windows()?;
 
             let mut part = [0; 4096];
             match self.stream.read(&mut part) {
@@ -136,7 +222,11 @@ impl Client {
                     break;
                 }
                 let message: Vec<u8> = unread.drain(..length).collect();
-                self.answer(object, header & 0xffff, &message[8..])?;
+                self.answer(object, header & 0xffff, &message[8..], counts)?;
+            }
+            // The connection for windows has none.
+            if !self.has(|object| matches!(object, Object::Notifier)) {
+                continue;
             }
             let timers = |only_input: bool| {
                 let objects = self.objects.iter();
@@ -153,6 +243,66 @@ impl Client {
             counts.timers.store(timers.count(), Ordering::Relaxed);
             counts.idle.store(idle, Ordering::Relaxed);
         }
+    }
+
+    fn has(&self, which: impl Fn(&Object) -> bool) -> bool {
+        self.objects.iter().any(|(_, object)| which(object))
+    }
+
+    fn has_list(&self) -> bool {
+        self.has(|object| matches!(object, Object::WindowList))
+    }
+
+    /// Tells what opened or closed since the last time.
+    fn tell_windows(&mut self) -> std::io::Result<()> {
+        let list = self
+            .objects
+            .iter()
+            .find_map(|(id, object)| matches!(object, Object::WindowList).then_some(*id));
+        let Some(list) = list else { return Ok(()) };
+        let windows = self.windows.lock().unwrap().clone();
+        let is_ext = self.window_list == Some(EXT_WINDOWS);
+        let (title, app_id, done, closed) = if is_ext { (2, 3, 1, 0) } else { (0, 1, 5, 6) };
+        for window in &windows {
+            let known = self
+                .objects
+                .iter_mut()
+                .find_map(|(id, object)| match object {
+                    Object::Window(known) if known.number == window.number => Some((*id, known)),
+                    _ => None,
+                });
+            let (id, is_new) = match known {
+                Some((_, known)) if known == window => continue,
+                Some((id, known)) => {
+                    known.clone_from(window);
+                    (id, false)
+                }
+                None => {
+                    // Each connection counts for itself.
+                    let id = MADE_HERE + self.told;
+                    self.told += 1;
+                    self.objects.push((id, Object::Window(window.clone())));
+                    (id, true)
+                }
+            };
+            if is_new {
+                send(&mut self.stream, list, 0, &id.to_ne_bytes())?;
+                send(&mut self.stream, id, title, &text("A title"))?;
+            }
+            send(&mut self.stream, id, app_id, &text(&window.app))?;
+            if window.is_done {
+                send(&mut self.stream, id, done, &[])?;
+            }
+        }
+        let is_gone = |object: &Object| match object {
+            Object::Window(window) => windows.iter().all(|open| open.number != window.number),
+            _ => false,
+        };
+        // Stasis says goodbye to it, but nobody waits for that.
+        for (id, _) in self.objects.extract_if(.., |(_, object)| is_gone(object)) {
+            send(&mut self.stream, id, closed, &[])?;
+        }
+        Ok(())
     }
 
     /// Tells every timer that is due that the user is idle, or every idle one
@@ -201,9 +351,19 @@ impl Client {
         Ok(())
     }
 
-    fn answer(&mut self, id: u32, request: u32, body: &[u8]) -> std::io::Result<()> {
+    fn answer(
+        &mut self,
+        id: u32,
+        request: u32,
+        body: &[u8],
+        counts: &Counts,
+    ) -> std::io::Result<()> {
         let Some(place) = self.objects.iter().position(|(object, _)| *object == id) else {
-            panic!("a request for an object that isn't there: {id}");
+            assert!(
+                id >= MADE_HERE,
+                "a request for an object that isn't there: {id}"
+            );
+            return Ok(());
         };
         let new = match (&self.objects[place].1, request) {
             // wl_display.sync: done, and the callback is gone again.
@@ -215,9 +375,10 @@ impl Client {
             // wl_display.get_registry: this is what there is.
             (Object::Display, _) => {
                 let registry = number(body, 0);
-                for (name, interface, version) in
-                    [(1, "wl_seat", 1), (2, "ext_idle_notifier_v1", self.version)]
-                {
+                let mut globals =
+                    vec![(1, "wl_seat", 1), (2, "ext_idle_notifier_v1", self.version)];
+                globals.extend(self.window_list.map(|list| (3, list, 1)));
+                for (name, interface, version) in globals {
                     let global = global(name, interface, version);
                     send(&mut self.stream, registry, 0, &global)?;
                 }
@@ -227,6 +388,10 @@ impl Client {
             (Object::Registry, _) => {
                 let object = match number(body, 0) {
                     1 => Object::Seat,
+                    3 => {
+                        counts.lists.fetch_add(1, Ordering::Relaxed);
+                        Object::WindowList
+                    }
                     _ => Object::Notifier,
                 };
                 (number(body, body.len() / 4 - 1), object)
@@ -269,14 +434,19 @@ fn send(stream: &mut UnixStream, object: u32, event: u32, body: &[u8]) -> std::i
 
 /// The body of wl_registry.global.
 fn global(name: u32, interface: &str, version: u32) -> Vec<u8> {
-    let mut text = interface.as_bytes().to_vec();
-    text.push(0);
-    let length = u32::try_from(text.len()).unwrap();
-    text.resize(text.len().next_multiple_of(4), 0);
-    let mut body = Vec::new();
-    body.extend(name.to_ne_bytes());
-    body.extend(length.to_ne_bytes());
-    body.extend(text);
+    let mut body = name.to_ne_bytes().to_vec();
+    body.extend(text(interface));
     body.extend(version.to_ne_bytes());
+    body
+}
+
+/// Text as Wayland has it: its length, and then zeros up to a full number.
+fn text(text: &str) -> Vec<u8> {
+    let mut bytes = text.as_bytes().to_vec();
+    bytes.push(0);
+    let length = u32::try_from(bytes.len()).unwrap();
+    bytes.resize(bytes.len().next_multiple_of(4), 0);
+    let mut body = length.to_ne_bytes().to_vec();
+    body.extend(bytes);
     body
 }

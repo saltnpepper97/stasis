@@ -15,6 +15,14 @@ When a decision changes, add a new entry and mark the old one "Replaced by" with
 
 -->
 
+## 2026-12-24: App lists need a compositor that shares its windows
+
+- **Why:** the spec checks running programs every 30 seconds elsewhere, as on KDE. That is a timer that polls, which this project doesn't do
+- **Instead of:** that check. Stasis logs that the lists don't work there
+- **Cost:** no app lists on KDE and GNOME. Apps that ask by themselves still count
+- **Also:** `ext-foreign-toplevel-list` comes first and the wlr protocol second, the other way around than in the spec, as it wakes Stasis less. Upper and lower case don't matter in a pattern. An app in both lists holds off everything (agent)
+- **Decided by:** owner
+
 ## 2026-12-24: The first config only locks the screen
 
 - **Why:** the spec wants a generated config but doesn't say what's in it. A computer that nobody set up should lock, but suspending it could interrupt someone's work

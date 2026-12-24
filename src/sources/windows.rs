@@ -1,0 +1,182 @@
+//! Asks the compositor which apps have a window open.
+
+use std::collections::HashMap;
+use std::error::Error;
+
+use tokio::sync::mpsc::UnboundedSender;
+use wayland_client::backend::ObjectId;
+use wayland_client::globals::GlobalListContents;
+use wayland_client::protocol::wl_registry::WlRegistry;
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, event_created_child};
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
+    ext_foreign_toplevel_handle_v1::{self as ext_window, ExtForeignToplevelHandleV1},
+    ext_foreign_toplevel_list_v1::{self as ext_list, ExtForeignToplevelListV1},
+};
+use wayland_protocols_wlr::foreign_toplevel::v1::client::{
+    zwlr_foreign_toplevel_handle_v1::{self as wlr_window, ZwlrForeignToplevelHandleV1},
+    zwlr_foreign_toplevel_manager_v1::{self as wlr_list, ZwlrForeignToplevelManagerV1},
+};
+
+use super::wayland::Link;
+
+/// Sends the ids of all apps with a window on every change, each once. An empty
+/// list comes last, if the compositor stops.
+pub async fn watch(apps: UnboundedSender<Vec<String>>) {
+    if let Err(error) = listen(&apps).await {
+        log!("windows: the apps in your config don't keep the computer awake: {error}");
+    }
+    // The receiver is only gone when Stasis stops.
+    let _ = apps.send(Vec::new());
+}
+
+#[derive(Default)]
+struct State {
+    windows: HashMap<ObjectId, Window>,
+    stopped: bool,
+}
+
+/// The app that a window belongs to.
+#[derive(Default)]
+struct Window {
+    app: Option<String>,
+    /// What it is about to be, once the compositor has said everything.
+    next: Option<String>,
+}
+
+impl Window {
+    fn settle(&mut self) {
+        self.app = self.next.take().or(self.app.take());
+    }
+}
+
+async fn listen(apps: &UnboundedSender<Vec<String>>) -> Result<(), Box<dyn Error>> {
+    let (globals, mut link) = Link::<State>::connect()?;
+    let handle = link.queue.handle();
+    // The first one says less that doesn't matter here, so it wakes Stasis less.
+    let ext = globals.bind::<ExtForeignToplevelListV1, _, _>(&handle, 1..=1, ());
+    if ext.is_err() {
+        globals
+            .bind::<ZwlrForeignToplevelManagerV1, _, _>(&handle, 1..=1, ())
+            .map_err(|_| "this compositor doesn't say which windows are open")?;
+    }
+    let mut state = State::default();
+    // Everything that is open now comes with this, so the first list is complete.
+    link.queue.roundtrip(&mut state)?;
+    let mut last = None;
+    loop {
+        link.queue.dispatch_pending(&mut state)?;
+        if state.stopped {
+            return Err("the compositor no longer says which windows are open".into());
+        }
+        let mut open: Vec<_> = state
+            .windows
+            .values()
+            .filter_map(|window| window.app.clone())
+            .collect();
+        open.sort();
+        open.dedup();
+        // Most news is about titles. The first list always counts, as an older one
+        // may still be around.
+        if last.as_ref() != Some(&open) {
+            last = Some(open.clone());
+            let _ = apps.send(open);
+        }
+        link.read().await?;
+    }
+}
+
+impl Dispatch<ExtForeignToplevelListV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &ExtForeignToplevelListV1,
+        event: ext_list::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.stopped |= matches!(event, ext_list::Event::Finished);
+    }
+
+    event_created_child!(State, ExtForeignToplevelListV1, [
+        ext_list::EVT_TOPLEVEL_OPCODE => (ExtForeignToplevelHandleV1, ()),
+    ]);
+}
+
+impl Dispatch<ExtForeignToplevelHandleV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        window: &ExtForeignToplevelHandleV1,
+        event: ext_window::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_window::Event::AppId { app_id } => {
+                state.windows.entry(window.id()).or_default().next = Some(app_id);
+            }
+            ext_window::Event::Done => {
+                state.windows.entry(window.id()).or_default().settle();
+            }
+            ext_window::Event::Closed => {
+                state.windows.remove(&window.id());
+                window.destroy();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &ZwlrForeignToplevelManagerV1,
+        event: wlr_list::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.stopped |= matches!(event, wlr_list::Event::Finished);
+    }
+
+    event_created_child!(State, ZwlrForeignToplevelManagerV1, [
+        wlr_list::EVT_TOPLEVEL_OPCODE => (ZwlrForeignToplevelHandleV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        window: &ZwlrForeignToplevelHandleV1,
+        event: wlr_window::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wlr_window::Event::AppId { app_id } => {
+                state.windows.entry(window.id()).or_default().next = Some(app_id);
+            }
+            wlr_window::Event::Done => {
+                state.windows.entry(window.id()).or_default().settle();
+            }
+            wlr_window::Event::Closed => {
+                state.windows.remove(&window.id());
+                window.destroy();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlRegistry, GlobalListContents> for State {
+    fn event(
+        _: &mut Self,
+        _: &WlRegistry,
+        _: <WlRegistry as Proxy>::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}

@@ -6,19 +6,23 @@ use std::future::pending;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::commands::{Job, Runner, Work};
-use crate::config::{self, Config, KeepAwake, Mode, NO_PROFILE, Power, Settings, StepConfig};
+use crate::config::{
+    self, Config, KeepAwake, Mode, NO_PROFILE, NoSuspend, Power, Settings, StepConfig,
+};
 use crate::first;
-use crate::manager::{Action, Event, Manager, Rules, State, Status};
+use crate::manager::{Action, Blocks, Event, Holder, Manager, Rules, Source, State, Status};
 use crate::notify::{Lasts, Notification, Notifier};
+use crate::pattern;
 use crate::protocol::{Info, Reply, Request};
 use crate::saved;
 use crate::socket::{self, Asked, OpenError};
-use crate::sources::wayland::{IdleWatch, When};
-use crate::sources::{apps, inhibitors, logind, upower};
+use crate::sources::idle::{IdleWatch, When};
+use crate::sources::{apps, inhibitors, logind, upower, windows};
 use crate::step::{Step, StepName};
 use tokio::net::UnixListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 
 /// Long enough not to fire between keystrokes.
 const IDLE_SIGNAL: Duration = Duration::from_secs(5);
@@ -46,6 +50,7 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
     tokio::spawn(logind::watch(sender, sleep_allowed));
     let (sender, power) = mpsc::unbounded_channel();
     tokio::spawn(upower::watch(sender));
+    let (window_news, open_apps) = mpsc::unbounded_channel();
     let (asked, requests) = mpsc::unbounded_channel();
     let (states, state) = watch::channel(String::new());
     let mut daemon = Daemon {
@@ -59,7 +64,11 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
         notifier: Notifier::default(),
         allow_sleep,
         states,
+        windows: None,
+        window_news,
+        open_apps: Vec::new(),
     };
+    daemon.watch_windows();
     if let Some(problem) = problem {
         daemon.show_mistake(problem.title, &problem.error);
         daemon.config_error = problem.not_in_use.then_some(problem.error);
@@ -68,7 +77,7 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
     let server = listener.map(|listener| tokio::spawn(socket::serve(listener, asked, state)));
 
     let stopped_by = tokio::select! {
-        by = daemon.run(events, power, requests) => by,
+        by = daemon.run(events, power, open_apps, requests) => by,
         () = system_stops() => Ok("the system"),
     };
     // Another Stasis may start from here on, even while a slow notification
@@ -195,8 +204,38 @@ fn rules(settings: &Settings) -> Rules {
 }
 
 /// All but how notifications look.
-fn what_runs(settings: &Settings) -> (&[StepConfig], &config::Sleep, &KeepAwake) {
-    (&settings.steps, &settings.sleep, &settings.keep_awake)
+fn what_runs(settings: &Settings) -> (&[StepConfig], &config::Sleep, &KeepAwake, &NoSuspend) {
+    let Settings {
+        steps,
+        sleep,
+        keep_awake,
+        no_suspend,
+        notifications: _,
+    } = settings;
+    (steps, sleep, keep_awake, no_suspend)
+}
+
+/// What the open windows of these apps hold off. In both lists, everything
+/// wins.
+fn held_by(settings: &Settings, apps: &[String]) -> Event {
+    let fits = |patterns: &[String], app: &str| {
+        let mut patterns = patterns.iter();
+        patterns.any(|pattern| pattern::matches(pattern, app))
+    };
+    let holders = apps.iter().filter_map(|app| {
+        let blocks = if fits(&settings.keep_awake.apps, app) {
+            Blocks::Everything
+        } else if fits(&settings.no_suspend.apps, app) {
+            Blocks::Suspend
+        } else {
+            return None;
+        };
+        Some(Holder::new(app, "", blocks))
+    });
+    Event::Holds {
+        source: Source::Window,
+        holders: holders.collect(),
+    }
 }
 
 /// A step sooner than the usual signal needs the signal sooner too.
@@ -248,6 +287,11 @@ struct Daemon {
     /// The state as subscribers get it, and what it was made from.
     states: watch::Sender<String>,
     shown: Status,
+    /// Follows the open windows, and tells about them.
+    windows: Option<JoinHandle<()>>,
+    window_news: mpsc::UnboundedSender<Vec<String>>,
+    /// The apps with a window open, as far as the settings need them.
+    open_apps: Vec<String>,
 }
 
 impl Daemon {
@@ -256,6 +300,7 @@ impl Daemon {
         &mut self,
         mut events: mpsc::UnboundedReceiver<Event>,
         mut power: mpsc::UnboundedReceiver<Power>,
+        mut open_apps: mpsc::UnboundedReceiver<Vec<String>>,
         mut requests: mpsc::UnboundedReceiver<Asked>,
     ) -> Result<&'static str, Box<dyn Error>> {
         loop {
@@ -265,6 +310,10 @@ impl Daemon {
                 Some(power) = power.recv() => {
                     self.power(power);
                     continue;
+                }
+                Some(apps) = open_apps.recv() => {
+                    self.open_apps = apps;
+                    Some(held_by(self.settings(), &self.open_apps))
                 }
                 succeeded = self.runner.lock.exited() => {
                     Some(Event::LockCommandExited { succeeded })
@@ -417,8 +466,29 @@ impl Daemon {
             self.config = config;
         }
         self.mode = mode;
+        self.watch_windows();
+        let held = held_by(self.settings(), &self.open_apps);
+        let actions = self.manager.handle(held, Instant::now());
+        self.carry_out(actions);
         self.idle.change(idle_when(&self.manager, self.settings()));
         self.publish();
+    }
+
+    /// Asks for open windows only if the settings have a use for it, as every
+    /// new title wakes Stasis up.
+    fn watch_windows(&mut self) {
+        let settings = self.settings();
+        let is_needed =
+            !settings.keep_awake.apps.is_empty() || !settings.no_suspend.apps.is_empty();
+        if !is_needed {
+            if let Some(windows) = self.windows.take() {
+                windows.abort();
+            }
+            self.open_apps.clear();
+        } else if self.windows.as_ref().is_none_or(JoinHandle::is_finished) {
+            let watch = windows::watch(self.window_news.clone());
+            self.windows = Some(tokio::spawn(watch));
+        }
     }
 
     fn settings(&self) -> &Settings {

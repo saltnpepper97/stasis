@@ -14,6 +14,8 @@ pub enum Source {
     /// It asked Stasis itself, or the desktop.
     App,
     Logind,
+    /// It has a window open, and is in the config.
+    Window,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -98,6 +98,36 @@ fn suspend_works_without_a_command() {
 
 /// Also with every part on that is switched off, or those would go stale.
 #[test]
+fn apps_can_hold_off_everything_or_only_suspend() {
+    let text = r#"
+keep-awake { apps ["mpv", "steam_app_*"] }
+no-suspend { apps ["*handbrake*"] }
+on-battery { no-suspend { apps [] } }
+profile "tv" { keep-awake { apps ["kodi"] } }
+profile "own" { inherit false }
+"#;
+    let config = load("apps", text).unwrap();
+    let apps = |mode: &Mode| {
+        let settings = config.settings(mode);
+        assert!(settings.keep_awake.inhibitors, "nothing changed that");
+        [&settings.keep_awake.apps, &settings.no_suspend.apps].map(|apps| apps.join(" "))
+    };
+    assert_eq!(apps(&Mode::default()), ["mpv steam_app_*", "*handbrake*"]);
+    assert_eq!(apps(&on_battery(None)), ["mpv steam_app_*", ""]);
+    // A list in a profile takes the place of the main one.
+    assert_eq!(apps(&with_profile("tv")), ["kodi", "*handbrake*"]);
+    assert_eq!(apps(&with_profile("own")), ["", ""]);
+
+    for text in [
+        r#"keep-awake { apps [""] }"#,
+        r#"no-suspend { apps ["mpv", " "] }"#,
+    ] {
+        let error = load("empty-app", text).unwrap_err().to_string();
+        assert!(error.contains("an app can't be empty"), "{error}");
+    }
+}
+
+#[test]
 fn the_example_loads() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/stasis.kugi");
     let example = std::fs::read_to_string(path).unwrap();
