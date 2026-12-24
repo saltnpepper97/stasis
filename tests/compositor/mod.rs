@@ -91,7 +91,9 @@ impl Client {
             match self.stream.read(&mut part) {
                 Ok(0) => return Ok(()),
                 Ok(length) => unread.extend(&part[..length]),
-                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                // Nothing yet, or a signal cut the wait short.
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
                 Err(error) => return Err(error),
             }
             // Each message starts with its object, then its length and kind.

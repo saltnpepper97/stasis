@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::future::poll_fn;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
@@ -66,13 +67,25 @@ impl Bus {
             .stderr(Stdio::null())
             .spawn()
             .expect("these tests need dbus-daemon");
-        let address = format!("unix:path={socket}");
-        Self { address, daemon }
+        let bus = Self {
+            address: format!("unix:path={socket}"),
+            daemon,
+        };
+        for _ in 0..500 {
+            if UnixStream::connect(socket).is_ok() {
+                return bus;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the bus didn't start");
     }
 
     /// Runs a service in the background, once it has its name.
-    fn serve<F>(&self, name: &'static str, service: impl FnOnce(Connection) -> F + Send + 'static)
-    where
+    fn serve<F>(
+        &self,
+        name: &'static str,
+        service: impl FnOnce(Connection, MessageStream) -> F + Send + 'static,
+    ) where
         F: Future<Output = zbus::Result<()>>,
     {
         let address = self.address.clone();
@@ -83,11 +96,14 @@ impl Bus {
                 .build()
                 .unwrap();
             runtime.block_on(async {
-                let bus = connect(&address).await;
+                let address = Builder::address(&*address);
+                let bus = address.build().await.unwrap();
+                // Listening comes first: a request may follow the name at once.
+                let messages = MessageStream::from(&bus);
                 bus.request_name(name).await.unwrap();
                 ready.send(()).unwrap();
                 // An error means that the test is over.
-                let _ = service(bus).await;
+                let _ = service(bus, messages).await;
             });
         });
         is_ready.recv().expect("the pretend service didn't start");
@@ -100,10 +116,9 @@ impl UPower {
     /// Starts plugged in.
     pub fn start(bus: &Bus) -> Self {
         let (orders, received) = unbounded_channel();
-        bus.serve(
-            UPOWER,
-            |bus| async move { serve_power(&bus, received).await },
-        );
+        bus.serve(UPOWER, |bus, messages| async move {
+            serve_power(&bus, messages, received).await
+        });
         Self(orders)
     }
 
@@ -133,8 +148,8 @@ impl Notifications {
     pub fn start(bus: &Bus) -> Self {
         let (notices, received) = std::sync::mpsc::channel();
         let (answers, may_answer) = watch::channel(true);
-        bus.serve(NOTIFICATIONS, |bus| async move {
-            serve_notifications(&bus, notices, may_answer).await
+        bus.serve(NOTIFICATIONS, |bus, messages| async move {
+            serve_notifications(&bus, messages, notices, may_answer).await
         });
         Self {
             notices: received,
@@ -161,6 +176,7 @@ impl Notifications {
 
 async fn serve_notifications(
     bus: &Connection,
+    mut messages: MessageStream,
     notices: std::sync::mpsc::Sender<Notice>,
     mut may_answer: watch::Receiver<bool>,
 ) -> zbus::Result<()> {
@@ -174,7 +190,6 @@ async fn serve_notifications(
         HashMap<&'a str, Variant<'a>>,
         i32,
     );
-    let mut messages = MessageStream::from(bus);
     let mut last = 6_u32;
     while let Some(message) = poll_fn(|cx| Pin::new(&mut messages).poll_next(cx)).await {
         let message = message?;
@@ -206,18 +221,11 @@ async fn serve_notifications(
     Ok(())
 }
 
-async fn connect(address: &str) -> Connection {
-    for _ in 0..500 {
-        if let Ok(bus) = Builder::address(address).build().await {
-            return bus;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    panic!("the bus didn't start");
-}
-
-async fn serve_power(bus: &Connection, mut orders: UnboundedReceiver<Order>) -> zbus::Result<()> {
-    let mut messages = MessageStream::from(bus);
+async fn serve_power(
+    bus: &Connection,
+    mut messages: MessageStream,
+    mut orders: UnboundedReceiver<Order>,
+) -> zbus::Result<()> {
     let mut on_battery = false;
     let mut fail = false;
     let changed = async || {

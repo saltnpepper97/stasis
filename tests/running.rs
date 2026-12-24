@@ -806,6 +806,8 @@ fn a_config_mistake_shows_until_a_reload_works() {
         "Your config can't be used, so Stasis only locks the screen",
         2,
     );
+    sleep(ms(300));
+    assert!(notifications.is_quiet(), "it didn't stay open");
 
     stasis
         .folder
