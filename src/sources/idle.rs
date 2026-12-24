@@ -169,6 +169,7 @@ fn timers(
     let can_ignore = can_ignore(notifier);
     if !inhibitors && !can_ignore {
         log!(
+            Warn,
             "wayland: this compositor always lets apps keep the computer awake, whatever \
              keep-awake says"
         );

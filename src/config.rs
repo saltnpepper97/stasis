@@ -6,6 +6,7 @@ use std::time::Duration;
 use kugi::{Code, Data, Item, Label, Span, Style, Table};
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
 
+pub use crate::log::Level;
 use crate::step::StepName;
 use crate::text::show_steps;
 
@@ -44,6 +45,8 @@ impl Config {
             },
             keep_awake: KeepAwake::default(),
             no_suspend: NoSuspend::default(),
+            run_on: RunOn::default(),
+            log: Level::default(),
             notifications: Notifications::default(),
         };
         Self {
@@ -125,6 +128,10 @@ pub struct Settings {
     pub no_suspend: NoSuspend,
     #[serde(default)]
     pub notifications: Notifications,
+    #[serde(default)]
+    pub log: Level,
+    #[serde(default)]
+    pub run_on: RunOn,
 }
 
 impl Settings {
@@ -181,6 +188,15 @@ pub struct NoSuspend {
     pub apps: Vec<String>,
 }
 
+/// Commands for startup and changes of power source.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunOn {
+    pub start: Option<String>,
+    pub ac: Option<String>,
+    pub battery: Option<String>,
+}
+
 /// What to do around any sleep, whoever started it.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -222,9 +238,12 @@ struct Layer {
     suspend: Option<Block>,
     step: Vec<(String, Block)>,
     sleep: SleepBlock,
+    run_on: RunOn,
     keep_awake: KeepAwakeBlock,
     no_suspend: NoSuspendBlock,
     notifications: NotificationsBlock,
+    #[serde(deserialize_with = "level")]
+    log: Option<Level>,
     /// Only in the file itself, as is `profile`.
     on_battery: Option<Box<Layer>>,
     profile: Vec<(String, Layer)>,
@@ -391,6 +410,14 @@ fn some_time<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Duration>, D:
     Ok(Some(time))
 }
 
+/// Kugi reads an enum without quotes, but log takes text.
+fn level<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Level>, D::Error> {
+    use serde::de::IntoDeserializer;
+
+    let text = String::deserialize(value)?;
+    Level::deserialize(text.into_deserializer()).map(Some)
+}
+
 /// Reads patterns for app ids.
 fn patterns<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Vec<String>>, D::Error> {
     let patterns = Vec::<String>::deserialize(value)?;
@@ -489,9 +516,11 @@ fn refuse(table: &Table, key: &str, message: &str) -> Result<(), kugi::Error> {
 struct Draft {
     steps: Vec<Written>,
     sleep: SleepBlock,
+    run_on: RunOn,
     keep_awake: KeepAwakeBlock,
     no_suspend: NoSuspendBlock,
     notifications: NotificationsBlock,
+    log: Option<Level>,
 }
 
 impl Draft {
@@ -500,6 +529,8 @@ impl Draft {
             sleep: layer.sleep.clone(),
             keep_awake: layer.keep_awake.clone(),
             no_suspend: layer.no_suspend.clone(),
+            log: layer.log,
+            run_on: layer.run_on.clone(),
             notifications: layer.notifications.clone(),
             steps: written(layer, table)?,
         })
@@ -507,6 +538,11 @@ impl Draft {
 
     /// Changes what a later layer mentions.
     fn change(&mut self, later: Draft) {
+        self.log = later.log.or(self.log);
+        let run = &mut self.run_on;
+        run.start = later.run_on.start.or(run.start.take());
+        run.ac = later.run_on.ac.or(run.ac.take());
+        run.battery = later.run_on.battery.or(run.battery.take());
         let sleep = &mut self.sleep;
         sleep.lock_first = later.sleep.lock_first.or(sleep.lock_first);
         sleep.before = later.sleep.before.or(sleep.before.take());
@@ -544,6 +580,8 @@ impl Draft {
             no_suspend: NoSuspend {
                 apps: self.no_suspend.apps.unwrap_or_default(),
             },
+            log: self.log.unwrap_or_default(),
+            run_on: self.run_on,
             notifications: Notifications {
                 resume: self.notifications.resume.unwrap_or(usual.resume),
                 icon: self.notifications.icon.unwrap_or(usual.icon),

@@ -23,7 +23,10 @@ use super::wayland::Link;
 /// list comes last, if the compositor stops.
 pub async fn watch(apps: UnboundedSender<Vec<String>>) {
     if let Err(error) = listen(&apps).await {
-        log!("windows: the apps in your config don't keep the computer awake: {error}");
+        log!(
+            Warn,
+            "windows: the apps in your config don't keep the computer awake: {error}"
+        );
     }
     // The receiver is only gone when Stasis stops.
     let _ = apps.send(Vec::new());

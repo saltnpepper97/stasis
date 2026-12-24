@@ -14,8 +14,10 @@ const UPOWER_PATH: &str = "/org/freedesktop/UPower";
 pub async fn watch(power: UnboundedSender<Power>) {
     if let Err(error) = listen(&power).await {
         log!(
+            Warn,
             "power: the system bus isn't available, so Stasis doesn't notice when you plug in \
-             or unplug: {error}"
+             or unplug: {}",
+            error
         );
     }
 }
@@ -36,8 +38,10 @@ async fn listen(power: &UnboundedSender<Power>) -> zbus::Result<()> {
         Heard::Trouble(error) => {
             if std::mem::take(&mut reachable) {
                 log!(
+                    Warn,
                     "power: couldn't ask UPower, so Stasis may not notice when you plug in or \
-                     unplug: {error}"
+                     unplug: {}",
+                    error
                 );
             }
         }

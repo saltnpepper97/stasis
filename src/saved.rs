@@ -34,7 +34,10 @@ pub fn save(config: &Config) {
         write(config, &path).map_err(|error| format!("{}: {error}", path.display()))
     });
     if let Err(error) = saved {
-        log!("config: couldn't save a copy for when the next one has a mistake: {error}");
+        log!(
+            Warn,
+            "config: couldn't save a copy for when the next one has a mistake: {error}"
+        );
     }
 }
 
@@ -43,7 +46,10 @@ pub fn load() -> Option<Config> {
     let read =
         path().and_then(|path| read(&path).map_err(|error| format!("{}: {error}", path.display())));
     read.unwrap_or_else(|error| {
-        log!("config: can't use the copy of the last one that worked: {error}");
+        log!(
+            Warn,
+            "config: can't use the copy of the last one that worked: {error}"
+        );
         None
     })
 }
@@ -114,6 +120,8 @@ suspend { at 6m }
 screen-off { at 5m, run "e" }
 sleep { lock-first false, before "f", after "g" }
 notifications { resume false, icon "j" }
+log "debug"
+run-on { start "true", ac "echo ac", battery "echo battery" }
 on-battery { lock { at 1m, enabled true } }
 profile "tv" { inherit false, sleep { before "h" } }
 "#;
@@ -141,8 +149,16 @@ profile "tv" { inherit false, sleep { before "h" } }
             write(&some_config(folder), &path).unwrap();
             let now = fs::read_to_string(&path).unwrap();
             let before = now
+                .replace(r#","log":"debug""#, "")
+                .replace(r#","log":"info""#, "")
+                .replace(
+                    r#","run_on":{"start":"true","ac":"echo ac","battery":"echo battery"}"#,
+                    "",
+                )
+                .replace(r#","run_on":{"start":null,"ac":null,"battery":null}"#, "")
                 .replace(r#","notifications":{"resume":false,"icon":"j"}"#, "")
                 .replace(r#","notifications":{"resume":true,"icon":"stasis"}"#, "");
+            assert!(!before.contains("run_on") && !before.contains("log"));
             // The one in between had no apps yet.
             let between = before
                 .replace(r#","apps":[]}"#, "}")
@@ -155,7 +171,10 @@ profile "tv" { inherit false, sleep { before "h" } }
             assert!(!before.contains("keep_awake"), "{before}");
             fs::write(&path, before).unwrap();
             let config = read(&path).unwrap().unwrap();
-            assert!(config.settings(&Default::default()).notifications.resume);
+            let settings = config.settings(&Default::default());
+            assert!(settings.notifications.resume);
+            assert_eq!(settings.log, config::Level::Info);
+            assert_eq!(settings.run_on, Default::default());
         });
     }
 

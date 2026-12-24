@@ -648,3 +648,34 @@ profile "own" { inherit false }
     assert!(count(&on_battery(None)));
     assert!(count(&with_profile("own")));
 }
+
+#[test]
+fn log_takes_only_the_four_levels() {
+    for level in ["error", "warn", "info", "debug"] {
+        load("level", &format!("log \"{level}\"")).unwrap();
+    }
+    assert!(load("level", r#"log "quiet""#).is_err());
+}
+
+#[test]
+fn run_on_changes_one_command_at_a_time() {
+    let config = load(
+        "run-on",
+        r#"
+run-on { start "true", ac "echo ac", battery "echo low" }
+on-battery { run-on { battery "echo battery" } }
+profile "tv" { run-on { ac "echo tv" } }
+profile "own" { inherit false }
+"#,
+    )
+    .unwrap();
+    let commands = &config.settings(&on_battery(Some("tv"))).run_on;
+    assert_eq!(commands.start.as_deref(), Some("true"));
+    assert_eq!(commands.ac.as_deref(), Some("echo tv"));
+    assert_eq!(commands.battery.as_deref(), Some("echo battery"));
+    assert_eq!(
+        config.settings(&with_profile("own")).run_on,
+        Default::default()
+    );
+    assert!(load("unknown-event", r#"run-on { plug "true" }"#).is_err());
+}

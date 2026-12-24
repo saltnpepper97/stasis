@@ -186,8 +186,8 @@ fn command(folder: &Folder, args: &[&str]) -> Command {
         .env("PATH", path)
         .env("XDG_RUNTIME_DIR", folder)
         .env("HOME", folder)
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("XDG_STATE_HOME")
+        .env("XDG_CONFIG_HOME", folder.join(".config"))
+        .env("XDG_STATE_HOME", folder.join(".local/state"))
         .env("WAYLAND_DISPLAY", folder.join("wayland"))
         .env_remove("WAYLAND_SOCKET")
         // Never the real ones. Nothing is there unless the test starts it.
@@ -1613,4 +1613,153 @@ fn stasis_says_if_it_cannot_see_windows() {
             .contains("doesn't say which windows are open")
     });
     assert!(stasis.tell(&["blame"]).starts_with("Nothing"));
+}
+
+#[test]
+fn the_log_level_follows_the_settings_in_use() {
+    let stasis = Stasis::start(
+        "levels",
+        r#"
+log "error"
+step "test" { at 1h, run "false private" }
+profile "more" { log "debug" }
+"#,
+    );
+    stasis.tell(&["run", "test"]);
+    wait_for("the failure", || {
+        stasis.folder.messages().contains("the command failed")
+    });
+    let messages = stasis.folder.messages();
+    assert!(!messages.contains("ready") && !messages.contains("running"));
+    assert!(!messages.contains("power:"));
+    stasis.tell(&["profile", "more"]);
+    stasis.tell(&["run", "test"]);
+    wait_for("the command", || {
+        stasis.folder.messages().contains("step \"test\": running")
+    });
+    assert!(
+        stasis
+            .folder
+            .messages()
+            .contains("switched to profile more")
+    );
+    stasis
+        .folder
+        .write_config(r#"profile "more" { log "warn" }"#);
+    stasis.tell(&["reload"]);
+    let messages = stasis.folder.messages();
+    assert!(!messages.contains("reloaded") && !messages.contains("private"));
+}
+
+#[test]
+fn the_log_shows_what_stasis_said_but_not_what_it_ran() {
+    let stasis = Stasis::start(
+        "recent",
+        r#"
+log "debug"
+! step "off" { at 1h, at 2h, run "echo secret" }
+step "test" { at 1h, run "false private" }
+"#,
+    );
+    stasis.tell(&["run", "test"]);
+    wait_for("the failure", || {
+        stasis.folder.messages().contains("the command failed")
+    });
+    let log = stasis.tell(&["log"]);
+    assert!(log.contains("defined twice"));
+    assert!(log.contains("stasis: ready"));
+    assert!(log.contains("the command failed"));
+    // A mistake comes with its place.
+    assert!(log.contains("stasis.kugi:"), "{log}");
+    assert!(!log.contains("private"), "{log}");
+    assert_eq!(stasis.tell(&["log"]), log);
+    assert_eq!(log, stasis.folder.messages().trim());
+}
+
+#[test]
+fn an_empty_log_prints_nothing() {
+    let stasis = Stasis::start("quiet", r#"log "error""#);
+    let answer = stasis.ask(&["log"]);
+    assert!(answer.status.success());
+    assert!(answer.stdout.is_empty());
+}
+
+#[test]
+fn even_a_full_log_fits_in_one_reply() {
+    use stasis::protocol::Request;
+
+    let name = "é".repeat(600);
+    let config = format!(
+        r#"
+step "{name}" {{ at 1h, run "true" }}
+profile "tv" {{ log "info" }}
+"#
+    );
+    let stasis = Stasis::start("full", &config);
+    let folder = stasis.folder.0.join("stasis");
+    for name in ["tv", "none"].into_iter().cycle().take(502) {
+        let request = Request::Profile {
+            name: Some(name.into()),
+        };
+        assert!(stasis::socket::ask(&folder, &request).unwrap().ok);
+    }
+    let log = stasis.tell(&["log"]);
+    assert_eq!(log.lines().count(), 500);
+    for (line, name) in log.lines().zip(["tv", "none"].into_iter().cycle()) {
+        assert!(line.contains(&format!("profile {name}.")));
+        assert!((1023..=1024).contains(&line.len()));
+    }
+}
+
+#[test]
+fn run_on_uses_the_new_settings_once() {
+    let folder = Folder::new("once");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let upower = UPower::start(&bus);
+    let config = r#"
+run-on {
+  start "sleep 0.1; echo start >> $LOG"
+  ac "echo ac >> $LOG"
+  battery "echo wrong >> $LOG"
+}
+on-battery { run-on { ac "echo wrong >> $LOG", battery "echo low >> $LOG" } }
+profile "tv" { run-on { battery "echo tv >> $LOG" } }
+"#;
+    let stasis = Stasis::start_in(folder, config);
+    assert!(!upower.answer());
+    stasis.wait_for_log(&["start", "ac"]);
+    upower.order(Order::Stop);
+    upower.order(Order::Start(false));
+    assert!(!upower.answer());
+    upower.order(Order::Battery(true));
+    stasis.wait_for_log(&["start", "ac", "low"]);
+
+    stasis
+        .folder
+        .write_config(&config.replace("echo ac", "echo new"));
+    stasis.tell(&["reload"]);
+    stasis.tell(&["profile", "tv"]);
+    upower.order(Order::Battery(false));
+    stasis.wait_for_log(&["start", "ac", "low", "new"]);
+    upower.order(Order::Battery(true));
+    stasis.wait_for_log(&["start", "ac", "low", "new", "tv"]);
+}
+
+#[test]
+fn the_first_power_command_waits_for_upower() {
+    let folder = Folder::new("late");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let stasis = Stasis::start_in(
+        folder,
+        r#"
+run-on { start "echo start >> $LOG", ac "echo ac >> $LOG" }
+step "test" { at 1h, run "true" }
+on-battery { step "test" { at 2h }, run-on { battery "echo battery >> $LOG" } }
+"#,
+    );
+    stasis.wait_for_log(&["start"]);
+    let upower = UPower::with_battery(&bus, true);
+    stasis.wait_for_log(&["start", "battery"]);
+    upower.order(Order::Battery(false));
+    stasis.wait_for_log(&["start", "battery", "ac"]);
 }

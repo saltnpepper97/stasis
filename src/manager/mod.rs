@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::Power;
 use crate::step::{Step, StepName};
 
 use clock::Clock;
@@ -21,6 +22,10 @@ use sleep::{Preparing, Sleep};
 /// Something that happened. Events say what is true, never what to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
+    /// Stasis has its first settings, before UPower has answered.
+    Started,
+    /// The first answer from UPower counts as a change too.
+    PowerChanged(Power),
     /// There has been no input since `last_input`.
     Idle { last_input: Instant },
     /// There was input after a time without any.
@@ -67,6 +72,8 @@ pub struct Rules {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
+    RunOnStart,
+    RunOnPower(Power),
     Run(StepName),
     Resume(StepName),
     /// Tell the user that a step is about to run.
@@ -219,6 +226,8 @@ impl Manager {
 
     fn react(&mut self, event: Event, now: Instant) -> Vec<Action> {
         match event {
+            Event::Started => vec![Action::RunOnStart],
+            Event::PowerChanged(power) => vec![Action::RunOnPower(power)],
             Event::Idle { last_input } => {
                 self.clock.idle(last_input);
                 Vec::new()
@@ -533,6 +542,23 @@ mod tests {
         fn done(&mut self) -> Vec<(u64, Action)> {
             std::mem::take(&mut self.done)
         }
+    }
+
+    #[test]
+    fn startup_and_power_commands_leave_the_countdown_alone() {
+        let mut desk = Desk::new(&[(dim(), 10)]);
+        desk.send(Event::Started);
+        desk.wait_until(5).send(Event::PowerChanged(Power::Ac));
+        desk.wait_until(7).send(Event::PowerChanged(Power::Battery));
+        assert_eq!(
+            desk.wait_until(10).done(),
+            [
+                (0, Action::RunOnStart),
+                (5, Action::RunOnPower(Power::Ac)),
+                (7, Action::RunOnPower(Power::Battery)),
+                (10, Run(dim())),
+            ]
+        );
     }
 
     /// The example config from the spec.
