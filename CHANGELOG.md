@@ -15,6 +15,7 @@ Bad:  "Refactored SleepManager::prepare()." -->
 - Follows the lock state that logind reports, so lock screens from shells such as Noctalia work when they report it. Locking by hand also turns the screen off at its usual time.
 - `loginctl lock-session` runs your `lock` command.
 - Locks the screen before any sleep, whoever started it. `sleep { lock-first false }` turns that off, and `before` and `after` run your own commands around it.
+- `screen-off` turns all screens off and back on without commands on compositors that support it. For your own commands, set both `run` and `resume`.
 - `suspend` works without a `run` command.
 - Starts a fresh countdown after the computer wakes.
 - `stasis info` shows what Stasis is doing, which step comes next and when. `stasis info --json` prints the same for scripts.

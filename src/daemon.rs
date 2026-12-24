@@ -17,6 +17,7 @@ use crate::protocol::{Info, Reply, Request};
 use crate::saved;
 use crate::socket::{self, Asked, OpenError};
 use crate::sources::idle::{IdleWatch, When};
+use crate::sources::screens::Screens;
 use crate::sources::{apps, inhibitors, logind, upower, windows};
 use crate::step::{Step, StepName};
 use tokio::net::UnixListener;
@@ -60,6 +61,7 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
         mode,
         manager,
         idle,
+        screens: Screens::default(),
         runner: Runner::default(),
         notifier: Notifier::default(),
         allow_sleep,
@@ -68,6 +70,7 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
         window_news,
         open_apps: Vec::new(),
     };
+    daemon.watch_screens();
     daemon.watch_windows();
     if let Some(problem) = problem {
         daemon.show_mistake(problem.title, &problem.error);
@@ -80,6 +83,7 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
         by = daemon.run(events, power, open_apps, requests) => by,
         () = system_stops() => Ok("the system"),
     };
+    daemon.screens.stop().await;
     // Another Stasis may start from here on, even while a slow notification
     // service keeps this one waiting.
     if let Some(server) = server {
@@ -280,6 +284,7 @@ struct Daemon {
     mode: Mode,
     manager: Manager,
     idle: IdleWatch,
+    screens: Screens,
     runner: Runner,
     notifier: Notifier,
     /// Tells logind which sleep may go ahead.
@@ -305,6 +310,7 @@ impl Daemon {
     ) -> Result<&'static str, Box<dyn Error>> {
         loop {
             let event = tokio::select! {
+                () = self.screens.listen() => continue,
                 event = self.idle.next() => Some(event?),
                 Some(event) = events.recv() => Some(event),
                 Some(power) = power.recv() => {
@@ -466,12 +472,22 @@ impl Daemon {
             self.config = config;
         }
         self.mode = mode;
+        self.watch_screens();
         self.watch_windows();
         let held = held_by(self.settings(), &self.open_apps);
         let actions = self.manager.handle(held, Instant::now());
         self.carry_out(actions);
         self.idle.change(idle_when(&self.manager, self.settings()));
         self.publish();
+    }
+
+    fn watch_screens(&mut self) {
+        let needed = self
+            .settings()
+            .steps
+            .iter()
+            .any(|step| step.name == StepName::ScreenOff && step.run.is_none());
+        self.screens.watch(needed);
     }
 
     /// Asks for open windows only if the settings have a use for it, as every
@@ -533,6 +549,10 @@ impl Daemon {
             match action {
                 Action::Run(name) => {
                     let Some(step) = step(&name) else { continue };
+                    if name == StepName::ScreenOff && step.run.is_none() {
+                        self.screens.off();
+                        continue;
+                    }
                     let Some(work) = work(step) else { continue };
                     let job = Job {
                         label: name.to_string(),
@@ -545,6 +565,9 @@ impl Daemon {
                     }
                 }
                 Action::Resume(name) => {
+                    if name == StepName::ScreenOff {
+                        self.screens.on();
+                    }
                     if let Some(command) = step(&name).and_then(|step| step.resume.clone()) {
                         jobs.push(Job {
                             label: format!("{name} resume"),
@@ -649,6 +672,11 @@ fn answer(request: Request, manager: &Manager, now: Instant) -> (Option<Event>, 
 /// What a step does: its own command, or what Stasis can do without one.
 fn work(step: &StepConfig) -> Option<Work> {
     match (&step.run, &step.name) {
+        // An older saved config could have only the off command.
+        (Some(_), StepName::ScreenOff) if step.resume.is_none() => {
+            log!("screen-off needs both run and resume or neither");
+            None
+        }
         (Some(command), _) => Some(Work::Command(command.clone())),
         (None, StepName::Suspend) => Some(Work::Suspend),
         (None, _) => None,
@@ -683,7 +711,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_suspend_does_something_without_a_command() {
+    fn only_suspend_needs_a_job_without_a_command() {
         let step = |name, run: Option<&str>| StepConfig {
             name,
             at: Duration::from_secs(1),
@@ -696,6 +724,7 @@ mod tests {
         for name in [StepName::Lock, StepName::ScreenOff, custom] {
             assert_eq!(work(&step(name, None)), None);
         }
+        assert_eq!(work(&step(StepName::ScreenOff, Some("true"))), None);
         assert_eq!(work(&step(StepName::Suspend, None)), Some(Work::Suspend));
         assert_eq!(
             work(&step(StepName::Suspend, Some("zzz"))),

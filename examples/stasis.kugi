@@ -70,15 +70,12 @@ lock {
   warn { before 10s, message "Locking in 10 seconds" }
 }
 
-// The commands depend on your compositor. These are for niri. For others, change
-// both lines, with on or enable in resume:
-//   sway                run "swaymsg 'output * power off'"
-//   Hyprland            run "hyprctl dispatch 'hl.dsp.dpms({ action = \"disable\" })'"
-//   Hyprland up to 0.54 run "hyprctl dispatch dpms off"
+// Turns all screens off until you come back. On niri, also remove the two
+// marks inside the block. With your own commands, Stasis only runs those.
 ! screen-off {
   at 6m
-  run "niri msg action power-off-monitors"
-  resume "niri msg action power-on-monitors"
+  ! run "niri msg action power-off-monitors"
+  ! resume "niri msg action power-on-monitors"
 }
 
 // Works without a command, and then asks the system to suspend.

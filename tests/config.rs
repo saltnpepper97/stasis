@@ -79,7 +79,16 @@ fn mistakes_name_the_setting_and_the_line() {
     for (name, text, expected) in [
         ("typo", "lock { at 5m, rum \"x\" }", "rum"),
         ("no-run", "lock { at 5m }", "run"),
-        ("no-run-screen", "screen-off { at 5m }", "run"),
+        (
+            "no-run-screen",
+            r#"screen-off { at 5m, resume "true" }"#,
+            "run",
+        ),
+        (
+            "no-resume-screen",
+            r#"screen-off { at 5m, run "true" }"#,
+            "resume",
+        ),
         ("no-run-step", "step \"dim\" { at 5m }", "run"),
         ("quoted-time", "lock { at \"5m\", run \"x\" }", "lock.at"),
         ("zero", "lock { at 0s, run \"x\" }", "more than zero"),
@@ -88,6 +97,14 @@ fn mistakes_name_the_setting_and_the_line() {
         assert!(error.contains(expected), "{error}");
         assert!(error.contains(&format!("{name}.kugi:2")), "{error}");
     }
+}
+
+#[test]
+fn screen_off_works_without_commands() {
+    let config = load("screens", "screen-off { at 5m }").unwrap();
+    let step = &config.settings(&Mode::default()).steps[0];
+    assert_eq!(step.name, StepName::ScreenOff);
+    assert_eq!((&step.run, &step.resume), (&None, &None));
 }
 
 #[test]
@@ -185,7 +202,7 @@ fn steps_are_shown_in_the_order_they_run() {
         "shown",
         r#"
 suspend { at 1h30m }
-screen-off { at 5m, run "a" }
+screen-off { at 5m, run "a", resume "b" }
 step "dim" { at 90s, run "b" }
 lock { at 5m, run "c" }
 "#,

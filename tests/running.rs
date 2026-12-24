@@ -14,7 +14,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use bus::{App, Bus, Desktop, Logind, Notice, Notifications, Order, Portal, UPower};
-use compositor::{Compositor, EXT_WINDOWS, WLR_WINDOWS};
+use compositor::{Compositor, EXT_WINDOWS, Power::*, Screen::*, WLR_WINDOWS};
 
 /// How long to wait for something that should happen right away. Only a slow
 /// computer or a bug takes this long.
@@ -186,8 +186,8 @@ fn command(folder: &Folder, args: &[&str]) -> Command {
         .env("PATH", path)
         .env("XDG_RUNTIME_DIR", folder)
         .env("HOME", folder)
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("XDG_STATE_HOME")
+        .env("XDG_CONFIG_HOME", folder.join(".config"))
+        .env("XDG_STATE_HOME", folder.join(".local/state"))
         .env("WAYLAND_DISPLAY", folder.join("wayland"))
         .env_remove("WAYLAND_SOCKET")
         // Never the real ones. Nothing is there unless the test starts it.
@@ -264,7 +264,138 @@ fn a_screen_turned_off_by_hand_comes_back_on_input() {
     assert!(asked.elapsed() < ms(4000), "the signal came late");
     stasis.compositor.input();
     stasis.wait_for_log(&["off", "on"]);
+    assert_eq!(stasis.compositor.connections(), 1);
     wait_for("the extra timer to go", || stasis.compositor.timers() == 1);
+}
+
+fn with_screens(folder: Folder, config: &str) -> Stasis {
+    folder.write_config(config);
+    let compositor = Compositor::with_screens(&folder.0.join("wayland"));
+    let stasis = Stasis::launch_with(folder, compositor);
+    stasis.wait_until_ready();
+    stasis
+}
+
+#[test]
+fn screens_come_back_without_waiting_for_a_slow_command() {
+    let stasis = with_screens(
+        Folder::new("screens"),
+        r#"
+screen-off { at 300ms }
+step "slow" { at 300ms, run "echo slow >> $LOG; sleep 3" }
+"#,
+    );
+    let desk = &stasis.compositor;
+    stasis.wait_for_log(&["slow"]);
+    wait_for("both screens off", || desk.power() == [Off(5), Off(6)]);
+    desk.screen(Lit(5));
+    desk.screen(Plug(7));
+    wait_for("the new screen off", || desk.power().contains(&Off(7)));
+    let start = Instant::now();
+    desk.input();
+    wait_for("all screens on", || desk.power().contains(&On(7)));
+    assert!(start.elapsed() < ms(1000));
+    assert_eq!(desk.power(), [Off(5), Off(6), Off(7), On(5), On(6), On(7)]);
+}
+
+#[test]
+fn losing_two_screens_does_not_stop_the_third_coming_back() {
+    let mut stasis = with_screens(Folder::new("unplug"), "screen-off { at 1h }");
+    let desk = &stasis.compositor;
+    stasis.tell(&["run", "screen-off"]);
+    wait_for("both screens off", || desk.power().len() == 2);
+    desk.screen(Plug(7));
+    desk.screen(Unplug(5));
+    desk.screen(Failed(6));
+    wait_for("both controls gone", || desk.power().contains(&Destroy(6)));
+    assert_eq!(
+        desk.power(),
+        [Off(5), Off(6), Off(7), Destroy(5), Destroy(6)]
+    );
+    terminate(&stasis.daemon);
+    assert!(stasis.daemon.wait().unwrap().success());
+    wait_for("the last screen on", || desk.power().contains(&On(7)));
+    assert!(!desk.power().contains(&On(5)));
+}
+
+#[test]
+fn screens_come_back_on_stop() {
+    let mut stasis = with_screens(Folder::new("lights"), "screen-off { at 1h }");
+    stasis.tell(&["run", "screen-off"]);
+    wait_for("both screens off", || stasis.compositor.power().len() == 2);
+    stasis.tell(&["stop"]);
+    assert!(stasis.daemon.wait().unwrap().success());
+    wait_for("the connection to close", || {
+        stasis.compositor.power().contains(&Disconnected)
+    });
+    assert_eq!(
+        stasis.compositor.power(),
+        [Off(5), Off(6), On(5), On(6), Disconnected]
+    );
+}
+
+#[test]
+fn stopping_does_not_wait_forever_for_the_compositor() {
+    let mut stasis = with_screens(Folder::new("no-sync"), "screen-off { at 1h }");
+    stasis.tell(&["run", "screen-off"]);
+    wait_for("both screens off", || stasis.compositor.power().len() == 2);
+    stasis.compositor.stop_answering_sync();
+    terminate(&stasis.daemon);
+    wait_for("Stasis to stop", || {
+        stasis.daemon.try_wait().unwrap().is_some()
+    });
+    assert!(
+        stasis
+            .folder
+            .messages()
+            .contains("didn't confirm it got the requests")
+    );
+    assert!(
+        stasis
+            .compositor
+            .power()
+            .starts_with(&[Off(5), Off(6), On(5), On(6)])
+    );
+}
+
+#[test]
+fn only_the_settings_without_commands_need_screen_controls() {
+    let folder = Folder::new("outputs");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let upower = UPower::start(&bus);
+    let stasis = with_screens(
+        folder,
+        r#"
+screen-off { at 1h }
+on-battery { screen-off { run "echo off >> $LOG", resume "echo on >> $LOG" } }
+"#,
+    );
+    wait_for("the power source", || {
+        stasis.tell(&["info", "--json"]).contains(r#""power":"ac""#)
+    });
+    stasis.tell(&["run", "screen-off"]);
+    let desk = &stasis.compositor;
+    wait_for("both screens off", || desk.power().len() == 2);
+    upower.order(Order::Battery(true));
+    wait_for("the connection to close", || {
+        desk.power().contains(&Disconnected)
+    });
+    stasis.tell(&["run", "screen-off"]);
+    stasis.tell(&["pause"]);
+    stasis.wait_for_log(&["off", "on"]);
+    assert_eq!(desk.power(), [Off(5), Off(6), On(5), On(6), Disconnected]);
+    assert_eq!(desk.connections(), 2);
+}
+
+#[test]
+fn a_compositor_without_screen_controls_needs_commands() {
+    let stasis = Stasis::start("no-power", "screen-off { at 1h }");
+    for _ in 0..2 {
+        stasis.tell(&["run", "screen-off"]);
+        stasis.tell(&["reload"]);
+    }
+    let message = "screen-off needs run and resume on this compositor";
+    assert_eq!(stasis.folder.messages().matches(message).count(), 1);
 }
 
 #[test]
