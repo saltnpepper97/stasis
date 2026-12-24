@@ -1,26 +1,26 @@
 //! Lets apps ask Stasis itself to keep the computer awake, with
 //! `org.freedesktop.ScreenSaver`. If another program offers that already,
-//! Stasis stands in line for it.
+//! Stasis stands in line for it, and listens to what apps ask there.
 
 use std::collections::HashSet;
+use std::future::pending;
 
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use zbus::message::{Flags, Type};
 use zbus::{Connection, Message, MessageStream};
 
-use super::bus::{self, BUS};
+use super::bus::{self, BUS, BUS_PATH};
+use super::overheard::{Listener, Overheard};
 use crate::manager::{Event, Holder, Source};
 
-const SERVICE: &str = "org.freedesktop.ScreenSaver";
-const BUS_PATH: &str = "/org/freedesktop/DBus";
+pub const SERVICE: &str = "org.freedesktop.ScreenSaver";
 
 /// Lets a desktop that starts later take over, and waits until it leaves.
 const ALLOW_REPLACEMENT: u32 = 1;
-const IN_LINE: u32 = 2;
 
 /// A broken app must not fill the memory. More would change nothing, as one is
 /// enough to keep the computer awake.
-const MOST: usize = 100;
+pub const MOST: usize = 100;
 
 /// Sends the full list on every change, until the bus is out of reach.
 pub async fn watch(events: UnboundedSender<Event>) {
@@ -37,17 +37,20 @@ pub async fn watch(events: UnboundedSender<Event>) {
     send(Vec::new());
 }
 
-struct Request {
+pub struct Request {
     /// What the app ends it with.
-    cookie: u32,
+    pub cookie: u32,
     /// Its name on the bus, which it has as long as it is connected.
-    client: String,
-    holder: Holder,
+    pub client: String,
+    pub holder: Holder,
+    /// The bus name of the program that gave the number.
+    pub answered_by: String,
 }
 
-#[derive(Default)]
 struct Requests {
     list: Vec<Request>,
+    /// The bus name of Stasis.
+    me: String,
     last_cookie: u32,
     /// Whether apps that ask reach Stasis, and not another program.
     is_ours: bool,
@@ -55,26 +58,51 @@ struct Requests {
 
 async fn serve(send: &impl Fn(Vec<Holder>)) -> zbus::Result<()> {
     let bus = Connection::session().await?;
+    let mut listener = match Listener::start().await {
+        Ok(listener) => Some(listener),
+        Err(error) => {
+            log!("apps: can't hear what apps ask of other programs: {error}");
+            None
+        }
+    };
     // Listening comes first: a request may follow the name at once.
     let mut messages = MessageStream::from(&bus);
     let ask = (SERVICE, ALLOW_REPLACEMENT);
-    let reply = bus
-        .call_method(Some(BUS), BUS_PATH, Some(BUS), "RequestName", &ask)
+    bus.call_method(Some(BUS), BUS_PATH, Some(BUS), "RequestName", &ask)
         .await?;
-    if reply.body().deserialize::<u32>()? == IN_LINE {
-        log!("apps: another program answers {SERVICE}, so Stasis doesn't hear what apps ask there");
-    }
 
     let (gone, mut left) = unbounded_channel();
-    let mut requests = Requests::default();
+    let mut requests = Requests {
+        list: Vec::new(),
+        me: bus
+            .unique_name()
+            .map(ToString::to_string)
+            .unwrap_or_default(),
+        last_cookie: 0,
+        is_ours: false,
+    };
     // Until they leave the bus, even with nothing left to ask. Stopping halfway
     // can leave the bus listening for nothing, and it allows only so much.
     let mut watched: HashSet<String> = HashSet::new();
     loop {
         // Nothing here waits for an answer, as the bus stops reading when too
         // many messages are left.
+        let overheard = async {
+            match &mut listener {
+                Some(listener) => listener.next().await,
+                None => pending().await,
+            }
+        };
         let changed = tokio::select! {
             message = bus::next(&mut messages) => requests.hear(&bus, &message?).await?,
+            news = overheard => match news {
+                Ok(news) => requests.overhear(news),
+                Err(error) => {
+                    log!("apps: no longer hears what apps ask of other programs: {error}");
+                    listener = None;
+                    requests.overhear(Overheard::Owner(String::new()))
+                }
+            },
             Some(client) = left.recv() => {
                 watched.remove(&client);
                 requests.end(|request| request.client == client)
@@ -122,9 +150,31 @@ impl Requests {
                         .is_some_and(|member| member == "NameAcquired");
                 }
                 // The apps have to ask the new one now.
-                Ok(!self.is_ours && self.end(|_| true))
+                let me = self.me.clone();
+                Ok(!self.is_ours && self.end(|request| request.answered_by == me))
             }
             _ => Ok(false),
+        }
+    }
+
+    /// Returns whether the list changed. What Stasis itself answered is known
+    /// already, and may be newer than what the listener says.
+    fn overhear(&mut self, news: Overheard) -> bool {
+        let me = self.me.clone();
+        match news {
+            Overheard::Added(request) => {
+                let is_new = request.answered_by != me && self.list.len() < MOST;
+                if is_new {
+                    self.list.push(request);
+                }
+                is_new
+            }
+            Overheard::Ended { client, cookie } => self.end(|request| {
+                request.answered_by != me && request.client == client && request.cookie == cookie
+            }),
+            Overheard::Owner(owner) => {
+                self.end(|request| request.answered_by != me && request.answered_by != owner)
+            }
         }
     }
 
@@ -161,6 +211,7 @@ impl Requests {
                     cookie: self.last_cookie,
                     client: client.to_owned(),
                     holder: Holder::new(&name, &reason),
+                    answered_by: self.me.clone(),
                 });
                 Ok(Answer::Added(self.last_cookie))
             }
@@ -168,7 +219,12 @@ impl Requests {
                 let Ok(cookie) = call.body().deserialize::<u32>() else {
                     return Err(("InvalidArgs", "UnInhibit needs the number from Inhibit"));
                 };
-                if self.end(|request| request.cookie == cookie && request.client == client) {
+                let me = self.me.clone();
+                if self.end(|request| {
+                    request.answered_by == me
+                        && request.cookie == cookie
+                        && request.client == client
+                }) {
                     Ok(Answer::Ended)
                 } else {
                     Err(("InvalidArgs", "you have no request with this number"))
@@ -202,4 +258,30 @@ async fn leaves(bus: &Connection, client: &str) -> zbus::Result<()> {
         while !bus::new_owner(&bus::next(&mut owners).await?)?.is_empty() {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_owner_ends_only_what_others_answered() {
+        let request = |answered_by: &str| Request {
+            cookie: 1,
+            client: ":1.5".into(),
+            holder: Holder::default(),
+            answered_by: answered_by.into(),
+        };
+        let mut requests = Requests {
+            list: vec![request("me"), request("desktop")],
+            me: "me".into(),
+            last_cookie: 1,
+            is_ours: true,
+        };
+        assert!(!requests.overhear(Overheard::Owner("desktop".into())));
+        assert!(requests.overhear(Overheard::Owner(String::new())));
+        // Stasis hears first-hand when it loses its own.
+        assert_eq!(requests.list.len(), 1);
+        assert_eq!(requests.list[0].answered_by, "me");
+    }
 }

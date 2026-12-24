@@ -13,7 +13,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use bus::{App, Bus, Logind, Notice, Notifications, Order, UPower};
+use bus::{App, Bus, Desktop, Logind, Notice, Notifications, Order, UPower};
 use compositor::Compositor;
 
 /// How long to wait for something that should happen right away. Only a slow
@@ -1368,4 +1368,45 @@ fn what_an_app_could_never_end_holds_off_nothing() {
     // There is a limit, so a broken app can't fill the memory.
     let asked = (0..1000).take_while(|_| app.inhibit("many", "").is_ok());
     assert_eq!(asked.count(), 100);
+}
+
+#[test]
+fn stasis_hears_what_apps_ask_the_desktop() {
+    let folder = Folder::new("hears");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let desktop = Desktop::start(&bus);
+    let stasis = Stasis::start_in(folder, r#"suspend { at 1h, run "true" }"#);
+    let browser = App::start(&bus);
+    let blame = || stasis.tell(&["blame"]);
+    wait_for("Stasis to listen", || {
+        browser.inhibit("Firefox", "Playing video").unwrap();
+        blame().contains("  Firefox (Playing video), for")
+    });
+
+    let player = App::start(&bus);
+    assert!(player.inhibit("refused", "").is_err());
+    let film = player.inhibit("mpv", "film").unwrap();
+    let music = player.inhibit("mpv", "music").unwrap();
+    wait_for("both", || {
+        blame().contains("(film)") && blame().contains("(music)")
+    });
+    assert!(!blame().contains("refused"));
+
+    // Only the app itself can end it.
+    browser.uninhibit(film).unwrap();
+    player.uninhibit(music).unwrap();
+    wait_for("the end of the music", || !blame().contains("(music)"));
+    assert!(blame().contains("(film)"), "{}", blame());
+    drop(player);
+    wait_for("the end of the player", || !blame().contains("mpv"));
+    assert!(blame().contains("Firefox"));
+
+    // Now Stasis answers, and knows nothing of what the desktop was asked.
+    drop(desktop);
+    wait_for("the end of the desktop", || blame().starts_with("Nothing"));
+    let new = browser.inhibit("Firefox", "Again").unwrap();
+    wait_for("the hold", || blame().contains("(Again)"));
+    assert_eq!(blame().matches("Firefox").count(), 1, "{}", blame());
+    browser.uninhibit(new).unwrap();
+    wait_for("the end", || blame().starts_with("Nothing"));
 }

@@ -349,6 +349,49 @@ async fn serve_logind(
     }
 }
 
+/// A desktop that answers what apps ask, so Stasis can only listen. It stops
+/// once dropped.
+pub struct Desktop {
+    _stops: UnboundedSender<()>,
+}
+
+impl Desktop {
+    pub fn start(bus: &Bus) -> Self {
+        let (stops, mut stopped) = unbounded_channel::<()>();
+        bus.serve(
+            "org.freedesktop.ScreenSaver",
+            |bus, mut messages| async move {
+                let mut cookie = 0_u32;
+                loop {
+                    let message = tokio::select! {
+                        message = poll_fn(|cx| Pin::new(&mut messages).poll_next(cx)) => message,
+                        _ = stopped.recv() => return Ok(()),
+                    };
+                    let Some(message) = message.transpose()? else {
+                        return Ok(());
+                    };
+                    let header = message.header();
+                    match header.member().map(|member| member.as_str()) {
+                        Some("Inhibit") => {
+                            let (name, _): (String, String) = message.body().deserialize()?;
+                            if name == "refused" {
+                                let error = "org.freedesktop.DBus.Error.Failed";
+                                bus.reply_error(&header, error, &"no").await?;
+                            } else {
+                                cookie += 1;
+                                bus.reply(&header, &cookie).await?;
+                            }
+                        }
+                        Some("UnInhibit") => bus.reply(&header, &()).await?,
+                        _ => {}
+                    }
+                }
+            },
+        );
+        Self { _stops: stops }
+    }
+}
+
 /// An app that asks for the computer to stay awake. It leaves once dropped.
 pub struct App {
     bus: Connection,

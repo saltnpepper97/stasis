@@ -11,6 +11,7 @@ use zbus::{Connection, MatchRule, Message, MessageStream, OwnedVariant};
 
 pub const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 pub const BUS: &str = "org.freedesktop.DBus";
+pub const BUS_PATH: &str = "/org/freedesktop/DBus";
 
 pub async fn property(
     bus: &Connection,
@@ -28,14 +29,17 @@ pub async fn property(
 
 /// Hears when a service starts, stops or restarts.
 pub async fn owners(bus: &Connection, service: &str) -> zbus::Result<MessageStream> {
-    let owners = MatchRule::builder()
+    MessageStream::for_match_rule(owner_rule(service)?, bus, None).await
+}
+
+pub fn owner_rule(service: &str) -> zbus::Result<MatchRule<'_>> {
+    MatchRule::builder()
         .msg_type(Type::Signal)
         .sender(BUS)
         .interface(BUS)
         .member("NameOwnerChanged")
         .arg(0, service)
-        .build()?;
-    MessageStream::for_match_rule(owners, bus, None).await
+        .build()
 }
 
 /// The bus name that a service has now. Empty if it stopped.
