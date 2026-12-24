@@ -11,7 +11,13 @@ use std::time::{Duration, Instant};
 
 pub struct Compositor {
     inputs: Sender<()>,
-    timers: Arc<AtomicUsize>,
+    counts: Arc<Counts>,
+}
+
+#[derive(Default)]
+struct Counts {
+    timers: AtomicUsize,
+    idle: AtomicUsize,
 }
 
 impl Compositor {
@@ -19,8 +25,8 @@ impl Compositor {
     pub fn start(socket: &Path) -> Self {
         let listener = UnixListener::bind(socket).unwrap();
         let (inputs, input) = channel();
-        let timers = Arc::new(AtomicUsize::new(0));
-        let count = timers.clone();
+        let counts = Arc::new(Counts::default());
+        let shared = counts.clone();
         std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             // Short enough to be on time with input and timers.
@@ -32,9 +38,9 @@ impl Compositor {
                 last_input: Instant::now(),
             };
             // An error means that Stasis left.
-            let _ = client.serve(&input, &count);
+            let _ = client.serve(&input, &shared);
         });
-        Self { inputs, timers }
+        Self { inputs, counts }
     }
 
     /// Someone touches the keyboard or mouse.
@@ -44,7 +50,12 @@ impl Compositor {
 
     /// How many idle timers Stasis has.
     pub fn timers(&self) -> usize {
-        self.timers.load(Ordering::Relaxed)
+        self.counts.timers.load(Ordering::Relaxed)
+    }
+
+    /// How many of them have told Stasis that the user is idle.
+    pub fn idle_timers(&self) -> usize {
+        self.counts.idle.load(Ordering::Relaxed)
     }
 }
 
@@ -67,7 +78,7 @@ struct Client {
 }
 
 impl Client {
-    fn serve(&mut self, input: &Receiver<()>, timers: &AtomicUsize) -> std::io::Result<()> {
+    fn serve(&mut self, input: &Receiver<()>, counts: &Counts) -> std::io::Result<()> {
         let mut unread = Vec::new();
         loop {
             if input.try_recv().is_ok() {
@@ -93,9 +104,13 @@ impl Client {
                 let message: Vec<u8> = unread.drain(..length).collect();
                 self.answer(object, header & 0xffff, &message[8..])?;
             }
-            let is_timer = |(_, object): &&(u32, Object)| matches!(object, Object::Timer { .. });
-            let count = self.objects.iter().filter(is_timer).count();
-            timers.store(count, Ordering::Relaxed);
+            let timers = self.objects.iter().filter_map(|(_, object)| match object {
+                Object::Timer { idle, .. } => Some(*idle),
+                _ => None,
+            });
+            let idle = timers.clone().filter(|idle| *idle).count();
+            counts.timers.store(timers.count(), Ordering::Relaxed);
+            counts.idle.store(idle, Ordering::Relaxed);
         }
     }
 
