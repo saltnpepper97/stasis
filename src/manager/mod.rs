@@ -1408,6 +1408,10 @@ mod tests {
             desk.wait_until(295).done();
             desk.send(event.clone());
             assert!(desk.done().contains(&(295, EndWarning(Lock))), "{event:?}");
+            if matches!(event, Event::Paused { .. } | SLEEP) {
+                let later = desk.wait_until(1000).done();
+                assert!(!later.contains(&(585, Warn(Lock))), "{event:?}");
+            }
         }
         let mut desk = desk_with_warnings(&[(Lock, 10)]);
         desk.wait_until(295).done();
