@@ -347,3 +347,39 @@ async fn serve_logind(
         }
     }
 }
+
+/// An app that asks for the computer to stay awake. It leaves once dropped.
+pub struct App {
+    bus: Connection,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl App {
+    pub fn start(bus: &Bus) -> Self {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().build().unwrap();
+        let address = Builder::address(&*bus.address);
+        let bus = runtime.block_on(async { address.build().await.unwrap() });
+        Self { bus, runtime }
+    }
+
+    fn call<B: serde::Serialize + zbus::DynamicType>(
+        &self,
+        method: &str,
+        body: &B,
+    ) -> zbus::Result<zbus::Message> {
+        let path = "/org/freedesktop/ScreenSaver";
+        let name = Some("org.freedesktop.ScreenSaver");
+        let call = self.bus.call_method(name, path, name, method, body);
+        self.runtime.block_on(call)
+    }
+
+    /// Returns the number to end it with.
+    pub fn inhibit(&self, name: &str, reason: &str) -> zbus::Result<u32> {
+        self.call("Inhibit", &(name, reason))?.body().deserialize()
+    }
+
+    pub fn uninhibit(&self, cookie: u32) -> zbus::Result<()> {
+        self.call("UnInhibit", &(cookie,)).map(drop)
+    }
+}

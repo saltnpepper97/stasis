@@ -11,6 +11,8 @@ pub enum Source {
     /// The compositor stops the countdown by itself, and says nothing about the
     /// app that asked for it.
     Compositor,
+    /// It asked Stasis itself.
+    App,
     Logind,
 }
 
@@ -24,9 +26,14 @@ pub enum Blocks {
 impl Source {
     pub fn blocks(self) -> Blocks {
         match self {
-            Self::Compositor => Blocks::Everything,
+            Self::Compositor | Self::App => Blocks::Everything,
             Self::Logind => Blocks::Suspend,
         }
+    }
+
+    /// Whether Stasis has to stop the clock for it.
+    pub fn stops_clock(self) -> bool {
+        self.blocks() == Blocks::Everything && self != Self::Compositor
     }
 }
 

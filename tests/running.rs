@@ -13,7 +13,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use bus::{Bus, Logind, Notice, Notifications, Order, UPower};
+use bus::{App, Bus, Logind, Notice, Notifications, Order, UPower};
 use compositor::Compositor;
 
 /// How long to wait for something that should happen right away. Only a slow
@@ -1238,4 +1238,73 @@ fn a_logind_that_is_gone_or_silent_holds_off_nothing() {
     wait_for("the end of logind", || !held());
     let _logind = Logind::start(&bus);
     assert!(!held());
+}
+
+#[test]
+fn an_app_can_ask_stasis_itself_to_wait() {
+    let folder = Folder::new("asks");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let stasis = Stasis::start_in(folder, r#"step "dim" { at 1s, run "echo dim >> $LOG" }"#);
+    let browser = App::start(&bus);
+    let mut film = None;
+    wait_for("the service", || {
+        film = browser.inhibit("Firefox", "Playing video").ok();
+        film.is_some()
+    });
+    let film = film.unwrap();
+    wait_for("the hold", || stasis.tell(&["blame"]).contains("Firefox"));
+    let blame = stasis.tell(&["blame"]);
+    assert!(blame.contains("  Firefox (Playing video), for"), "{blame}");
+    assert!(!blame.contains("suspend only"), "{blame}");
+    assert!(stasis.tell(&["info"]).starts_with("Kept awake by Firefox"));
+
+    // Another app can't end it, and has one of its own.
+    let player = App::start(&bus);
+    assert!(player.uninhibit(film).is_err());
+    let music = player.inhibit("mpv", "").unwrap();
+    assert_ne!(music, film);
+    browser.uninhibit(film).unwrap();
+    assert!(browser.uninhibit(film).is_err());
+    let before = stasis.log().len();
+    sleep(ms(1500));
+    assert_eq!(stasis.log().len(), before);
+    assert!(stasis.tell(&["blame"]).contains("  mpv, for"));
+
+    // It is gone without a word, as after a crash.
+    drop(player);
+    let end = Instant::now();
+    wait_for("the end", || stasis.tell(&["blame"]).starts_with("Nothing"));
+    wait_for("the step", || stasis.log().len() == before + 1);
+    assert!(end.elapsed() >= ms(900), "it didn't start over");
+}
+
+#[test]
+fn a_desktop_can_take_over_what_apps_ask() {
+    let folder = Folder::new("desktop");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let stasis = Stasis::start_in(folder, r#"suspend { at 1h, run "true" }"#);
+    let app = App::start(&bus);
+    wait_for("the service", || app.inhibit("app", "").is_ok());
+    wait_for("the hold", || stasis.tell(&["blame"]).contains("app"));
+
+    // It takes the name and leaves at once, so Stasis is back after that.
+    let replace = "uint32:2";
+    let taken = Command::new("dbus-send")
+        .arg(format!("--bus=unix:path={}/bus", stasis.folder.0.display()))
+        .args([
+            "--print-reply",
+            "--dest=org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+        ])
+        .args([
+            "org.freedesktop.DBus.RequestName",
+            "string:org.freedesktop.ScreenSaver",
+            replace,
+        ])
+        .stdout(Stdio::null())
+        .status();
+    assert!(taken.unwrap().success());
+    wait_for("the end", || stasis.tell(&["blame"]).starts_with("Nothing"));
+    wait_for("the service again", || app.inhibit("again", "").is_ok());
+    wait_for("the hold", || stasis.tell(&["blame"]).contains("again"));
 }

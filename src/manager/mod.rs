@@ -95,7 +95,7 @@ pub enum State {
     Awake,
     /// The clock is running.
     Counting,
-    /// Nobody uses the computer, but something keeps it awake.
+    /// Something keeps the computer awake.
     Held,
     Paused,
     /// Wins over `Paused`, as both can be true.
@@ -165,6 +165,10 @@ impl Manager {
         self.holds().any(|hold| hold.source.blocks() == blocks)
     }
 
+    fn is_clock_held(&self) -> bool {
+        self.holds().any(|hold| hold.source.stops_clock())
+    }
+
     pub fn state(&self) -> State {
         if self.lock.is_locked() {
             State::Locked
@@ -191,7 +195,8 @@ impl Manager {
     /// The step that runs next and when, unless something has to happen first.
     pub fn next_step(&self) -> Option<(&StepName, Instant)> {
         // No step runs on the way into sleep.
-        if self.pause.is_some() || !matches!(self.sleep, Sleep::Awake) {
+        let stopped = self.pause.is_some() || self.is_clock_held();
+        if stopped || !matches!(self.sleep, Sleep::Awake) {
             return None;
         }
         self.clock.next()
@@ -268,7 +273,11 @@ impl Manager {
                 step.map(Action::Run).into_iter().collect()
             }
             Event::Holds { source, holders } => {
+                let was_held = self.is_clock_held();
                 holds::replace(&mut self.holds, source, holders, now);
+                if was_held && !self.is_clock_held() {
+                    self.clock.count_again(self.lock.is_locked(), now);
+                }
                 self.clock.hold_suspend(self.is_held(Blocks::Suspend), now);
                 Vec::new()
             }
@@ -1659,5 +1668,86 @@ mod tests {
         desk.send(app(Vec::new()));
         assert_eq!(desk.manager.state(), State::Awake);
         assert_eq!(desk.manager.status().holds.len(), 1);
+    }
+
+    fn film(plays: bool) -> Event {
+        Event::Holds {
+            source: Source::App,
+            holders: plays.then(Holder::default).into_iter().collect(),
+        }
+    }
+
+    #[test]
+    fn an_app_stops_the_clock_and_a_full_countdown_follows() {
+        let mut desk = spec_desk();
+        desk.wait_until(100).send(film(true));
+        assert_eq!(desk.manager.state(), State::Held);
+        assert_eq!(desk.wait_until(5000).done(), []);
+        assert_eq!(desk.manager.next_wake(), None);
+        desk.send(film(false));
+        assert_eq!(
+            desk.wait_until(5300).done(),
+            [(5240, Run(dim())), (5300, Run(Lock))]
+        );
+    }
+
+    #[test]
+    fn the_compositor_stops_the_countdown_without_help() {
+        // Its idle signal is what counts, even if the list is a moment behind.
+        let mut desk = spec_desk();
+        desk.wait_until(100).send(Event::Holds {
+            source: Source::Compositor,
+            holders: vec![Holder::default()],
+        });
+        assert_eq!(desk.wait_until(240).done(), [(240, Run(dim()))]);
+    }
+
+    #[test]
+    fn an_app_that_ends_does_not_light_up_the_screen() {
+        let mut desk = spec_desk();
+        desk.wait_until(250).send(film(true));
+        desk.wait_until(1000).send(film(false));
+        // It is still dimmed, and dimming twice could lose the old brightness.
+        assert_eq!(
+            desk.wait_until(1300).done(),
+            [(240, Run(dim())), (1300, Run(Lock))]
+        );
+
+        desk.wait_until(1400).send(film(true));
+        assert_eq!(desk.manager.state(), State::Locked);
+        assert_eq!(desk.wait_until(3000).done(), [(1360, Run(ScreenOff))]);
+        desk.send(film(false));
+        // Only the steps after the lock come again, with their gaps to it.
+        assert_eq!(
+            desk.wait_until(9000).done(),
+            [(3060, Run(ScreenOff)), (4500, Run(Suspend))]
+        );
+    }
+
+    #[test]
+    fn an_app_stops_no_lock_that_someone_asked_for() {
+        let mut desk = spec_desk();
+        desk.send(film(true));
+        desk.wait_until(10).send(Event::LockRequested);
+        assert_eq!(desk.done(), [(10, Run(Lock))]);
+
+        let mut desk = spec_desk();
+        desk.send(film(true));
+        desk.wait_until(10).send(SLEEP);
+        assert_eq!(desk.done(), [(10, Run(Lock))]);
+    }
+
+    #[test]
+    fn an_app_ends_a_warning_and_an_ignored_one_does_nothing() {
+        let mut desk = desk_with_warnings(&[(Lock, 10)]);
+        desk.wait_until(295).done();
+        desk.send(film(true));
+        assert_eq!(desk.done(), [(295, EndWarning(Lock))]);
+
+        let mut desk = spec_desk();
+        desk.manager.rules.inhibitors = false;
+        desk.wait_until(100).send(film(true));
+        desk.wait_until(200).send(film(false));
+        assert_eq!(desk.wait_until(240).done(), [(240, Run(dim()))]);
     }
 }

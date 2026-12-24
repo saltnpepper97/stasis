@@ -3,5 +3,6 @@
 pub mod bus;
 pub mod inhibitors;
 pub mod logind;
+pub mod screensaver;
 pub mod upower;
 pub mod wayland;
