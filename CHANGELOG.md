@@ -31,3 +31,4 @@ Bad:  "Refactored SleepManager::prepare()." -->
 - `on-battery { … }` changes only the settings you write in it while the computer runs on battery. A profile wins over it. Plugging in or unplugging starts a fresh countdown if it changes a setting. This needs UPower.
 - If your config has a mistake when Stasis starts, it uses the last one that worked, and `stasis info` shows what to fix. The copy is in `~/.local/state/stasis`.
 - On the first start, Stasis writes a config that locks the screen after 5 minutes and before sleep, using `hyprlock`, `swaylock` or `gtklock`, whichever it finds first. If your first config has a mistake, it does the same without touching your file.
+- `warn { before 10s, message "Locking in 10 seconds" }` in a step shows a notification before it. The step still runs exactly at its time, and any input closes the notification. `icon` is optional.

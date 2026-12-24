@@ -4,6 +4,7 @@ pub mod config;
 pub mod daemon;
 mod first;
 pub mod manager;
+mod notify;
 pub mod protocol;
 mod saved;
 pub mod socket;

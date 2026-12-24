@@ -7,7 +7,7 @@ use kugi::{Code, Data, Item, Label, Span, Style, Table};
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
 
 use crate::step::StepName;
-use crate::text::show_steps;
+use crate::text::{show_steps, show_time};
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,6 +33,7 @@ impl Config {
                     run: Some(locker.into()),
                     resume: None,
                     enabled: true,
+                    warn: None,
                 })
                 .into_iter()
                 .collect(),
@@ -144,6 +145,16 @@ pub struct StepConfig {
     pub resume: Option<String>,
     /// Whether it runs by itself.
     pub enabled: bool,
+    pub warn: Option<Warn>,
+}
+
+/// A notification before a step.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Warn {
+    pub before: Duration,
+    pub message: String,
+    pub icon: Option<String>,
 }
 
 /// Settings as written, in the file itself or in a profile. Later layers
@@ -171,6 +182,16 @@ struct Block {
     run: Option<String>,
     resume: Option<String>,
     enabled: Option<bool>,
+    warn: Option<WarnBlock>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct WarnBlock {
+    #[serde(deserialize_with = "some_time")]
+    before: Option<Duration>,
+    message: Option<String>,
+    icon: Option<String>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -197,30 +218,62 @@ impl Written {
             run,
             resume,
             enabled,
+            warn,
         } = later.block;
         let block = &mut self.block;
         block.at = at.or(block.at);
         block.run = run.or(block.run.take());
         block.resume = resume.or(block.resume.take());
         block.enabled = enabled.or(block.enabled);
+        if let Some(later) = warn {
+            let warn = block.warn.get_or_insert_default();
+            warn.before = later.before.or(warn.before);
+            warn.message = later.message.or(warn.message.take());
+            warn.icon = later.icon.or(warn.icon.take());
+        }
     }
 
     fn finish(self) -> Result<StepConfig, kugi::Error> {
         let Self { name, place, block } = self;
         let missing = |setting: &str, example: &str| {
-            let message = format!("{name} needs {setting}");
-            mistake(message, place).with_hint(format!("add something like {setting} {example}"))
+            let key = setting.split(' ').next().unwrap_or_default();
+            mistake(format!("{name} needs {setting}"), place)
+                .with_hint(format!("add something like {key} {example}"))
         };
         let at = block.at.ok_or_else(|| missing("at", "5m"))?;
         if block.run.is_none() && name != StepName::Suspend {
             return Err(missing("run", "\"a command\""));
         }
+        let warn = match block.warn {
+            Some(WarnBlock {
+                before,
+                message,
+                icon,
+            }) => {
+                let before = before.ok_or_else(|| missing("before in warn", "10s"))?;
+                if before >= at {
+                    let (before, at) = (show_time(before), show_time(at));
+                    let message = format!("{name} can't warn {before} before it runs at {at}");
+                    let hint = "make before in warn shorter than at";
+                    return Err(mistake(message, place).with_hint(hint));
+                }
+                let message =
+                    message.ok_or_else(|| missing("message in warn", "\"Locking soon\""))?;
+                Some(Warn {
+                    before,
+                    message,
+                    icon,
+                })
+            }
+            None => None,
+        };
         Ok(StepConfig {
             name,
             at,
             run: block.run,
             resume: block.resume,
             enabled: block.enabled.unwrap_or(true),
+            warn,
         })
     }
 }

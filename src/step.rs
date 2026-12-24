@@ -43,4 +43,6 @@ pub struct Step {
     /// Whether it runs by itself. If not, it can still be asked for, and the
     /// screen still locks before sleep.
     pub enabled: bool,
+    /// How long before it to warn the user, if at all.
+    pub warn: Option<Duration>,
 }
