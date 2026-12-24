@@ -679,3 +679,49 @@ profile "own" { inherit false }
     );
     assert!(load("unknown-event", r#"run-on { plug "true" }"#).is_err());
 }
+
+#[test]
+fn a_mistake_in_when_closed_names_both_choices() {
+    let error = load("lid-error", r#"lid { when-closed "wait" }"#).unwrap_err();
+    for word in ["when-closed", "pause", "run"] {
+        assert!(error.contains(word), "{error}");
+    }
+}
+
+#[test]
+fn lid_commands_can_stand_alone() {
+    load("lid-only", r#"lid { on-open "true" }"#).unwrap();
+}
+
+#[test]
+fn lid_settings_change_one_at_a_time() {
+    use config::WhenClosed::{Pause, Run};
+    let config = load(
+        "lid",
+        r#"
+lid { on-close "echo close", on-open "echo open" }
+on-battery { lid { when-closed "run", on-open "echo battery" } }
+profile "work" { lid { on-close "true" } }
+profile "empty" { inherit false }
+"#,
+    )
+    .unwrap();
+    assert_eq!(config.settings(&Mode::default()).lid.when_closed, Pause);
+    let lid = &config.settings(&on_battery(Some("work"))).lid;
+    assert_eq!(lid.on_open.as_deref(), Some("echo battery"));
+    assert_eq!(lid.on_close.as_deref(), Some("true"));
+    assert_eq!(lid.when_closed, Run);
+    assert_eq!(
+        config.settings(&on_battery(Some("empty"))).lid,
+        config::Lid::default()
+    );
+}
+
+#[test]
+fn copies_from_before_lid_settings_still_load() {
+    let settings: config::Settings = serde_json::from_str(
+        r#"{"steps":[],"sleep":{"lock_first":true,"before":null,"after":null}}"#,
+    )
+    .unwrap();
+    assert_eq!(settings.lid, config::Lid::default());
+}

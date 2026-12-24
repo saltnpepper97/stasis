@@ -155,6 +155,7 @@ pub struct Hold {
 #[serde(rename_all = "kebab-case")]
 pub enum Kind {
     Pause,
+    Lid,
     /// A program asked for it.
     App,
 }
@@ -195,8 +196,12 @@ impl Info {
             reason: None,
             since_ms: on_clock(pause.since),
         });
-        let app = |hold: manager::Hold| Hold {
-            kind: Kind::App,
+        let describe = |hold: manager::Hold| Hold {
+            kind: if hold.source == Source::Lid {
+                Kind::Lid
+            } else {
+                Kind::App
+            },
             name: hold.holder.name,
             source: Some(hold.source),
             blocks: hold.holder.blocks,
@@ -215,7 +220,7 @@ impl Info {
             paused_until_ms: pause.and_then(|pause| pause.until).map(on_clock),
             holds: pause_hold
                 .into_iter()
-                .chain(holds.into_iter().map(app))
+                .chain(holds.into_iter().map(describe))
                 .collect(),
             config_error: config_error.map(Into::into),
             steps: manager
@@ -299,6 +304,7 @@ mod tests {
             lock_first: true,
             before: false,
             inhibitors: true,
+            pause_on_close: true,
         };
         let mut manager = Manager::new(steps, rules);
         let now = Instant::now() + Duration::from_secs(60);

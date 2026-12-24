@@ -273,7 +273,12 @@ fn steps_line(info: &Info) -> String {
 fn holders(info: &Info, blocks: Blocks) -> String {
     let holds = info.holds.iter();
     let apps = holds.filter(|hold| hold.kind != Kind::Pause && hold.blocks == blocks);
-    apps.map(hold_name).collect::<Vec<_>>().join(", ")
+    apps.map(|hold| match hold.kind {
+        Kind::Lid => "the closed lid".into(),
+        _ => hold_name(hold),
+    })
+    .collect::<Vec<_>>()
+    .join(", ")
 }
 
 fn now_ms() -> u64 {
@@ -303,6 +308,7 @@ fn blame(holds: &[Hold], now_ms: u64) -> String {
 fn hold_name(hold: &Hold) -> String {
     match (&hold.name, hold.kind, hold.source) {
         (Some(name), _, _) => on_one_line(name),
+        (None, Kind::Lid, _) => "the lid is closed".into(),
         (None, Kind::Pause, _) => "your pause".into(),
         (None, _, Some(Source::Compositor)) => "an app, through the compositor".into(),
         (None, _, _) => "an app without a name".into(),

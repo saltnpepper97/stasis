@@ -117,11 +117,14 @@ pub async fn follow<T, F: Future<Output = zbus::Result<T>>>(
             }
             // Asking while it is gone would start it each time it stops.
             change = next(&mut owners) => {
-                if new_owner(&change?)?.is_empty() {
+                let (_, old, new): (String, String, String) = change?.body().deserialize()?;
+                if !old.is_empty() {
+                    // A reply from the old service may never come, or tell us
+                    // something that is no longer true.
+                    (question, patience) = (None, None);
                     hear(Heard::Gone);
-                } else {
-                    again = true;
                 }
+                again = !new.is_empty();
             }
         }
     }

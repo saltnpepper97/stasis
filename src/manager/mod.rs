@@ -30,6 +30,8 @@ pub enum Event {
     Idle { last_input: Instant },
     /// There was input after a time without any.
     Active,
+    /// Whether the lid is closed, or `None` if there is no reading.
+    Lid(Option<bool>),
     /// The lock command ended.
     LockCommandExited { succeeded: bool },
     /// What logind's `LockedHint` says about the screen.
@@ -68,6 +70,7 @@ pub struct Rules {
     pub before: bool,
     /// Whether other programs can ask for the computer to stay awake.
     pub inhibitors: bool,
+    pub pause_on_close: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +87,8 @@ pub enum Action {
     ExplainPauseEnd,
     /// Tell the user that nothing confirmed the lock.
     ExplainUnconfirmedLock,
+    RunOnClose,
+    RunOnOpen,
     RunBeforeSleep,
     RunAfterSleep,
     /// Let the computer sleep now.
@@ -128,11 +133,21 @@ pub struct Status {
     pub holds: Vec<Hold>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Lid {
+    Unknown,
+    Open,
+    /// A docked computer may have started like this.
+    AlreadyClosed,
+    Closed,
+}
+
 #[derive(Debug)]
 pub struct Manager {
     clock: Clock,
     lock: Lock,
     sleep: Sleep,
+    lid: Lid,
     rules: Rules,
     pause: Option<Pause>,
     /// Also those that don't count with these rules, as they may count later.
@@ -147,6 +162,7 @@ impl Manager {
             clock: Clock::new(steps),
             lock: Lock::default(),
             sleep: Sleep::default(),
+            lid: Lid::Unknown,
             rules,
             pause: None,
             holds: Vec::new(),
@@ -163,10 +179,12 @@ impl Manager {
         }
     }
 
-    /// What other programs keep the computer awake for.
+    /// What keeps the computer awake.
     fn holds(&self) -> impl Iterator<Item = &Hold> {
-        // Apps in the config didn't ask, so that setting isn't about them.
-        let counts = |hold: &&Hold| self.rules.inhibitors || hold.source == Source::Window;
+        // Only requests from programs can be turned off.
+        let counts = |hold: &&Hold| {
+            self.rules.inhibitors || matches!(hold.source, Source::Window | Source::Lid)
+        };
         self.holds.iter().filter(counts)
     }
 
@@ -232,6 +250,7 @@ impl Manager {
                 self.clock.idle(last_input);
                 Vec::new()
             }
+            Event::Lid(closed) => self.lid_changed(closed, now),
             Event::Active => resume(self.clock.active(self.lock.is_locked())),
             Event::LockCommandExited { succeeded } => {
                 let change = self.lock.command_exited(succeeded, now);
@@ -284,15 +303,51 @@ impl Manager {
                 step.map(Action::Run).into_iter().collect()
             }
             Event::Holds { source, holders } => {
-                let was_held = self.is_clock_held();
-                holds::replace(&mut self.holds, source, holders, now);
-                if was_held && !self.is_clock_held() {
-                    self.clock.count_again(self.lock.is_locked(), now);
-                }
-                self.clock.hold_suspend(self.is_held(Blocks::Suspend), now);
+                self.replace_holds(source, holders, now);
                 Vec::new()
             }
         }
+    }
+
+    fn lid_changed(&mut self, closed: Option<bool>, now: Instant) -> Vec<Action> {
+        let mut actions = Vec::new();
+        match (&self.lid, closed) {
+            (_, None) => self.lid = Lid::Unknown,
+            (Lid::Unknown, Some(true)) => self.lid = Lid::AlreadyClosed,
+            (Lid::Unknown, Some(false)) => self.lid = Lid::Open,
+            (Lid::Open, Some(true)) => {
+                self.lid = Lid::Closed;
+                actions.push(Action::RunOnClose);
+                if !self.rules.pause_on_close {
+                    self.clock.count_again(self.lock.is_locked(), now);
+                }
+            }
+            (Lid::Closed | Lid::AlreadyClosed, Some(false)) => {
+                actions.push(Action::RunOnOpen);
+                if self.lid == Lid::Closed && !self.rules.pause_on_close {
+                    actions.extend(self.restart(now));
+                }
+                self.lid = Lid::Open;
+            }
+            _ => return actions,
+        }
+        self.lid_hold(now);
+        actions
+    }
+
+    fn lid_hold(&mut self, now: Instant) {
+        let held = self.lid == Lid::Closed && self.rules.pause_on_close;
+        let holders = held.then(Holder::default).into_iter().collect();
+        self.replace_holds(Source::Lid, holders, now);
+    }
+
+    fn replace_holds(&mut self, source: Source, holders: Vec<Holder>, now: Instant) {
+        let was_held = self.is_clock_held();
+        holds::replace(&mut self.holds, source, holders, now);
+        if was_held && !self.is_clock_held() {
+            self.clock.count_again(self.lock.is_locked(), now);
+        }
+        self.clock.hold_suspend(self.is_held(Blocks::Suspend), now);
     }
 
     fn end_pause(&mut self, now: Instant) -> Vec<Action> {
@@ -311,6 +366,7 @@ impl Manager {
     /// one. A pause, a lock and a coming sleep stay as they are.
     pub fn reconfigure(&mut self, steps: Vec<Step>, rules: Rules, now: Instant) -> Vec<Action> {
         self.rules = rules;
+        self.lid_hold(now);
         let mut actions = resume(self.clock.replace(steps, self.lock.is_locked(), now));
         self.clock.hold_suspend(self.is_held(Blocks::Suspend), now);
         actions.extend(self.update_warnings(now));
@@ -487,6 +543,7 @@ mod tests {
                         lock_first,
                         before,
                         inhibitors: true,
+                        pause_on_close: true,
                     },
                 ),
                 start,
@@ -1291,6 +1348,7 @@ mod tests {
                 lock_first,
                 before,
                 inhibitors: true,
+                pause_on_close: true,
             };
             let actions = self
                 .manager
@@ -1389,6 +1447,7 @@ mod tests {
             lock_first: true,
             before: false,
             inhibitors: true,
+            pause_on_close: true,
         };
         desk.manager = Manager::new(steps, rules);
         desk.idle_from(0);
@@ -1443,6 +1502,7 @@ mod tests {
             lock_first: true,
             before: false,
             inhibitors: true,
+            pause_on_close: true,
         };
         desk.manager = Manager::new(steps, rules);
         desk.idle_from(0);
@@ -1560,6 +1620,7 @@ mod tests {
             lock_first: true,
             before: false,
             inhibitors: true,
+            pause_on_close: true,
         };
         desk.manager = Manager::new(steps, rules);
         desk.idle_from(0);
@@ -1802,5 +1863,69 @@ mod tests {
         desk.wait_until(100).send(film(true));
         desk.wait_until(200).send(film(false));
         assert_eq!(desk.wait_until(240).done(), [(240, Run(dim()))]);
+    }
+
+    const OPEN: Event = Event::Lid(Some(false));
+    const CLOSED: Event = Event::Lid(Some(true));
+
+    #[test]
+    fn a_closed_lid_stops_the_clock_even_when_apps_cannot() {
+        let mut desk = spec_desk();
+        desk.manager.rules.inhibitors = false;
+        desk.send(OPEN);
+        desk.wait_until(200).send(CLOSED);
+        desk.wait_until(300).send(CLOSED);
+        assert_eq!(desk.manager.status().holds[0].since, desk.at(200));
+        desk.wait_until(500).send(OPEN);
+        assert_eq!(
+            desk.wait_until(740).done(),
+            [
+                (200, Action::RunOnClose),
+                (500, Action::RunOnOpen),
+                (740, Run(dim()))
+            ]
+        );
+    }
+
+    #[test]
+    fn running_with_the_lid_closed_counts_from_closing_until_opening() {
+        let mut desk = spec_desk();
+        desk.manager.rules.pause_on_close = false;
+        desk.send(OPEN);
+        desk.wait_until(200).send(CLOSED);
+        desk.wait_until(450).send(OPEN);
+        assert_eq!(
+            desk.wait_until(690).done(),
+            [
+                (200, Action::RunOnClose),
+                (440, Run(dim())),
+                (450, Action::RunOnOpen),
+                (450, Resume(dim())),
+                (690, Run(dim()))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lid_already_closed_does_nothing_even_after_a_reload() {
+        let mut desk = spec_desk();
+        desk.send(CLOSED);
+        desk.reload(&[(dim(), 10)]);
+        desk.idle_from(0);
+        desk.send(CLOSED);
+        assert_eq!(desk.wait_until(10).done(), [(10, Run(dim()))]);
+        desk.send(OPEN);
+        assert_eq!(desk.done(), [(10, Action::RunOnOpen)]);
+    }
+
+    #[test]
+    fn a_closed_lid_stops_no_request_to_lock() {
+        for request in [Event::StepRequested(Lock), Event::LockRequested, SLEEP] {
+            let mut desk = spec_desk();
+            desk.send(OPEN);
+            desk.send(CLOSED);
+            desk.send(request);
+            assert_eq!(desk.done(), [(0, Action::RunOnClose), (0, Run(Lock))]);
+        }
     }
 }

@@ -10,6 +10,7 @@ Bad:  "Refactored SleepManager::prepare()." -->
 
 ### Added
 
+- Closing the lid pauses the countdown. Set `when-closed "run"` in `lid` to start a fresh countdown instead. Use `on-close` and `on-open` to run commands.
 - Runs your commands from `stasis.kugi` after you stop using the computer, and their `resume` commands when you come back.
 - Knows the screen is locked while your `lock` command runs. Input on the lock screen turns the screen back on, and then off again after the usual time. The `resume` command of `lock` waits until you unlock.
 - Follows the lock state that logind reports, so lock screens from shells such as Noctalia work when they report it. Locking by hand also turns the screen off at its usual time.
@@ -45,3 +46,7 @@ Bad:  "Refactored SleepManager::prepare()." -->
 - `log "info"` sets how much Stasis says. Choose `error`, `warn`, `info` (the usual amount) or `debug`.
 - `stasis log` shows the last 500 log lines, oldest first. Stasis keeps them in memory only.
 - `run-on` runs a command at startup and one for the power source when UPower first answers and whenever it changes.
+
+### Fixed
+
+- Stasis keeps following the power source if UPower restarts in the middle of a request.

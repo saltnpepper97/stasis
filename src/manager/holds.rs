@@ -16,6 +16,7 @@ pub enum Source {
     Logind,
     /// It has a window open, and is in the config.
     Window,
+    Lid,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
