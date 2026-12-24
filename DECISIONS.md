@@ -15,6 +15,13 @@ When a decision changes, add a new entry and mark the old one "Replaced by" with
 
 -->
 
+## 2026-12-24: The first config only locks the screen
+
+- **Why:** the spec wants a generated config but doesn't say what's in it. A computer that nobody set up should lock, but suspending it could interrupt someone's work
+- **Instead of:** also turning off the screen and suspending, or refusing to start
+- **Cost:** with none of the three lockers in `PATH`, Stasis runs without locking, and only the log and the written file say so
+- **Decided by:** owner
+
 ## 2026-12-24: The saved copy of the config is the finished result, not the files
 
 - **Why:** a config can include other files, and any of them can be the broken one. The result needs none of them

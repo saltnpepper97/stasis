@@ -118,8 +118,8 @@ pub struct Info {
     pub paused_until_ms: Option<u64>,
     /// What keeps the computer awake.
     pub holds: Vec<Hold>,
-    /// The mistake that kept Stasis from using your config when it started. It
-    /// uses the last one that worked instead.
+    /// What keeps Stasis from using your config since it started. It uses the
+    /// last one that worked instead, or else only locks the screen.
     pub config_error: Option<String>,
     /// The steps that run by themselves, the soonest first.
     pub steps: Vec<StepInfo>,

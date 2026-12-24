@@ -21,6 +21,36 @@ pub struct Config {
 }
 
 impl Config {
+    /// Settings that lock the screen and do nothing else. Without a locker, they
+    /// do nothing at all.
+    pub fn only_lock(at: Duration, locker: Option<&str>) -> Self {
+        let settings = || Settings {
+            steps: locker
+                .map(|locker| StepConfig {
+                    name: StepName::Lock,
+                    at,
+                    run: Some(locker.into()),
+                    resume: None,
+                    enabled: true,
+                })
+                .into_iter()
+                .collect(),
+            sleep: Sleep {
+                lock_first: true,
+                before: None,
+                after: None,
+            },
+        };
+        Self {
+            main: Plan {
+                ac: settings(),
+                battery: settings(),
+            },
+            profiles: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
     /// The settings to use now. Without a profile, or if it doesn't exist, the
     /// main ones.
     pub fn settings(&self, mode: &Mode) -> &Settings {
@@ -406,17 +436,14 @@ pub fn find() -> Result<String, String> {
     let path = path()?;
     // Any other problem, such as a folder that can't be read, shows on loading.
     if matches!(path.try_exists(), Ok(false)) {
-        return Err(format!(
-            "there is no config at {}. Copy examples/stasis.kugi there to start",
-            path.display()
-        ));
+        return Err(format!("there is no config at {}", path.display()));
     }
     let path = path.into_os_string().into_string();
     path.map_err(|_| "the config path isn't valid UTF-8".into())
 }
 
 /// Where the config lives.
-fn path() -> Result<PathBuf, &'static str> {
+pub fn path() -> Result<PathBuf, &'static str> {
     Ok(folder("XDG_CONFIG_HOME", ".config")?.join("stasis.kugi"))
 }
 

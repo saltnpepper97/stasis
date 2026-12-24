@@ -2,6 +2,7 @@ pub mod cli;
 pub mod commands;
 pub mod config;
 pub mod daemon;
+mod first;
 pub mod manager;
 pub mod protocol;
 mod saved;

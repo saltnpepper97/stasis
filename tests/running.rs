@@ -4,7 +4,9 @@
 mod compositor;
 mod upower;
 
+use std::fs::Permissions;
 use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc::{Receiver, channel};
@@ -66,6 +68,10 @@ impl Stasis {
 
     fn start_in(folder: Folder, config: &str) -> Self {
         folder.write_config(config);
+        Self::launch_in(folder)
+    }
+
+    fn launch_in(folder: Folder) -> Self {
         let (compositor, daemon) = launch(&folder);
         let stasis = Self {
             folder,
@@ -148,11 +154,14 @@ fn launch(folder: &Folder) -> (Compositor, Child) {
 
 fn command(folder: &Folder, args: &[&str]) -> Command {
     let folder = &folder.0;
+    // Pretend programs come before real ones.
+    let path = std::env::var("PATH").unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_stasis"));
     command
         .args(args)
         .env("LOG", folder.join("log"))
         .env("XDG_CONFIG_HOME", folder)
+        .env("PATH", format!("{}/bin:{path}", folder.display()))
         .env("XDG_RUNTIME_DIR", folder)
         .env("XDG_STATE_HOME", folder.join("state"))
         .env("WAYLAND_DISPLAY", folder.join("wayland"))
@@ -522,4 +531,44 @@ on-battery { step "dim" { at 3h } }
     let info = stasis.tell(&["info"]);
     assert!(info.contains("Steps: suspend at 4h"), "{info}");
     assert!(info.contains("there is no config"), "{info}");
+}
+
+/// A folder without a config, but with a pretend locker.
+fn first_start(name: &str) -> Folder {
+    let folder = Folder::new(name);
+    let locker = folder.0.join("bin/hyprlock");
+    std::fs::create_dir(folder.0.join("bin")).unwrap();
+    std::fs::write(&locker, "#!/bin/sh\necho locked >> $LOG; sleep 3\n").unwrap();
+    std::fs::set_permissions(&locker, Permissions::from_mode(0o755)).unwrap();
+    folder
+}
+
+#[test]
+fn the_first_start_writes_a_config_that_locks() {
+    let stasis = Stasis::launch_in(first_start("first"));
+    let file = stasis.folder.0.join("stasis/stasis.kugi");
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert!(written.contains("run \"hyprlock\""), "{written}");
+    let info = stasis.tell(&["info"]);
+    assert!(info.ends_with("Steps: lock at 5m"), "{info}");
+    stasis.tell(&["run", "lock"]);
+    stasis.wait_for_log(&["locked"]);
+}
+
+#[test]
+fn a_mistake_at_the_first_start_still_locks_and_stays_as_it_is() {
+    let folder = first_start("first-mistake");
+    folder.write_config("lok { at 5m }");
+    let mut stasis = Stasis::launch_in(folder);
+    let file = stasis.folder.0.join("stasis/stasis.kugi");
+    for _ in 0..2 {
+        let info = stasis.tell(&["info"]);
+        assert!(info.contains("Steps: lock at 5m"), "{info}");
+        assert!(info.contains("stasis.kugi:2"), "{info}");
+        // It isn't the user's config, so it isn't a copy of it either.
+        assert!(!stasis.folder.0.join("state").exists());
+        stasis.restart();
+    }
+    let text = std::fs::read_to_string(file).unwrap();
+    assert_eq!(text, ":: version 1\nlok { at 5m }");
 }
