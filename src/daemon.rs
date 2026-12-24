@@ -217,8 +217,8 @@ impl Daemon {
         let new = match load() {
             Ok(new) => new,
             Err(error) => {
-                if let Some(old) = &mut self.config_error {
-                    old.clone_from(&error);
+                if self.config_error.as_ref().is_some_and(|old| *old != error) {
+                    self.config_error = Some(error.clone());
                     self.publish();
                 }
                 let error = format!("not reloaded, so nothing changed\n{error}");

@@ -154,7 +154,8 @@ fn command(folder: &Folder, args: &[&str]) -> Command {
         .env("LOG", folder.join("log"))
         .env("XDG_CONFIG_HOME", folder)
         .env("XDG_RUNTIME_DIR", folder)
-        .env("XDG_STATE_HOME", folder.join("state"))
+        .env("HOME", folder)
+        .env_remove("XDG_STATE_HOME")
         .env("WAYLAND_DISPLAY", folder.join("wayland"))
         .env_remove("WAYLAND_SOCKET")
         // Never the real one. Nothing is there unless the test starts it.
@@ -351,7 +352,8 @@ fn a_reload_replaces_the_steps_and_a_mistake_changes_nothing() {
     let error = String::from_utf8(refused.stderr).unwrap();
     assert!(error.contains("stasis.kugi:2"), "{error}");
     assert!(lines.recv_timeout(ms(300)).is_err(), "nothing changed");
-    assert!(stasis.tell(&["info"]).contains("dim at"));
+    let info = stasis.tell(&["info"]);
+    assert!(info.ends_with("Steps: dim at 1s"), "{info}");
 
     stasis.folder.write_config(
         r#"
@@ -505,8 +507,14 @@ on-battery { step "dim" { at 3h } }
     stasis.tell(&["run", "dim"]);
     stasis.wait_for_log(&["dim"]);
     assert!(stasis.tell(&["profile", "tv"]).contains("dim at 2h"));
+    let lines = stasis.watch();
+    assert!(lines.recv_timeout(PATIENCE).unwrap().contains("kugi:2"));
+    while lines.recv_timeout(ms(300)).is_ok() {}
     stasis.folder.write_config("\nlok { at 5m }");
     assert!(!stasis.ask(&["reload"]).status.success());
+    assert!(lines.recv_timeout(PATIENCE).unwrap().contains("kugi:3"));
+    assert!(!stasis.ask(&["reload"]).status.success());
+    assert!(lines.recv_timeout(ms(300)).is_err(), "nothing changed");
     let info = stasis.tell(&["info"]);
     assert!(info.contains("stasis.kugi:3"), "{info}");
 
@@ -522,4 +530,18 @@ on-battery { step "dim" { at 3h } }
     let info = stasis.tell(&["info"]);
     assert!(info.contains("Steps: suspend at 4h"), "{info}");
     assert!(info.contains("there is no config"), "{info}");
+}
+
+#[test]
+fn trouble_with_the_copy_stops_nothing() {
+    let mut stasis = Stasis::start("copy", "suspend { at 1h }");
+    let copy = stasis.folder.0.join(".local/state/stasis/last-config.json");
+    std::fs::remove_file(&copy).unwrap();
+    std::fs::create_dir(&copy).unwrap();
+    stasis.restart();
+    let messages = stasis.folder.messages();
+    let place = copy.to_str().unwrap();
+    assert!(messages.contains("couldn't save a copy"), "{messages}");
+    assert!(messages.contains(place), "{messages}");
+    assert!(stasis.tell(&["info"]).ends_with("suspend at 1h"));
 }
