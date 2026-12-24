@@ -1,4 +1,4 @@
-//! A bus of its own, with a pretend UPower and a pretend notification service.
+//! A bus of its own, with a pretend UPower, logind and notification service.
 //! Needs `dbus-daemon`.
 
 use std::collections::HashMap;
@@ -17,6 +17,7 @@ use zbus::{Connection, MessageStream, Variant};
 
 const UPOWER: &str = "org.freedesktop.UPower";
 const NOTIFICATIONS: &str = "org.freedesktop.Notifications";
+const LOGIND: &str = "org.freedesktop.login1";
 const PATH: &str = "/org/freedesktop/UPower";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
@@ -275,6 +276,61 @@ async fn serve_power(
                     bus.request_name(UPOWER).await?;
                 }
             },
+            else => return Ok(()),
+        }
+    }
+}
+
+/// The part of logind that lists inhibitors: what, who, why and mode.
+pub struct Logind(UnboundedSender<Vec<[&'static str; 4]>>);
+
+impl Logind {
+    pub fn start(bus: &Bus) -> Self {
+        let (lists, received) = unbounded_channel();
+        bus.serve(LOGIND, |bus, messages| async move {
+            serve_logind(&bus, messages, received).await
+        });
+        Self(lists)
+    }
+
+    pub fn inhibitors(&self, list: &[[&'static str; 4]]) {
+        self.0.send(list.to_vec()).unwrap();
+    }
+}
+
+async fn serve_logind(
+    bus: &Connection,
+    mut messages: MessageStream,
+    mut lists: UnboundedReceiver<Vec<[&'static str; 4]>>,
+) -> zbus::Result<()> {
+    let mut list = Vec::new();
+    loop {
+        tokio::select! {
+            Some(message) = poll_fn(|cx| Pin::new(&mut messages).poll_next(cx)) => {
+                let message = message?;
+                let header = message.header();
+                if header.message_type() != Type::MethodCall {
+                    continue;
+                }
+                if header.member().is_some_and(|member| member == "ListInhibitors") {
+                    let full = |&[what, who, why, mode]: &[&'static str; 4]| {
+                        (what, who, why, mode, 1000_u32, 1_u32)
+                    };
+                    let list: Vec<_> = list.iter().map(full).collect();
+                    bus.reply(&header, &list).await?;
+                } else {
+                    let error = "org.freedesktop.DBus.Error.Failed";
+                    bus.reply_error(&header, error, &"not here").await?;
+                }
+            }
+            Some(new) = lists.recv() => {
+                list = new;
+                let changed = HashMap::<&str, Variant>::new();
+                let body = ("org.freedesktop.login1.Manager", changed, ["BlockInhibited"]);
+                let path = "/org/freedesktop/login1";
+                bus.emit_signal(None::<&str>, path, PROPERTIES, "PropertiesChanged", &body)
+                    .await?;
+            }
             else => return Ok(()),
         }
     }

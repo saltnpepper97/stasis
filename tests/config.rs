@@ -485,7 +485,7 @@ fn a_check_shows_what_a_battery_changes() {
     load("check-battery", &format!("{MAIN}{command}")).unwrap();
     let shown = stasis::cli::check(Some(&path)).unwrap();
     assert!(
-        shown.ends_with("On battery\nThe same times, but other commands"),
+        shown.ends_with("On battery\nThe same times, but other settings"),
         "{shown}"
     );
 }

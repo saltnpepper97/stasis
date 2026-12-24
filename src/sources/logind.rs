@@ -10,9 +10,9 @@ use zbus::{Connection, MatchRule, Message, MessageStream, OwnedFd, OwnedObjectPa
 use super::bus::{self, PROPERTIES, next};
 use crate::manager::Event;
 
-const LOGIND: &str = "org.freedesktop.login1";
-const LOGIND_PATH: &str = "/org/freedesktop/login1";
-const MANAGER: &str = "org.freedesktop.login1.Manager";
+pub const LOGIND: &str = "org.freedesktop.login1";
+pub const LOGIND_PATH: &str = "/org/freedesktop/login1";
+pub const MANAGER: &str = "org.freedesktop.login1.Manager";
 const SESSION: &str = "org.freedesktop.login1.Session";
 
 /// Sends events until logind or the bus is out of reach. Stasis works without

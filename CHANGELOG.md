@@ -36,3 +36,6 @@ Bad:  "Refactored SleepManager::prepare()." -->
 - A notification says when a timed pause ends. `notifications { resume false }` turns that off, and `icon` there changes the icon of all notifications.
 - If Stasis finds no locker when it starts for the first time, a notification says that the screen won't lock, and what to do.
 - Steps, including the lock, still run when whatever reads Stasis's messages goes away.
+- `stasis blame` shows what keeps the computer awake, such as a video player, and since when. `stasis info` and `stasis watch` say so too, with the new state `held`.
+- A program that asks logind not to go idle now holds off `suspend`, but nothing else. The time it takes doesn't count, so the computer doesn't suspend as soon as it is done.
+- `keep-awake { inhibitors false }` ignores what other programs ask for.

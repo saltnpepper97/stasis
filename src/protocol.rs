@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::config::{Mode, Power};
-use crate::manager::{Manager, State, Status};
+use crate::manager::{self, Blocks, Manager, Source, State, Status};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case", deny_unknown_fields)]
@@ -133,9 +133,26 @@ pub struct Next {
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hold {
-    pub kind: String,
-    pub blocks: String,
+    pub kind: Kind,
+    /// Who it is, if anyone says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Who told Stasis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
+    pub blocks: Blocks,
+    /// In the words of the program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub since_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Kind {
+    Pause,
+    /// A program asked for it.
+    App,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,7 +177,28 @@ impl Info {
             let future = at.saturating_duration_since(now);
             ms((since_1970 + future).saturating_sub(past))
         };
-        let Status { state, next, pause } = manager.status();
+        let Status {
+            state,
+            next,
+            pause,
+            holds,
+        } = manager.status();
+        let pause_hold = pause.map(|pause| Hold {
+            kind: Kind::Pause,
+            name: None,
+            source: None,
+            blocks: Blocks::Everything,
+            reason: None,
+            since_ms: on_clock(pause.since),
+        });
+        let app = |hold: manager::Hold| Hold {
+            kind: Kind::App,
+            name: hold.holder.name,
+            source: Some(hold.source),
+            blocks: hold.source.blocks(),
+            reason: hold.holder.reason,
+            since_ms: on_clock(hold.since),
+        };
         Self {
             v: 1,
             state,
@@ -171,13 +209,9 @@ impl Info {
                 at_ms: on_clock(at),
             }),
             paused_until_ms: pause.and_then(|pause| pause.until).map(on_clock),
-            holds: pause
-                .map(|pause| Hold {
-                    kind: "pause".into(),
-                    blocks: "everything".into(),
-                    since_ms: on_clock(pause.since),
-                })
+            holds: pause_hold
                 .into_iter()
+                .chain(holds.into_iter().map(app))
                 .collect(),
             config_error: config_error.map(Into::into),
             steps: manager
@@ -200,7 +234,7 @@ pub fn ms(time: Duration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manager::{Event, SleepRules};
+    use crate::manager::{Event, Rules};
     use crate::step::{Step, StepName};
 
     #[test]
@@ -256,9 +290,10 @@ mod tests {
             enabled: true,
             warn: None,
         }];
-        let rules = SleepRules {
+        let rules = Rules {
             lock_first: true,
             before: false,
+            inhibitors: true,
         };
         let mut manager = Manager::new(steps, rules);
         let now = Instant::now() + Duration::from_secs(60);

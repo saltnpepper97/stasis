@@ -42,6 +42,7 @@ impl Config {
                 before: None,
                 after: None,
             },
+            keep_awake: KeepAwake::default(),
             notifications: Notifications::default(),
         };
         Self {
@@ -116,7 +117,9 @@ pub struct Settings {
     /// In file order.
     pub steps: Vec<StepConfig>,
     pub sleep: Sleep,
-    /// Copies from before this setting don't have it.
+    /// Copies from before this setting don't have it, nor the next.
+    #[serde(default)]
+    pub keep_awake: KeepAwake,
     #[serde(default)]
     pub notifications: Notifications,
 }
@@ -144,6 +147,20 @@ impl Default for Notifications {
             resume: true,
             icon: "stasis".into(),
         }
+    }
+}
+
+/// What stops the countdown.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeepAwake {
+    /// Whether other programs can ask for it.
+    pub inhibitors: bool,
+}
+
+impl Default for KeepAwake {
+    fn default() -> Self {
+        Self { inhibitors: true }
     }
 }
 
@@ -188,6 +205,7 @@ struct Layer {
     suspend: Option<Block>,
     step: Vec<(String, Block)>,
     sleep: SleepBlock,
+    keep_awake: KeepAwakeBlock,
     notifications: NotificationsBlock,
     /// Only in the file itself, as is `profile`.
     on_battery: Option<Box<Layer>>,
@@ -222,6 +240,12 @@ struct SleepBlock {
     lock_first: Option<bool>,
     before: Option<String>,
     after: Option<String>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct KeepAwakeBlock {
+    inhibitors: Option<bool>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -429,6 +453,7 @@ fn refuse(table: &Table, key: &str, message: &str) -> Result<(), kugi::Error> {
 struct Draft {
     steps: Vec<Written>,
     sleep: SleepBlock,
+    keep_awake: KeepAwakeBlock,
     notifications: NotificationsBlock,
 }
 
@@ -436,6 +461,7 @@ impl Draft {
     fn read(layer: Layer, table: &Table) -> Result<Self, kugi::Error> {
         Ok(Self {
             sleep: layer.sleep.clone(),
+            keep_awake: layer.keep_awake.clone(),
             notifications: layer.notifications.clone(),
             steps: written(layer, table)?,
         })
@@ -447,6 +473,8 @@ impl Draft {
         sleep.lock_first = later.sleep.lock_first.or(sleep.lock_first);
         sleep.before = later.sleep.before.or(sleep.before.take());
         sleep.after = later.sleep.after.or(sleep.after.take());
+        let inhibitors = &mut self.keep_awake.inhibitors;
+        *inhibitors = later.keep_awake.inhibitors.or(*inhibitors);
         let (old, later_on) = (&mut self.notifications, later.notifications);
         old.resume = later_on.resume.or(old.resume);
         old.icon = later_on.icon.or(old.icon.take());
@@ -467,6 +495,9 @@ impl Draft {
                 lock_first: self.sleep.lock_first.unwrap_or(true),
                 before: self.sleep.before,
                 after: self.sleep.after,
+            },
+            keep_awake: KeepAwake {
+                inhibitors: self.keep_awake.inhibitors.unwrap_or(true),
             },
             notifications: Notifications {
                 resume: self.notifications.resume.unwrap_or(usual.resume),

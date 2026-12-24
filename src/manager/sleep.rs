@@ -2,19 +2,14 @@
 
 use std::time::{Duration, Instant};
 
+use super::Rules;
+
 /// How long the `lock` step waits for the `before` command.
 const BEFORE: Duration = Duration::from_secs(2);
 
 /// When to let the computer sleep whatever happens. logind stops waiting after
 /// 5 seconds by default.
 const LIMIT: Duration = Duration::from_secs(4);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SleepRules {
-    pub lock_first: bool,
-    /// Whether there is a command to run before sleep.
-    pub before: bool,
-}
 
 #[derive(Debug, Default)]
 pub enum Sleep {
@@ -35,7 +30,7 @@ pub struct Preparing {
 }
 
 impl Preparing {
-    pub fn new(id: u32, rules: SleepRules, now: Instant) -> Self {
+    pub fn new(id: u32, rules: Rules, now: Instant) -> Self {
         Self {
             id,
             began: now,

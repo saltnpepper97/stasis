@@ -6,15 +6,15 @@ use std::future::pending;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::commands::{Job, Runner, Work};
-use crate::config::{self, Config, Mode, NO_PROFILE, Power, Settings, StepConfig};
+use crate::config::{self, Config, KeepAwake, Mode, NO_PROFILE, Power, Settings, StepConfig};
 use crate::first;
-use crate::manager::{Action, Event, Manager, SleepRules, State, Status};
+use crate::manager::{Action, Event, Manager, Rules, State, Status};
 use crate::notify::{Lasts, Notification, Notifier};
 use crate::protocol::{Info, Reply, Request};
 use crate::saved;
 use crate::socket::{self, Asked, OpenError};
-use crate::sources::wayland::IdleWatch;
-use crate::sources::{logind, upower};
+use crate::sources::wayland::{IdleWatch, When};
+use crate::sources::{inhibitors, logind, upower};
 use crate::step::{Step, StepName};
 use tokio::net::UnixListener;
 use tokio::signal::unix::{SignalKind, signal};
@@ -35,12 +35,13 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
     // A profile that was forgotten shouldn't outlive a restart.
     let mode = Mode::default();
     let settings = config.settings(&mode);
-    let manager = Manager::new(steps(settings), sleep_rules(settings));
-    let idle = IdleWatch::connect(signal_after(&manager))?;
+    let manager = Manager::new(steps(settings), rules(settings));
+    let idle = IdleWatch::connect(idle_when(&manager, settings))?;
     log!("stasis: ready. Steps: {}", settings.order());
 
     let (sender, events) = mpsc::unbounded_channel();
     let (allow_sleep, sleep_allowed) = mpsc::unbounded_channel();
+    tokio::spawn(inhibitors::watch(sender.clone()));
     tokio::spawn(logind::watch(sender, sleep_allowed));
     let (sender, power) = mpsc::unbounded_channel();
     tokio::spawn(upower::watch(sender));
@@ -184,17 +185,26 @@ fn steps(settings: &Settings) -> Vec<Step> {
         .collect()
 }
 
-fn sleep_rules(settings: &Settings) -> SleepRules {
-    SleepRules {
+fn rules(settings: &Settings) -> Rules {
+    Rules {
         lock_first: settings.sleep.lock_first,
         before: settings.sleep.before.is_some(),
+        inhibitors: settings.keep_awake.inhibitors,
     }
 }
 
+/// All but how notifications look.
+fn what_runs(settings: &Settings) -> (&[StepConfig], &config::Sleep, &KeepAwake) {
+    (&settings.steps, &settings.sleep, &settings.keep_awake)
+}
+
 /// A step sooner than the usual signal needs the signal sooner too.
-fn signal_after(manager: &Manager) -> Duration {
+fn idle_when(manager: &Manager, settings: &Settings) -> When {
     let shortest = manager.shortest_wait();
-    shortest.map_or(IDLE_SIGNAL, |wait| wait.min(IDLE_SIGNAL))
+    When {
+        after: shortest.map_or(IDLE_SIGNAL, |wait| wait.min(IDLE_SIGNAL)),
+        inhibitors: settings.keep_awake.inhibitors,
+    }
 }
 
 /// Makes sure this is the only Stasis, and opens the socket. Stasis works
@@ -378,10 +388,9 @@ impl Daemon {
             power: Some(power),
             ..self.mode.clone()
         };
-        // Without a change to what runs, a loose plug shouldn't restart the
-        // clock.
-        let (new, old) = (self.config.settings(&mode), self.settings());
-        if new.steps == old.steps && new.sleep == old.sleep {
+        // Without a change to what runs and when, a loose plug shouldn't restart
+        // the clock.
+        if what_runs(self.config.settings(&mode)) == what_runs(self.settings()) {
             self.mode = mode;
             self.publish();
             return;
@@ -400,14 +409,14 @@ impl Daemon {
         let new = new.settings(&mode);
         let actions = self
             .manager
-            .reconfigure(steps(new), sleep_rules(new), Instant::now());
+            .reconfigure(steps(new), rules(new), Instant::now());
         // Whatever the old settings started is undone by their own commands.
         self.carry_out(actions);
         if let Some(config) = config {
             self.config = config;
         }
         self.mode = mode;
-        self.idle.change(signal_after(&self.manager));
+        self.idle.change(idle_when(&self.manager, self.settings()));
         self.publish();
     }
 
@@ -625,9 +634,10 @@ mod tests {
 
     #[test]
     fn requests_become_what_was_asked_for() {
-        let rules = SleepRules {
+        let rules = Rules {
             lock_first: true,
             before: false,
+            inhibitors: true,
         };
         let lock = Step {
             name: StepName::Lock,

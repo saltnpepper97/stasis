@@ -1,0 +1,59 @@
+//! What other programs say keeps the computer awake.
+
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+
+/// Where Stasis heard about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Source {
+    /// The compositor stops the countdown by itself, and says nothing about the
+    /// app that asked for it.
+    Compositor,
+    Logind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Blocks {
+    Everything,
+    Suspend,
+}
+
+impl Source {
+    pub fn blocks(self) -> Blocks {
+        match self {
+            Self::Compositor => Blocks::Everything,
+            Self::Logind => Blocks::Suspend,
+        }
+    }
+}
+
+/// A program that wants the computer to stay awake, as far as it is known.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Holder {
+    pub name: Option<String>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hold {
+    pub source: Source,
+    pub holder: Holder,
+    /// Since when Stasis knows of it.
+    pub since: Instant,
+}
+
+/// Each source always sends its full list, so nothing can be left behind.
+pub fn replace(holds: &mut Vec<Hold>, source: Source, holders: Vec<Holder>, now: Instant) {
+    let mut old: Vec<_> = holds.extract_if(.., |hold| hold.source == source).collect();
+    holds.extend(holders.into_iter().map(|holder| {
+        let known = old.iter().position(|hold| hold.holder == holder);
+        known.map(|place| old.remove(place)).unwrap_or(Hold {
+            source,
+            holder,
+            since: now,
+        })
+    }));
+}
