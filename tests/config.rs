@@ -1,12 +1,26 @@
 use std::time::Duration;
 
-use stasis::config::{self, Config, StepConfig};
+use stasis::config::{self, Config, Mode, Power, StepConfig};
 use stasis::step::StepName;
 
 fn load(name: &str, text: &str) -> Result<Config, String> {
     let path = format!("{}/{name}.kugi", env!("CARGO_TARGET_TMPDIR"));
     std::fs::write(&path, format!(":: version 1\n{text}")).unwrap();
     config::load(&path).map_err(|error| error.to_string())
+}
+
+fn with_profile(name: &str) -> Mode {
+    Mode {
+        profile: Some(name.into()),
+        ..Mode::default()
+    }
+}
+
+fn on_battery(profile: Option<&str>) -> Mode {
+    Mode {
+        profile: profile.map(Into::into),
+        power: Some(Power::Battery),
+    }
 }
 
 #[test]
@@ -29,7 +43,7 @@ lock { at 5m, run "hyprlock" }
         enabled: true,
     };
     assert_eq!(
-        config.settings(None).steps,
+        config.settings(&Mode::default()).steps,
         [
             step(StepName::Suspend, 30, "zzz", None),
             step(StepName::Custom("dim".into()), 4, "dim", Some("undim")),
@@ -51,7 +65,7 @@ step "b" { at 5m, run "b" }
     .unwrap();
 
     let names: Vec<_> = config
-        .settings(None)
+        .settings(&Mode::default())
         .steps
         .iter()
         .map(|s| s.name.to_string())
@@ -78,13 +92,20 @@ fn mistakes_name_the_setting_and_the_line() {
 #[test]
 fn suspend_works_without_a_command() {
     let config = load("no-run-suspend", "suspend { at 30m }").unwrap();
-    assert_eq!(config.settings(None).steps[0].run, None);
+    assert_eq!(config.settings(&Mode::default()).steps[0].run, None);
 }
 
 #[test]
 fn the_example_loads() {
     let example = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/stasis.kugi");
-    assert_eq!(config::load(example).unwrap().settings(None).steps.len(), 3);
+    assert_eq!(
+        config::load(example)
+            .unwrap()
+            .settings(&Mode::default())
+            .steps
+            .len(),
+        3
+    );
 }
 
 #[test]
@@ -92,7 +113,7 @@ fn the_screen_locks_before_sleep_unless_told_otherwise() {
     let config = |name, text| load(name, text).unwrap();
 
     let usual = config("sleep-usual", "");
-    let usual = &usual.settings(None).sleep;
+    let usual = &usual.settings(&Mode::default()).sleep;
     assert!(usual.lock_first);
     assert_eq!((&usual.before, &usual.after), (&None, &None));
 
@@ -100,7 +121,7 @@ fn the_screen_locks_before_sleep_unless_told_otherwise() {
         "sleep-set",
         r#"sleep { lock-first false, before "a", after "b" }"#,
     );
-    let set = &set.settings(None).sleep;
+    let set = &set.settings(&Mode::default()).sleep;
     assert!(!set.lock_first);
     assert_eq!(
         (&set.before, &set.after),
@@ -121,11 +142,14 @@ lock { at 5m, run "c" }
     )
     .unwrap();
     assert_eq!(
-        config.settings(None).order(),
+        config.settings(&Mode::default()).order(),
         "dim at 1m 30s → screen-off at 5m → lock at 5m → suspend at 1h 30m"
     );
     assert_eq!(
-        load("shown-none", "").unwrap().settings(None).order(),
+        load("shown-none", "")
+            .unwrap()
+            .settings(&Mode::default())
+            .order(),
         "none"
     );
 }
@@ -134,7 +158,7 @@ lock { at 5m, run "c" }
 fn a_problem_in_switched_off_config_is_a_warning() {
     let text = "! lock { at 5m, at 6m, run \"x\" }\nsuspend { at 5m }";
     let config = load("off", text).unwrap();
-    assert_eq!(config.settings(None).steps.len(), 1);
+    assert_eq!(config.settings(&Mode::default()).steps.len(), 1);
     assert_eq!(config.warnings.len(), 1);
     assert!(
         config.warnings[0].contains("off.kugi:2"),
@@ -160,7 +184,7 @@ fn names_of_built_in_steps_are_reserved() {
         let text = format!("step \"{name}\" {{ at 5m, run \"x\" }}");
         let config = load("free", &text).unwrap();
         assert_eq!(
-            config.settings(None).steps[0].name,
+            config.settings(&Mode::default()).steps[0].name,
             StepName::Custom(name.into())
         );
     }
@@ -190,13 +214,13 @@ fn a_step_can_be_turned_off() {
     let text = "lock { at 5m, run \"x\", enabled false }\nsuspend { at 6m, enabled true }";
     let config = load("enabled", text).unwrap();
     let enabled: Vec<_> = config
-        .settings(None)
+        .settings(&Mode::default())
         .steps
         .iter()
         .map(|step| step.enabled)
         .collect();
     assert_eq!(enabled, [false, true]);
-    assert_eq!(config.settings(None).order(), "suspend at 6m");
+    assert_eq!(config.settings(&Mode::default()).order(), "suspend at 6m");
 }
 
 const MAIN: &str = r#"
@@ -219,10 +243,16 @@ profile "tv" {
     let config = load("profile", &format!("{MAIN}{profile}")).unwrap();
     assert_eq!(config.profiles().collect::<Vec<_>>(), ["tv"]);
     let main = load("profile-main", MAIN).unwrap();
-    assert_eq!(config.settings(None), main.settings(None));
-    assert_eq!(config.settings(Some("gone")), main.settings(None));
+    assert_eq!(
+        config.settings(&Mode::default()),
+        main.settings(&Mode::default())
+    );
+    assert_eq!(
+        config.settings(&with_profile("gone")),
+        main.settings(&Mode::default())
+    );
 
-    let tv = config.settings(Some("tv"));
+    let tv = config.settings(&with_profile("tv"));
     assert_eq!(
         tv.order(),
         "music at 6m → dim at 10m → suspend at 30m",
@@ -243,7 +273,7 @@ profile "tv" {
 fn a_profile_can_start_from_nothing() {
     let profile = "profile \"bare\" { inherit false, suspend { at 1h } }";
     let config = load("bare", &format!("{MAIN}{profile}")).unwrap();
-    let bare = config.settings(Some("bare"));
+    let bare = config.settings(&with_profile("bare"));
     assert_eq!(bare.steps.len(), 1);
     assert_eq!(bare.order(), "suspend at 1h");
     assert_eq!((&bare.sleep.before, &bare.sleep.after), (&None, &None));
@@ -310,15 +340,18 @@ fn steps_from_other_files_keep_the_order_of_the_includes() {
     let lock = "lock { at 5m, run \"x\" }";
     let text = format!("include a\ninclude b\ninclude c\n{lock}");
     let config = load_with("includes", &files, &text);
-    assert_eq!(names(config.settings(None)), ["a", "b", "c", "lock"]);
+    assert_eq!(
+        names(config.settings(&Mode::default())),
+        ["a", "b", "c", "lock"]
+    );
 
     let text = format!("step \"m\" {{ at 5m, run \"x\" }}\n{lock}\ninclude a");
     let config = load_with("include-last", &files, &text);
-    assert_eq!(names(config.settings(None)), ["m", "lock", "a"]);
+    assert_eq!(names(config.settings(&Mode::default())), ["m", "lock", "a"]);
 
     let text = "step \"m\" { at 5m, run \"x\" }\ninclude b\nstep \"n\" { at 5m, run \"x\" }";
     let config = load_with("include-between", &files, text);
-    assert_eq!(names(config.settings(None)), ["m", "b", "n"]);
+    assert_eq!(names(config.settings(&Mode::default())), ["m", "b", "n"]);
 }
 
 #[test]
@@ -327,7 +360,10 @@ fn steps_of_a_profile_keep_the_order_of_the_includes() {
     let (first, second) = (format!("\n\n\n{}", step("first")), step("second"));
     let files = [("a", first.as_str()), ("b", second.as_str())];
     let config = load_with("profile-includes", &files, "include a\ninclude b");
-    assert_eq!(names(config.settings(Some("p"))), ["first", "second"]);
+    assert_eq!(
+        names(config.settings(&with_profile("p"))),
+        ["first", "second"]
+    );
 }
 
 #[test]
@@ -342,7 +378,7 @@ profile "all" {
 profile "nothing" { }
 "#;
     let config = load("wins", text).unwrap();
-    let all = config.settings(Some("all"));
+    let all = config.settings(&with_profile("all"));
     let lock = StepConfig {
         name: StepName::Lock,
         at: Duration::from_secs(360),
@@ -355,9 +391,9 @@ profile "nothing" { }
     assert_eq!(all.sleep.before.as_deref(), Some("g"));
     assert_eq!(all.sleep.after.as_deref(), Some("h"));
 
-    let main = config.settings(None);
+    let main = config.settings(&Mode::default());
     assert!(!main.sleep.lock_first && !main.steps[0].enabled);
-    assert_eq!(config.settings(Some("nothing")), main);
+    assert_eq!(config.settings(&with_profile("nothing")), main);
 }
 
 #[test]
@@ -386,6 +422,83 @@ fn a_missing_name_is_a_mistake() {
             "in-profile",
             "profile \"a\" { step { dim { at 5m } } }",
             "step needs a name",
+        ),
+    ] {
+        let error = load(name, text).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        assert!(error.contains(&format!("{name}.kugi:2")), "{error}");
+    }
+}
+
+const BATTERY: &str = r#"
+on-battery {
+  step "dim" { at 1m }
+  lock { at 2m }
+  sleep { before "low" }
+}
+profile "tv" { lock { at 9m } }
+profile "bare" { inherit false, suspend { at 1h } }
+"#;
+
+#[test]
+fn a_battery_changes_only_what_it_mentions_and_a_profile_wins() {
+    let config = load("battery", &format!("{MAIN}{BATTERY}")).unwrap();
+    let order = |mode: &Mode| config.settings(mode).order();
+    let ac = Mode {
+        power: Some(Power::Ac),
+        ..Mode::default()
+    };
+    assert_eq!(order(&ac), "dim at 4m → lock at 5m → suspend at 30m");
+    assert_eq!(order(&Mode::default()), order(&ac), "without UPower");
+    let battery = config.settings(&on_battery(None));
+    assert_eq!(battery.order(), "dim at 1m → lock at 2m → suspend at 30m");
+    assert_eq!(battery.sleep.before.as_deref(), Some("low"));
+    assert_eq!(battery.sleep.after.as_deref(), Some("b"));
+
+    assert_eq!(
+        order(&with_profile("tv")),
+        "dim at 4m → lock at 9m → suspend at 30m"
+    );
+    let tv = order(&on_battery(Some("tv")));
+    assert_eq!(tv, "dim at 1m → lock at 9m → suspend at 30m");
+    // It starts from nothing, so the battery changes nothing.
+    let bare = config.settings(&on_battery(Some("bare")));
+    assert_eq!(bare, config.settings(&with_profile("bare")));
+    assert_eq!(bare.order(), "suspend at 1h");
+}
+
+#[test]
+fn a_check_shows_what_a_battery_changes() {
+    load("check-battery", &format!("{MAIN}{BATTERY}")).unwrap();
+    let path = format!("{}/check-battery.kugi", env!("CARGO_TARGET_TMPDIR"));
+    let shown = stasis::cli::check(Some(&path)).unwrap();
+    assert!(
+        shown.contains("\n\nOn battery\nSteps: dim at 1m"),
+        "{shown}"
+    );
+    assert!(shown.contains("\n\nProfile tv on battery\n"), "{shown}");
+    assert!(!shown.contains("bare on battery"), "{shown}");
+}
+
+#[test]
+fn mistakes_on_battery_show_on_loading() {
+    for (name, text, expected) in [
+        ("b-new", "on-battery { lock { at 5m } }", "lock needs run"),
+        (
+            "b-inherit",
+            "on-battery { inherit false }",
+            "only works in a profile",
+        ),
+        (
+            "b-profile",
+            "on-battery { profile \"a\" { } }",
+            "inside on-battery",
+        ),
+        ("b-twice", "on-battery { on-battery { } }", "inside itself"),
+        (
+            "b-in-p",
+            "profile \"a\" { on-battery { } }",
+            "inside a profile",
         ),
     ] {
         let error = load(name, text).unwrap_err();

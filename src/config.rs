@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use kugi::{Code, Data, Item, Label, Span, Style, Table};
-use serde::{Deserialize, Deserializer, de::Error};
+use serde::{Deserialize, Deserializer, Serialize, de::Error};
 
 use crate::step::StepName;
 use crate::text::show_steps;
@@ -12,20 +12,24 @@ use crate::text::show_steps;
 #[derive(Debug, PartialEq, Eq)]
 pub struct Config {
     /// What applies without a profile.
-    main: Settings,
+    main: Plan,
     /// What applies with each profile, main settings included.
-    profiles: Vec<(String, Settings)>,
+    profiles: Vec<(String, Plan)>,
     /// Problems that didn't stop the config from loading.
     pub warnings: Vec<String>,
 }
 
 impl Config {
-    /// The settings with a profile. Without one, or if it doesn't exist, the
+    /// The settings to use now. Without a profile, or if it doesn't exist, the
     /// main ones.
-    pub fn settings(&self, profile: Option<&str>) -> &Settings {
+    pub fn settings(&self, mode: &Mode) -> &Settings {
         let mut profiles = self.profiles.iter();
-        let found = profiles.find(|(name, _)| Some(name.as_str()) == profile);
-        found.map_or(&self.main, |(_, settings)| settings)
+        let found = profiles.find(|(name, _)| Some(name) == mode.profile.as_ref());
+        let plan = found.map_or(&self.main, |(_, plan)| plan);
+        match mode.power {
+            Some(Power::Battery) => &plan.battery,
+            Some(Power::Ac) | None => &plan.ac,
+        }
     }
 
     pub fn has_profile(&self, name: &str) -> bool {
@@ -35,6 +39,28 @@ impl Config {
     pub fn profiles(&self) -> impl Iterator<Item = &str> {
         self.profiles.iter().map(|(name, _)| name.as_str())
     }
+}
+
+/// What decides which settings apply.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Mode {
+    pub profile: Option<String>,
+    /// `None` until something says.
+    pub power: Option<Power>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Power {
+    Ac,
+    Battery,
+}
+
+/// The settings for each power source.
+#[derive(Debug, PartialEq, Eq)]
+struct Plan {
+    ac: Settings,
+    battery: Settings,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -82,7 +108,8 @@ struct Layer {
     suspend: Option<Block>,
     step: Vec<(String, Block)>,
     sleep: SleepBlock,
-    /// Only in the file itself.
+    /// Only in the file itself, as is `profile`.
+    on_battery: Option<Box<Layer>>,
     profile: Vec<(String, Layer)>,
     /// Only in a profile.
     inherit: Option<bool>,
@@ -195,22 +222,27 @@ pub fn load(path: &str) -> Result<Config, kugi::LoadError> {
     })
 }
 
-type Profiles = Vec<(String, Settings)>;
+type Profiles = Vec<(String, Plan)>;
 
-/// Works out the main settings and those with each profile, so that a mistake
+/// Works out the settings for every profile and power source, so that a mistake
 /// in any of them shows on loading.
-fn resolve(mut file: Layer, table: &Table) -> Result<(Settings, Profiles), kugi::Error> {
-    if let Some(inherit) = table.get("inherit") {
-        let message = "inherit only works in a profile";
-        return Err(mistake(message, inherit.origin));
-    }
+fn resolve(mut file: Layer, table: &Table) -> Result<(Plan, Profiles), kugi::Error> {
+    refuse(table, "inherit", "inherit only works in a profile")?;
+    let on_battery = file.on_battery.take();
     let profiles = std::mem::take(&mut file.profile);
-    let sleep = file.sleep.clone();
-    let steps = written(file, table)?;
-    let main = settings(steps.clone(), sleep.clone())?;
+    let ac = Draft::read(file, table)?;
+    let mut battery = ac.clone();
+    if let Some(layer) = on_battery
+        && let Some(Data::Block(table)) = table.get("on-battery").map(|item| &item.data)
+    {
+        refuse(table, "inherit", "inherit only works in a profile")?;
+        refuse(table, "profile", "a profile can't be inside on-battery")?;
+        refuse(table, "on-battery", "on-battery can't be inside itself")?;
+        battery.change(Draft::read(*layer, table)?);
+    }
 
     let mut resolved = Vec::new();
-    for ((name, profile), (_, item)) in profiles.into_iter().zip(labeled(table, "profile")?) {
+    for ((name, layer), (_, item)) in profiles.into_iter().zip(labeled(table, "profile")?) {
         if name.is_empty() {
             return Err(unnamed("profile", item.origin));
         }
@@ -222,43 +254,75 @@ fn resolve(mut file: Layer, table: &Table) -> Result<(Settings, Profiles), kugi:
         let Data::Block(table) = &item.data else {
             continue;
         };
-        if let Some(nested) = table.get("profile") {
-            let message = "a profile can't be inside another one";
-            return Err(mistake(message, nested.origin));
-        }
-        let (mut steps, mut sleep) = match profile.inherit {
+        refuse(table, "profile", "a profile can't be inside another one")?;
+        refuse(table, "on-battery", "on-battery can't be inside a profile")?;
+        let (mut ac, mut battery) = match layer.inherit {
             Some(false) => Default::default(),
-            _ => (steps.clone(), sleep.clone()),
+            _ => (ac.clone(), battery.clone()),
         };
-        let later = profile.sleep.clone();
-        sleep = SleepBlock {
-            lock_first: later.lock_first.or(sleep.lock_first),
-            before: later.before.or(sleep.before),
-            after: later.after.or(sleep.after),
-        };
-        for step in written(profile, table)? {
-            match steps.iter_mut().find(|earlier| earlier.name == step.name) {
-                Some(earlier) => earlier.change(step),
-                None => steps.push(step),
-            }
-        }
-        resolved.push((name, settings(steps, sleep)?));
+        let profile = Draft::read(layer, table)?;
+        ac.change(profile.clone());
+        battery.change(profile);
+        resolved.push((name, plan(ac, battery)?));
     }
-    Ok((main, resolved))
+    Ok((plan(ac, battery)?, resolved))
 }
 
-fn settings(steps: Vec<Written>, sleep: SleepBlock) -> Result<Settings, kugi::Error> {
-    Ok(Settings {
-        steps: steps
-            .into_iter()
-            .map(Written::finish)
-            .collect::<Result<_, _>>()?,
-        sleep: Sleep {
-            lock_first: sleep.lock_first.unwrap_or(true),
-            before: sleep.before,
-            after: sleep.after,
-        },
+fn plan(ac: Draft, battery: Draft) -> Result<Plan, kugi::Error> {
+    Ok(Plan {
+        ac: ac.finish()?,
+        battery: battery.finish()?,
     })
+}
+
+/// Makes a setting in the wrong place a mistake.
+fn refuse(table: &Table, key: &str, message: &str) -> Result<(), kugi::Error> {
+    match table.get(key) {
+        Some(item) => Err(mistake(message, item.origin)),
+        None => Ok(()),
+    }
+}
+
+/// Settings that later layers can still change.
+#[derive(Clone, Default)]
+struct Draft {
+    steps: Vec<Written>,
+    sleep: SleepBlock,
+}
+
+impl Draft {
+    fn read(layer: Layer, table: &Table) -> Result<Self, kugi::Error> {
+        Ok(Self {
+            sleep: layer.sleep.clone(),
+            steps: written(layer, table)?,
+        })
+    }
+
+    /// Changes what a later layer mentions.
+    fn change(&mut self, later: Draft) {
+        let sleep = &mut self.sleep;
+        sleep.lock_first = later.sleep.lock_first.or(sleep.lock_first);
+        sleep.before = later.sleep.before.or(sleep.before.take());
+        sleep.after = later.sleep.after.or(sleep.after.take());
+        for step in later.steps {
+            match self.steps.iter_mut().find(|old| old.name == step.name) {
+                Some(old) => old.change(step),
+                None => self.steps.push(step),
+            }
+        }
+    }
+
+    fn finish(self) -> Result<Settings, kugi::Error> {
+        let steps = self.steps.into_iter().map(Written::finish);
+        Ok(Settings {
+            steps: steps.collect::<Result<_, _>>()?,
+            sleep: Sleep {
+                lock_first: self.sleep.lock_first.unwrap_or(true),
+                before: self.sleep.before,
+                after: self.sleep.after,
+            },
+        })
+    }
 }
 
 /// The steps of one layer. Those at the same time run in file order, with

@@ -4,6 +4,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::config::{Mode, Power};
 use crate::manager::{Manager, State, Status};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +111,8 @@ pub struct Info {
     pub state: State,
     /// Null with the main settings.
     pub profile: Option<String>,
+    /// Null if nothing says, as without UPower.
+    pub power: Option<Power>,
     pub next: Option<Next>,
     /// Null without a pause, and during one that has no set end.
     pub paused_until_ms: Option<u64>,
@@ -141,7 +144,7 @@ pub struct StepInfo {
 
 impl Info {
     /// `now` and `clock` are the same moment, on the two clocks.
-    pub fn new(manager: &Manager, profile: Option<&str>, now: Instant, clock: SystemTime) -> Self {
+    pub fn new(manager: &Manager, mode: &Mode, now: Instant, clock: SystemTime) -> Self {
         let since_1970 = clock.duration_since(UNIX_EPOCH).unwrap_or_default();
         let on_clock = |at: Instant| {
             let past = now.saturating_duration_since(at);
@@ -152,7 +155,8 @@ impl Info {
         Self {
             v: 1,
             state,
-            profile: profile.map(Into::into),
+            profile: mode.profile.clone(),
+            power: mode.power,
             next: next.map(|(step, at)| Next {
                 step: step.as_str().into(),
                 at_ms: on_clock(at),
@@ -252,10 +256,10 @@ mod tests {
         manager.handle(Event::Idle { last_input }, now);
         let line = |reply: &Reply| serde_json::to_string(reply).unwrap();
 
-        let counting = Reply::info(Info::new(&manager, None, now, clock));
+        let counting = Reply::info(Info::new(&manager, &Mode::default(), now, clock));
         assert_eq!(
             line(&counting),
-            r#"{"ok":true,"v":1,"state":"counting","profile":null,"next":{"step":"lock","at_ms":1290000},"paused_until_ms":null,"holds":[],"steps":[{"step":"lock","after_ms":300000}]}"#
+            r#"{"ok":true,"v":1,"state":"counting","profile":null,"power":null,"next":{"step":"lock","at_ms":1290000},"paused_until_ms":null,"holds":[],"steps":[{"step":"lock","after_ms":300000}]}"#
         );
         assert_eq!(
             serde_json::from_str::<Reply>(&line(&counting)).unwrap(),
@@ -264,9 +268,13 @@ mod tests {
 
         let until = Some(now + Duration::from_secs(5));
         manager.handle(Event::Paused { until }, now - Duration::from_secs(1));
+        let tv = Mode {
+            profile: Some("tv".into()),
+            power: Some(Power::Battery),
+        };
         assert_eq!(
-            line(&Reply::info(Info::new(&manager, Some("tv"), now, clock))),
-            r#"{"ok":true,"v":1,"state":"paused","profile":"tv","next":null,"paused_until_ms":1005000,"holds":[{"kind":"pause","blocks":"everything","since_ms":999000}],"steps":[{"step":"lock","after_ms":300000}]}"#
+            line(&Reply::info(Info::new(&manager, &tv, now, clock))),
+            r#"{"ok":true,"v":1,"state":"paused","profile":"tv","power":"battery","next":null,"paused_until_ms":1005000,"holds":[{"kind":"pause","blocks":"everything","since_ms":999000}],"steps":[{"step":"lock","after_ms":300000}]}"#
         );
 
         assert_eq!(line(&Reply::done()), r#"{"ok":true}"#);

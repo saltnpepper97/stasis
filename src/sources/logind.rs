@@ -2,22 +2,18 @@
 //! asks it to suspend.
 
 use std::collections::HashMap;
-use std::future::poll_fn;
-use std::pin::Pin;
 
-use futures_core::Stream;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use zbus::message::Type;
 use zbus::{Connection, MatchRule, Message, MessageStream, OwnedFd, OwnedObjectPath, OwnedVariant};
 
+use super::bus::{self, PROPERTIES, next};
 use crate::manager::Event;
 
 const LOGIND: &str = "org.freedesktop.login1";
 const LOGIND_PATH: &str = "/org/freedesktop/login1";
 const MANAGER: &str = "org.freedesktop.login1.Manager";
 const SESSION: &str = "org.freedesktop.login1.Session";
-const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
-const BUS: &str = "org.freedesktop.DBus";
 
 /// Sends events until logind or the bus is out of reach. Stasis works without
 /// them, only with less to go on, so that is logged and nothing more. After
@@ -38,14 +34,7 @@ async fn listen(
     allow_sleep: &mut UnboundedReceiver<u32>,
 ) -> zbus::Result<()> {
     let bus = Connection::system().await?;
-    let owners = MatchRule::builder()
-        .msg_type(Type::Signal)
-        .sender(BUS)
-        .interface(BUS)
-        .member("NameOwnerChanged")
-        .arg(0, LOGIND)
-        .build()?;
-    let mut owners = MessageStream::for_match_rule(owners, &bus, None).await?;
+    let mut owners = bus::owners(&bus, LOGIND).await?;
 
     let mut sleeps = 0;
     // Once for each logind, as an update may restart it.
@@ -87,9 +76,7 @@ async fn listen(
                     }
                 }
                 change = next(&mut owners) => {
-                    let change = change?;
-                    let body = change.body();
-                    let (_, _, owner): (&str, &str, &str) = body.deserialize()?;
+                    let owner = bus::new_owner(&change?)?;
                     if owner.is_empty() {
                         let _ = events.send(Event::LogindLost);
                     } else if owner != session.logind {
@@ -200,23 +187,7 @@ async fn delay_sleep(bus: &Connection) -> Option<OwnedFd> {
 }
 
 async fn property(bus: &Connection, path: &str, name: &str) -> zbus::Result<OwnedVariant> {
-    let reply = bus
-        .call_method(
-            Some(LOGIND),
-            path,
-            Some(PROPERTIES),
-            "Get",
-            &(SESSION, name),
-        )
-        .await?;
-    reply.body().deserialize()
-}
-
-/// The next signal, or an error once the connection is gone.
-async fn next(signals: &mut MessageStream) -> zbus::Result<Message> {
-    poll_fn(|cx| Pin::new(&mut *signals).poll_next(cx))
-        .await
-        .unwrap_or_else(|| Err(zbus::Error::Failure("the system bus went away".into())))
+    bus::property(bus, LOGIND, path, SESSION, name).await
 }
 
 /// What a signal from the session means, if it matters here.
