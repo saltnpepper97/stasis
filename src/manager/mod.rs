@@ -3,6 +3,7 @@
 //! desktop.
 
 mod clock;
+mod holds;
 mod lock;
 mod sleep;
 
@@ -13,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use crate::step::{Step, StepName};
 
 use clock::Clock;
+pub use holds::{Blocks, Hold, Holder, Source};
 use lock::{Change, Lock};
-pub use sleep::SleepRules;
 use sleep::{Preparing, Sleep};
 
 /// Something that happened. Events say what is true, never what to do.
@@ -46,6 +47,22 @@ pub enum Event {
     Unpaused,
     /// The user wants a step to run now.
     StepRequested(StepName),
+    /// All programs that keep the computer awake, as far as one source knows.
+    Holds {
+        source: Source,
+        holders: Vec<Holder>,
+    },
+}
+
+/// The settings that aren't steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rules {
+    /// Whether to lock before any sleep.
+    pub lock_first: bool,
+    /// Whether there is a command to run before sleep.
+    pub before: bool,
+    /// Whether other programs can ask for the computer to stay awake.
+    pub inhibitors: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +95,8 @@ pub enum State {
     Awake,
     /// The clock is running.
     Counting,
+    /// Nobody uses the computer, but something keeps it awake.
+    Held,
     Paused,
     /// Wins over `Paused`, as both can be true.
     Locked,
@@ -99,6 +118,7 @@ pub struct Status {
     /// The step that runs next and when.
     pub next: Option<(StepName, Instant)>,
     pub pause: Option<Pause>,
+    pub holds: Vec<Hold>,
 }
 
 #[derive(Debug)]
@@ -106,20 +126,23 @@ pub struct Manager {
     clock: Clock,
     lock: Lock,
     sleep: Sleep,
-    sleep_rules: SleepRules,
+    rules: Rules,
     pause: Option<Pause>,
+    /// Also those that don't count with these rules, as they may count later.
+    holds: Vec<Hold>,
     /// The steps whose warnings show now.
     warned: Vec<StepName>,
 }
 
 impl Manager {
-    pub fn new(steps: Vec<Step>, sleep_rules: SleepRules) -> Self {
+    pub fn new(steps: Vec<Step>, rules: Rules) -> Self {
         Self {
             clock: Clock::new(steps),
             lock: Lock::default(),
             sleep: Sleep::default(),
-            sleep_rules,
+            rules,
             pause: None,
+            holds: Vec::new(),
             warned: Vec::new(),
         }
     }
@@ -129,7 +152,17 @@ impl Manager {
             state: self.state(),
             next: self.next_step().map(|(name, at)| (name.clone(), at)),
             pause: self.pause,
+            holds: self.holds().cloned().collect(),
         }
+    }
+
+    /// What other programs keep the computer awake for.
+    fn holds(&self) -> impl Iterator<Item = &Hold> {
+        self.holds.iter().filter(|_| self.rules.inhibitors)
+    }
+
+    fn is_held(&self, blocks: Blocks) -> bool {
+        self.holds().any(|hold| hold.source.blocks() == blocks)
     }
 
     pub fn state(&self) -> State {
@@ -137,6 +170,8 @@ impl Manager {
             State::Locked
         } else if self.pause.is_some() {
             State::Paused
+        } else if self.is_held(Blocks::Everything) {
+            State::Held
         } else if self.clock.is_counting() {
             State::Counting
         } else {
@@ -205,8 +240,8 @@ impl Manager {
                 lock.map(|step| self.run(step, now)).into_iter().collect()
             }
             Event::SleepComing { id } => {
-                self.sleep = Sleep::Preparing(Preparing::new(id, self.sleep_rules, now));
-                let before = self.sleep_rules.before.then_some(Action::RunBeforeSleep);
+                self.sleep = Sleep::Preparing(Preparing::new(id, self.rules, now));
+                let before = self.rules.before.then_some(Action::RunBeforeSleep);
                 before.into_iter().collect()
             }
             Event::BeforeSleepExited => {
@@ -232,6 +267,11 @@ impl Manager {
                 let step = self.clock.run_now(&name);
                 step.map(Action::Run).into_iter().collect()
             }
+            Event::Holds { source, holders } => {
+                holds::replace(&mut self.holds, source, holders, now);
+                self.clock.hold_suspend(self.is_held(Blocks::Suspend), now);
+                Vec::new()
+            }
         }
     }
 
@@ -249,14 +289,10 @@ impl Manager {
 
     /// Follows a new config from now on. The actions still belong to the old
     /// one. A pause, a lock and a coming sleep stay as they are.
-    pub fn reconfigure(
-        &mut self,
-        steps: Vec<Step>,
-        sleep_rules: SleepRules,
-        now: Instant,
-    ) -> Vec<Action> {
-        self.sleep_rules = sleep_rules;
+    pub fn reconfigure(&mut self, steps: Vec<Step>, rules: Rules, now: Instant) -> Vec<Action> {
+        self.rules = rules;
         let mut actions = resume(self.clock.replace(steps, self.lock.is_locked(), now));
+        self.clock.hold_suspend(self.is_held(Blocks::Suspend), now);
         actions.extend(self.update_warnings(now));
         actions
     }
@@ -279,8 +315,7 @@ impl Manager {
 
         // Without a lock to wait for, or after a failed one, there is nothing
         // left to cover the screen.
-        let sure =
-            !self.sleep_rules.lock_first || !self.lock.is_locked() || self.lock.is_covered(now);
+        let sure = !self.rules.lock_first || !self.lock.is_locked() || self.lock.is_covered(now);
         if (sure && !preparing.before_runs) || preparing.out_of_time(now) {
             if !sure {
                 actions.push(Action::ExplainUnsureSleep);
@@ -299,7 +334,7 @@ impl Manager {
             }
             Some(Change::Unlocked) => {
                 if let Sleep::Preparing(preparing) = &mut self.sleep {
-                    preparing.lock_done = !self.sleep_rules.lock_first;
+                    preparing.lock_done = !self.rules.lock_first;
                 }
                 resume(self.clock.restart(false, now))
             }
@@ -426,7 +461,14 @@ mod tests {
             });
             let start = Instant::now();
             let mut desk = Self {
-                manager: Manager::new(steps.collect(), SleepRules { lock_first, before }),
+                manager: Manager::new(
+                    steps.collect(),
+                    Rules {
+                        lock_first,
+                        before,
+                        inhibitors: true,
+                    },
+                ),
                 start,
                 now: 0,
                 done: Vec::new(),
@@ -1208,7 +1250,11 @@ mod tests {
                 enabled: true,
                 warn: None,
             });
-            let rules = SleepRules { lock_first, before };
+            let rules = Rules {
+                lock_first,
+                before,
+                inhibitors: true,
+            };
             let actions = self
                 .manager
                 .reconfigure(steps.collect(), rules, self.at(self.now));
@@ -1279,7 +1325,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reload_brings_the_new_sleep_rules() {
+    fn a_reload_brings_the_new_rules() {
         let mut desk = Desk::with_sleep(&[(Lock, 300)], false, false);
         desk.reload_with(&[(Lock, 300)], true, true);
         desk.send(SLEEP);
@@ -1302,9 +1348,10 @@ mod tests {
         for step in &mut steps {
             step.enabled = step.name != *off;
         }
-        let rules = SleepRules {
+        let rules = Rules {
             lock_first: true,
             before: false,
+            inhibitors: true,
         };
         desk.manager = Manager::new(steps, rules);
         desk.idle_from(0);
@@ -1355,9 +1402,10 @@ mod tests {
             let step = steps.iter_mut().find(|step| step.name == *name).unwrap();
             step.warn = Some(Duration::from_secs(*before));
         }
-        let rules = SleepRules {
+        let rules = Rules {
             lock_first: true,
             before: false,
+            inhibitors: true,
         };
         desk.manager = Manager::new(steps, rules);
         desk.idle_from(0);
@@ -1471,9 +1519,10 @@ mod tests {
         let mut desk = Desk::new(&[(ScreenOff, 60), (Suspend, 600)]);
         let mut steps = desk.manager.steps().to_vec();
         steps[0].warn = Some(Duration::from_secs(10));
-        let rules = SleepRules {
+        let rules = Rules {
             lock_first: true,
             before: false,
+            inhibitors: true,
         };
         desk.manager = Manager::new(steps, rules);
         desk.idle_from(0);
@@ -1485,5 +1534,130 @@ mod tests {
                 (60, EndWarning(ScreenOff)),
             ]
         );
+    }
+
+    fn requests(names: &[&str]) -> Event {
+        let holder = |name: &&str| Holder {
+            name: Some(name.to_string()),
+            reason: None,
+        };
+        Event::Holds {
+            source: Source::Logind,
+            holders: names.iter().map(holder).collect(),
+        }
+    }
+
+    #[test]
+    fn a_program_that_holds_off_suspend_stops_only_that_wait() {
+        let mut desk = spec_desk();
+        desk.wait_until(100).send(requests(&["render"]));
+        assert_eq!(
+            desk.wait_until(5000).done(),
+            [(240, Run(dim())), (300, Run(Lock)), (360, Run(ScreenOff))]
+        );
+        assert_eq!(desk.manager.next_wake(), None);
+
+        // Suspend still has 1700 of its 1800 seconds to wait.
+        desk.send(requests(&[]));
+        assert_eq!(desk.wait_until(9000).done(), [(6700, Run(Suspend))]);
+    }
+
+    #[test]
+    fn only_the_time_without_input_counts_as_held() {
+        let mut desk = spec_desk();
+        desk.send(requests(&["render"]));
+        desk.wait_until(100).input().done();
+        desk.wait_until(200).send(requests(&["render", "backup"]));
+        desk.wait_until(300).send(requests(&["backup"]));
+        desk.wait_until(350).send(requests(&[]));
+        desk.wait_until(400).send(requests(&["render"]));
+        desk.wait_until(410).send(requests(&[]));
+        // From 100 to 350 and from 400 to 410.
+        let suspend = 100 + 1800 + 250 + 10;
+        let done = desk.wait_until(5000).done();
+        assert_eq!(done.last(), Some(&(suspend, Run(Suspend))));
+
+        // Input makes up for all of it. On the lock screen, suspend comes 1500
+        // seconds later.
+        desk.input().done();
+        let done = desk.wait_until(7000).done();
+        assert_eq!(done.last(), Some(&(6500, Run(Suspend))));
+    }
+
+    #[test]
+    fn a_later_step_does_not_wait_for_a_held_suspend() {
+        let mut desk = Desk::new(&[(Suspend, 100), (dim(), 200)]);
+        desk.send(requests(&["render"]));
+        desk.wait_until(150).send(requests(&[]));
+        assert_eq!(
+            desk.wait_until(1000).done(),
+            [(200, Run(dim())), (250, Run(Suspend))]
+        );
+    }
+
+    #[test]
+    fn a_held_suspend_does_not_warn() {
+        let mut desk = desk_with_warnings(&[(Suspend, 60)]);
+        // Only without the lock screen is there anyone to warn.
+        desk.reload(&[(dim(), 240), (Suspend, 1800)]);
+        let mut steps = desk.manager.steps().to_vec();
+        steps[1].warn = Some(Duration::from_secs(60));
+        desk.manager = Manager::new(steps, desk.manager.rules);
+        desk.idle_from(0);
+        desk.wait_until(1750).done();
+        desk.send(requests(&["render"]));
+        assert_eq!(desk.done(), [(1750, EndWarning(Suspend))]);
+        desk.wait_until(1900).send(requests(&[]));
+        assert_eq!(
+            desk.wait_until(3000).done(),
+            [
+                (1900, Warn(Suspend)),
+                (1950, Run(Suspend)),
+                (1950, EndWarning(Suspend)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_reload_keeps_what_holds_off_suspend_and_can_ignore_it() {
+        let mut desk = Desk::new(&[(Suspend, 100)]);
+        desk.send(requests(&["render"]));
+        desk.reload(&[(Suspend, 100)]);
+        desk.idle_from(0);
+        assert_eq!(desk.wait_until(500).done(), []);
+        assert_eq!(desk.manager.status().holds.len(), 1);
+
+        let ignore = Rules {
+            inhibitors: false,
+            ..desk.manager.rules
+        };
+        let steps = desk.manager.steps().to_vec();
+        desk.manager.reconfigure(steps, ignore, desk.at(500));
+        assert_eq!(desk.manager.status().holds, []);
+        desk.idle_from(500);
+        assert_eq!(desk.wait_until(1000).done(), [(600, Run(Suspend))]);
+    }
+
+    #[test]
+    fn the_state_names_what_keeps_the_computer_awake() {
+        let mut desk = spec_desk();
+        let app = |holders| Event::Holds {
+            source: Source::Compositor,
+            holders,
+        };
+        desk.send(requests(&["render"]));
+        assert_eq!(desk.manager.state(), State::Counting);
+        desk.send(Event::Active);
+        desk.wait_until(10).send(app(vec![Holder::default()]));
+        assert_eq!(desk.manager.state(), State::Held);
+        desk.wait_until(20).send(app(vec![Holder::default()]));
+        let holds = desk.manager.status().holds;
+        let since: Vec<_> = holds.iter().map(|hold| hold.since).collect();
+        assert_eq!(since, [desk.at(10), desk.at(0)]);
+        desk.send(requests(&["render"]));
+        assert_eq!(desk.manager.status().holds, holds, "nothing is new");
+        desk.send(app(Vec::new()));
+        assert_eq!(desk.manager.state(), State::Awake);
+        assert_eq!(desk.manager.status().holds.len(), 1);
     }
 }

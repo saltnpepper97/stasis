@@ -135,7 +135,7 @@ profile "tv" { inherit false, sleep { before "h" } }
     }
 
     #[test]
-    fn a_copy_from_before_the_notification_settings_still_works() {
+    fn a_copy_from_before_newer_settings_still_works() {
         in_folder("before", |folder| {
             let path = folder.join("last-config.json");
             write(&some_config(folder), &path).unwrap();
@@ -143,7 +143,9 @@ profile "tv" { inherit false, sleep { before "h" } }
             let before = now
                 .replace(r#","notifications":{"resume":false,"icon":"j"}"#, "")
                 .replace(r#","notifications":{"resume":true,"icon":"stasis"}"#, "");
+            let before = before.replace(r#","keep_awake":{"inhibitors":true}"#, "");
             assert!(!before.contains("notifications"), "{before}");
+            assert!(!before.contains("keep_awake"), "{before}");
             fs::write(&path, before).unwrap();
             let config = read(&path).unwrap().unwrap();
             assert!(config.settings(&Default::default()).notifications.resume);

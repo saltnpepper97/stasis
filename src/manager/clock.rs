@@ -17,10 +17,14 @@ pub struct Clock {
     /// Takes over after input on the lock screen.
     lock_screen_plan: Vec<Due>,
     on_lock_screen: bool,
-    /// How many steps of the current plan have run.
-    done: usize,
+    /// The steps of the current plan that had their turn.
+    done: Vec<usize>,
     /// Steps that ran and haven't been resumed, in the order they ran.
     ran: Vec<usize>,
+    /// Since when something holds off `suspend`.
+    suspend_held: Option<Instant>,
+    /// How much later `suspend` runs in this countdown, as it was held off.
+    suspend_delay: Duration,
 }
 
 /// When a step is due after the countdown starts. Plans list the soonest first.
@@ -43,8 +47,10 @@ impl Clock {
             idle_since: None,
             not_before: None,
             on_lock_screen: false,
-            done: 0,
+            done: Vec::new(),
             ran: Vec::new(),
+            suspend_held: None,
+            suspend_delay: Duration::ZERO,
         }
     }
 
@@ -117,7 +123,7 @@ impl Clock {
         }
         self.not_before = Some(now);
         self.on_lock_screen = true;
-        self.done = 0;
+        self.start_plan();
     }
 
     /// Runs `lock` ahead of its time, if there is one.
@@ -141,11 +147,10 @@ impl Clock {
     /// Returns every step that is due and hasn't run yet.
     pub fn advance(&mut self, now: Instant) -> Vec<StepName> {
         let mut run = Vec::new();
-        while let Some((place, due)) = self.upcoming()
+        while let Some((step, due)) = self.upcoming()
             && due <= now
         {
-            let step = self.plan()[place].step;
-            self.done = place + 1;
+            self.done.push(step);
             run.push(self.run(step));
         }
         run
@@ -161,17 +166,44 @@ impl Clock {
     /// The step that runs next and when, while the clock counts. That is when
     /// to call `advance`. `None` means there is nothing to wait for.
     pub fn next(&self) -> Option<(&StepName, Instant)> {
-        let (place, due) = self.upcoming()?;
-        Some((&self.steps[self.plan()[place].step].name, due))
+        let (step, due) = self.upcoming()?;
+        Some((&self.steps[step].name, due))
     }
 
-    /// The place in the plan of the step that runs next, and when it is due.
+    /// The step that runs next, and when it is due. The first in the plan wins
+    /// if there are more at that time.
     fn upcoming(&self) -> Option<(usize, Instant)> {
-        let start = self.start()?;
-        let due = self.plan().iter().skip(self.done);
-        let place = self.done + due.take_while(|due| self.is_spent(due.step)).count();
-        // A time too far away to represent never comes.
-        Some((place, start.checked_add(self.plan().get(place)?.after)?))
+        self.to_come().min_by_key(|(_, due)| *due)
+    }
+
+    /// The steps that still run in this countdown, and when. Those that are held
+    /// off have no time yet.
+    fn to_come(&self) -> impl Iterator<Item = (usize, Instant)> {
+        let plan = self.plan().iter();
+        let left = plan.filter(|due| !self.done.contains(&due.step) && !self.is_spent(due.step));
+        left.filter_map(|due| {
+            // A time too far away to represent never comes.
+            let at = self.start()?.checked_add(due.after)?;
+            let at = match (&self.steps[due.step].name, self.suspend_held) {
+                (StepName::Suspend, Some(_)) => return None,
+                (StepName::Suspend, None) => at.checked_add(self.suspend_delay)?,
+                _ => at,
+            };
+            Some((due.step, at))
+        })
+    }
+
+    /// Stops the wait for `suspend`, or lets it go on. The time in between
+    /// doesn't count, so a finished download doesn't suspend the computer on
+    /// the spot.
+    pub fn hold_suspend(&mut self, held: bool, now: Instant) {
+        if held {
+            self.suspend_held.get_or_insert(now);
+        } else if let Some(since) = self.suspend_held.take()
+            && let Some(start) = self.start()
+        {
+            self.suspend_delay += now.saturating_duration_since(since.max(start));
+        }
     }
 
     /// When the countdown started. `None` while the computer is in use.
@@ -182,13 +214,9 @@ impl Clock {
 
     /// The steps still to come that have a warning, and when that starts.
     pub fn warnings(&self) -> impl Iterator<Item = (&StepName, Instant)> {
-        let start = self.start();
-        let to_come = self.plan().iter().skip(self.done);
-        to_come.filter_map(move |due| {
-            let step = &self.steps[due.step];
-            let after = due.after.saturating_sub(step.warn?);
-            let at = start?.checked_add(after)?;
-            (!self.is_spent(due.step)).then_some((&step.name, at))
+        self.to_come().filter_map(|(step, due)| {
+            let step = &self.steps[step];
+            Some((&step.name, due.checked_sub(step.warn?)?))
         })
     }
 
@@ -216,11 +244,16 @@ impl Clock {
         }
     }
 
+    fn start_plan(&mut self) {
+        self.done.clear();
+        self.suspend_delay = Duration::ZERO;
+    }
+
     /// Goes back to the start of a plan. Returns the steps to resume, latest
     /// first, so the screen is back on before its brightness is restored.
     fn start_over(&mut self, on_lock_screen: bool) -> Vec<StepName> {
         self.on_lock_screen = on_lock_screen;
-        self.done = 0;
+        self.start_plan();
         let (keep, resume): (Vec<_>, Vec<_>) = std::mem::take(&mut self.ran)
             .into_iter()
             .partition(|&step| on_lock_screen && self.steps[step].name == StepName::Lock);

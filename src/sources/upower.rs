@@ -1,12 +1,9 @@
 //! Listens to UPower for whether the computer runs on battery.
 
-use std::future::pending;
-
 use tokio::sync::mpsc::UnboundedSender;
-use zbus::message::Type;
-use zbus::{Connection, MatchRule, MessageStream};
+use zbus::Connection;
 
-use super::bus::{self, PROPERTIES};
+use super::bus::{self, Heard};
 use crate::config::Power;
 
 const UPOWER: &str = "org.freedesktop.UPower";
@@ -25,65 +22,32 @@ pub async fn watch(power: UnboundedSender<Power>) {
 
 async fn listen(power: &UnboundedSender<Power>) -> zbus::Result<()> {
     let bus = Connection::system().await?;
-    // Listening comes first, so a change in between isn't missed.
-    let mut owners = bus::owners(&bus, UPOWER).await?;
-    let changes = MatchRule::builder()
-        .msg_type(Type::Signal)
-        .sender(UPOWER)
-        .path(UPOWER_PATH)
-        .interface(PROPERTIES)
-        .member("PropertiesChanged")
-        .build()?;
-    let mut changes = MessageStream::for_match_rule(changes, &bus, None).await?;
-
-    let mut last = None;
-    let mut reachable = true;
-    let mut question = None;
-    let mut ask = true;
-    loop {
-        if ask && question.is_none() {
-            question = Some(Box::pin(read(&bus)));
-            ask = false;
-        }
-        let answer = async {
-            match &mut question {
-                Some(question) => question.await,
-                None => pending().await,
-            }
-        };
-        // Signals have to be taken in while waiting for an answer. zbus stops
-        // reading when too many are left, and then the answer can't come.
-        tokio::select! {
-            answer = answer => {
-                question = None;
-                if let Err(error) = &answer && reachable {
-                    log!(
-                        "power: couldn't ask UPower, so Stasis may not notice when you plug in \
-                         or unplug: {error}"
-                    );
-                }
-                reachable = answer.is_ok();
-                if let Ok(now) = answer && last != Some(now) {
-                    last = Some(now);
-                    let _ = power.send(now);
-                }
-            }
-            // Any program can send a signal straight to this one, so a signal
-            // is only a reason to ask UPower itself.
-            change = bus::next(&mut changes) => {
-                change?;
-                ask = true;
-            }
-            // Asking while it is gone would start it each time it stops.
-            change = bus::next(&mut owners) => {
-                ask |= !bus::new_owner(&change?)?.is_empty();
+    let (mut last, mut reachable) = (None, true);
+    let read = || read(bus.clone());
+    bus::follow(&bus, UPOWER, UPOWER_PATH, read, |heard| match heard {
+        Heard::Answer(now) => {
+            reachable = true;
+            if last != Some(now) {
+                last = Some(now);
+                // The receiver is only gone when Stasis stops.
+                let _ = power.send(now);
             }
         }
-    }
+        Heard::Trouble(error) => {
+            if std::mem::take(&mut reachable) {
+                log!(
+                    "power: couldn't ask UPower, so Stasis may not notice when you plug in or \
+                     unplug: {error}"
+                );
+            }
+        }
+        Heard::Gone => {}
+    })
+    .await
 }
 
-async fn read(bus: &Connection) -> zbus::Result<Power> {
-    let on_battery = bus::property(bus, UPOWER, UPOWER_PATH, UPOWER, "OnBattery").await?;
+async fn read(bus: Connection) -> zbus::Result<Power> {
+    let on_battery = bus::property(&bus, UPOWER, UPOWER_PATH, UPOWER, "OnBattery").await?;
     Ok(if on_battery.try_into()? {
         Power::Battery
     } else {

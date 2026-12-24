@@ -13,7 +13,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use bus::{Bus, Notice, Notifications, Order, UPower};
+use bus::{Bus, Logind, Notice, Notifications, Order, UPower};
 use compositor::Compositor;
 
 /// How long to wait for something that should happen right away. Only a slow
@@ -995,6 +995,18 @@ on-battery { sleep { lock-first false } }
     stasis.wait_for_log(&["dim", "dim"]);
     upower.order(Order::Battery(false));
     stasis.wait_for_log(&["dim", "dim", "dim"]);
+
+    // So is what keeps the computer awake.
+    stasis.folder.write_config(
+        r#"
+step "dim" { at 500ms, run "echo dim >> $LOG" }
+on-battery { keep-awake { inhibitors false } }
+"#,
+    );
+    stasis.tell(&["reload"]);
+    stasis.wait_for_log(&["dim"; 4]);
+    upower.order(Order::Battery(true));
+    stasis.wait_for_log(&["dim"; 5]);
 }
 
 #[test]
@@ -1073,4 +1085,157 @@ step "dim" { at 1h, run "echo dim >> $LOG" }
     stasis.wait_for_log(&["lock"]);
     stasis.tell(&["run", "dim"]);
     stasis.wait_for_log(&["lock", "dim"]);
+}
+
+#[test]
+fn an_app_can_keep_the_computer_awake_through_the_compositor() {
+    let config = r#"step "dim" { at 1s, run "echo dim >> $LOG", resume "echo undim >> $LOG" }"#;
+    let stasis = Stasis::start("film", config);
+    stasis.wait_for_log(&["dim"]);
+    stasis.compositor.inhibit(true);
+    stasis.wait_for_log(&["dim", "undim"]);
+    wait_for("the hold", || {
+        stasis
+            .tell(&["info", "--json"])
+            .contains(r#""state":"held""#)
+    });
+    let info = stasis.tell(&["info"]);
+    assert!(
+        info.starts_with("Kept awake by an app, through the compositor"),
+        "{info}"
+    );
+    assert!(
+        stasis
+            .tell(&["blame"])
+            .contains("an app, through the compositor, for")
+    );
+    sleep(ms(1500));
+    assert_eq!(stasis.log().len(), 2);
+
+    // Afterwards comes a full countdown.
+    stasis.compositor.inhibit(false);
+    let end = Instant::now();
+    stasis.wait_for_log(&["dim", "undim", "dim"]);
+    assert!(end.elapsed() >= ms(900), "it didn't start over");
+    wait_for("the end", || stasis.tell(&["blame"]).starts_with("Nothing"));
+
+    // Input alone never looks like an app.
+    let lines = stasis.watch();
+    stasis.compositor.input();
+    stasis.wait_for_log(&["dim", "undim", "dim", "undim", "dim"]);
+    sleep(ms(1500));
+    while let Ok(line) = lines.recv_timeout(ms(100)) {
+        assert!(line.contains(r#""holds":[]"#), "{line}");
+    }
+}
+
+#[test]
+fn apps_can_be_ignored() {
+    let step = r#"step "dim" { at 1s, run "echo dim >> $LOG" }"#;
+    let ignore = "keep-awake { inhibitors false }";
+    let stasis = Stasis::start("ignore", step);
+    stasis.compositor.inhibit(true);
+    sleep(ms(1500));
+    assert!(stasis.log().is_empty());
+    stasis.folder.write_config(&format!("{step}\n{ignore}"));
+    stasis.tell(&["reload"]);
+    stasis.wait_for_log(&["dim"]);
+
+    // An older compositor decides by itself, and Stasis says so.
+    let folder = Folder::new("old");
+    folder.write_config(&format!("{step}\n{ignore}"));
+    let compositor = Compositor::with_version(&folder.0.join("wayland"), 1);
+    let messages = std::fs::File::create(folder.0.join("messages")).unwrap();
+    let daemon = command(&folder, &[]).stderr(messages).spawn().unwrap();
+    let stasis = Stasis {
+        folder,
+        compositor,
+        daemon,
+    };
+    wait_for("Stasis to answer", || {
+        stasis.ask(&["info"]).status.success()
+    });
+    assert!(stasis.folder.messages().contains("always lets apps"));
+    stasis.wait_for_log(&["dim"]);
+}
+
+#[test]
+fn a_program_can_hold_off_suspend_through_logind() {
+    let folder = Folder::new("render");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let logind = Logind::start(&bus);
+    logind.inhibitors(&[
+        ["idle", "Blender", "Rendering", "block"],
+        ["sleep", "NetworkManager", "", "delay"],
+    ]);
+    let stasis = Stasis::start_in(
+        folder,
+        r#"
+step "dim" { at 1s, run "echo dim >> $LOG" }
+suspend { at 1500ms, run "echo suspend >> $LOG" }
+profile "now" { keep-awake { inhibitors false } }
+"#,
+    );
+    wait_for("the hold", || stasis.tell(&["blame"]).contains("Blender"));
+    stasis.wait_for_log(&["dim"]);
+    sleep(ms(1000));
+    assert_eq!(stasis.log(), ["dim"]);
+    let blame = stasis.tell(&["blame"]);
+    assert!(blame.contains("Blender (Rendering), for"), "{blame}");
+    assert!(blame.ends_with(", suspend only"), "{blame}");
+    assert!(stasis.tell(&["info"]).contains("Suspend waits for Blender"));
+    let json = stasis.tell(&["blame", "--json"]);
+    let hold = r#"[{"kind":"app","name":"Blender","source":"logind","blocks":"suspend","#;
+    assert!(json.starts_with(hold), "{json}");
+
+    logind.inhibitors(&[]);
+    stasis.wait_for_log(&["dim", "suspend"]);
+    assert!(stasis.tell(&["blame"]).starts_with("Nothing"));
+
+    logind.inhibitors(&[["idle", "Blender", "Rendering", "block"]]);
+    wait_for("the hold", || stasis.tell(&["blame"]).contains("Blender"));
+    stasis.tell(&["profile", "now"]);
+    stasis.wait_for_log(&["dim", "suspend", "dim", "suspend"]);
+}
+
+#[test]
+fn an_ignored_app_cannot_stop_steps_after_one_run_by_hand() {
+    let stasis = Stasis::start(
+        "ignored-hand",
+        r#"
+step "now" { at 1h, run "true" }
+step "first" { at 1500ms, run "echo first >> $LOG" }
+step "late" { at 2500ms, run "echo late >> $LOG" }
+keep-awake { inhibitors false }
+"#,
+    );
+    stasis.tell(&["run", "now"]);
+    // By now the usual signal came, and the extra one that the step asked for.
+    stasis.wait_for_log(&["first"]);
+    stasis.compositor.inhibit(true);
+    stasis.wait_for_log(&["first", "late"]);
+}
+
+#[test]
+fn a_logind_that_is_gone_or_silent_holds_off_nothing() {
+    let folder = Folder::new("silent");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let logind = Logind::start(&bus);
+    logind.inhibitors(&[["idle", "Blender", "", "block"]]);
+    let stasis = Stasis::start_in(folder, "suspend { at 1h, run \"true\" }");
+    let held = || stasis.tell(&["blame"]).contains("Blender");
+    wait_for("the hold", held);
+
+    logind.answers(false);
+    logind.inhibitors(&[["idle", "Blender", "Still", "block"]]);
+    sleep(ms(3000));
+    assert!(held(), "it gave up too soon");
+    wait_for("the end of patience", || !held());
+    logind.answers(true);
+    wait_for("the late answer", held);
+
+    drop(logind);
+    wait_for("the end of logind", || !held());
+    let _logind = Logind::start(&bus);
+    assert!(!held());
 }

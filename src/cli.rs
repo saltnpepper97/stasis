@@ -4,8 +4,8 @@ use std::io::Write;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::{self, Config, Mode, NO_PROFILE, Power, Settings};
-use crate::manager::State;
-use crate::protocol::{Info, Request, ms};
+use crate::manager::{Blocks, Source, State};
+use crate::protocol::{Hold, Info, Kind, Request, ms};
 use crate::socket;
 use crate::step::StepName;
 use crate::text::{show_steps, show_time};
@@ -14,6 +14,7 @@ pub const HELP: &str = "\
 Usage:
   stasis                  Start Stasis
   stasis info [--json]    Show what Stasis is doing
+  stasis blame [--json]   Show what keeps the computer awake
   stasis pause [for 30m]  Run no steps for a while, or until you resume
   stasis resume           End a pause
   stasis toggle           Pause, or end a pause
@@ -31,6 +32,7 @@ pub enum Command {
     Start,
     Help,
     Info { json: bool },
+    Blame { json: bool },
     Pause { time: Option<Duration> },
     Resume,
     Toggle,
@@ -48,6 +50,8 @@ pub fn parse(args: &[&str]) -> Result<Command, String> {
         ["help" | "--help" | "-h"] => Ok(Command::Help),
         ["info"] => Ok(Command::Info { json: false }),
         ["info", "--json"] => Ok(Command::Info { json: true }),
+        ["blame"] => Ok(Command::Blame { json: false }),
+        ["blame", "--json"] => Ok(Command::Blame { json: true }),
         ["pause"] => Ok(Command::Pause { time: None }),
         ["pause", "for", time] => match parse_time(time) {
             Some(time) => Ok(Command::Pause { time: Some(time) }),
@@ -99,7 +103,7 @@ fn parse_time(text: &str) -> Option<Duration> {
 fn request(command: &Command) -> Option<Request> {
     match command {
         Command::Start | Command::Help | Command::Check { .. } => None,
-        Command::Info { .. } => Some(Request::Info {}),
+        Command::Info { .. } | Command::Blame { .. } => Some(Request::Info {}),
         Command::Pause { time } => Some(Request::Pause {
             for_ms: time.map(ms),
         }),
@@ -162,7 +166,7 @@ fn summary(config: &Config) -> String {
         if !same_times {
             parts.push(on_battery + &battery_summary);
         } else if battery != ac {
-            parts.push(on_battery + "The same times, but other commands");
+            parts.push(on_battery + "The same times, but other settings");
         }
     }
     parts.join("\n\n")
@@ -202,8 +206,15 @@ pub fn ask(command: &Command) -> Result<String, String> {
             if *json {
                 serde_json::to_string(&info).map_err(|error| error.to_string())?
             } else {
-                let now = SystemTime::now().duration_since(UNIX_EPOCH);
-                describe(&info, ms(now.unwrap_or_default()))
+                describe(&info, now_ms())
+            }
+        }
+        Command::Blame { json } => {
+            let info = reply.info.ok_or("the answer from Stasis has no state")?;
+            if *json {
+                serde_json::to_string(&info.holds).map_err(|error| error.to_string())?
+            } else {
+                blame(&info.holds, now_ms())
             }
         }
         Command::Pause { time: Some(time) } => format!("Paused for {}", show_time(*time)),
@@ -250,6 +261,51 @@ fn steps_line(info: &Info) -> String {
     format!("Steps: {}", show_steps(steps))
 }
 
+/// Who holds something off, apart from the user.
+fn holders(info: &Info, blocks: Blocks) -> String {
+    let holds = info.holds.iter();
+    let apps = holds.filter(|hold| hold.kind != Kind::Pause && hold.blocks == blocks);
+    apps.map(hold_name).collect::<Vec<_>>().join(", ")
+}
+
+fn now_ms() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    ms(now.unwrap_or_default())
+}
+
+fn blame(holds: &[Hold], now_ms: u64) -> String {
+    if holds.is_empty() {
+        return "Nothing that Stasis knows of keeps the computer awake".into();
+    }
+    let line = |hold: &Hold| {
+        let time = show_time(Duration::from_millis(now_ms.saturating_sub(hold.since_ms)));
+        let reason = hold.reason.as_deref().map(on_one_line);
+        let reason = reason.map(|reason| format!(" ({reason})"));
+        let only = match hold.blocks {
+            Blocks::Everything => "",
+            Blocks::Suspend => ", suspend only",
+        };
+        let (name, reason) = (hold_name(hold), reason.unwrap_or_default());
+        format!("  {name}{reason}, for {time}{only}")
+    };
+    let lines: Vec<_> = holds.iter().map(line).collect();
+    format!("Staying awake because of:\n{}", lines.join("\n"))
+}
+
+fn hold_name(hold: &Hold) -> String {
+    match (&hold.name, hold.kind, hold.source) {
+        (Some(name), _, _) => on_one_line(name),
+        (None, Kind::Pause, _) => "your pause".into(),
+        (None, _, Some(Source::Compositor)) => "an app, through the compositor".into(),
+        (None, _, _) => "an app without a name".into(),
+    }
+}
+
+/// Other programs choose these texts, and they shouldn't mess up a terminal.
+fn on_one_line(text: &str) -> String {
+    text.replace(char::is_control, " ")
+}
+
 fn describe(info: &Info, now_ms: u64) -> String {
     let left = |at_ms: u64| show_time(Duration::from_millis(at_ms.saturating_sub(now_ms)));
     let next = info
@@ -266,10 +322,15 @@ fn describe(info: &Info, now_ms: u64) -> String {
         (State::Counting, None) => "Idle: no step left to run".into(),
         (State::Locked, Some(next)) => format!("Locked: {next}"),
         (State::Locked, None) => "Locked".into(),
+        (State::Held, _) => format!("Kept awake by {}", holders(info, Blocks::Everything)),
         (State::Paused, _) => pause.clone(),
     }];
-    if info.state == State::Locked && info.holds.iter().any(|hold| hold.kind == "pause") {
+    if info.state == State::Locked && info.holds.iter().any(|hold| hold.kind == Kind::Pause) {
         lines.push(pause);
+    }
+    let off_suspend = holders(info, Blocks::Suspend);
+    if !off_suspend.is_empty() {
+        lines.push(format!("Suspend waits for {off_suspend}"));
     }
     if let Some(profile) = &info.profile {
         lines.push(format!("Profile: {profile}"));
@@ -401,8 +462,11 @@ mod tests {
         info.next = None;
         info.state = State::Locked;
         info.holds.push(Hold {
-            kind: "pause".into(),
-            blocks: "everything".into(),
+            kind: Kind::Pause,
+            name: None,
+            source: None,
+            reason: None,
+            blocks: Blocks::Everything,
             since_ms: 0,
         });
         info.paused_until_ms = Some(110_500);
@@ -451,5 +515,27 @@ mod tests {
             let summary = summary(&config.unwrap());
             assert!(summary.contains(says), "{summary}");
         }
+    }
+
+    #[test]
+    fn what_keeps_the_computer_awake_is_readable() {
+        assert!(blame(&[], 0).starts_with("Nothing"));
+        let app = |name: Option<&str>, source, blocks, since_ms| Hold {
+            kind: Kind::App,
+            name: name.map(Into::into),
+            source: Some(source),
+            blocks,
+            reason: name.map(|_| "a\nb".into()),
+            since_ms,
+        };
+        let holds = vec![
+            app(None, Source::Compositor, Blocks::Everything, 60_000),
+            app(Some("re\u{1b}nder"), Source::Logind, Blocks::Suspend, 0),
+        ];
+        assert_eq!(
+            blame(&holds, 120_000),
+            "Staying awake because of:\n  an app, through the compositor, for 1m\n  \
+             re nder (a b), for 2m, suspend only"
+        );
     }
 }
