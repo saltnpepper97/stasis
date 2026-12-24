@@ -240,10 +240,13 @@ impl Default for Ignore {
 
 /// Commands for startup and changes of power source.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, default)]
 pub struct RunOn {
+    #[serde(deserialize_with = "command")]
     pub start: Option<String>,
+    #[serde(deserialize_with = "command")]
     pub ac: Option<String>,
+    #[serde(deserialize_with = "command")]
     pub battery: Option<String>,
 }
 
@@ -324,7 +327,9 @@ struct Layer {
 struct Block {
     #[serde(deserialize_with = "some_time")]
     at: Option<Duration>,
+    #[serde(deserialize_with = "command")]
     run: Option<String>,
+    #[serde(deserialize_with = "command")]
     resume: Option<String>,
     enabled: Option<bool>,
     warn: Option<WarnBlock>,
@@ -342,7 +347,9 @@ struct WarnBlock {
 #[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields, default)]
 struct LidBlock {
+    #[serde(deserialize_with = "command")]
     on_close: Option<String>,
+    #[serde(deserialize_with = "command")]
     on_open: Option<String>,
     #[serde(deserialize_with = "when_closed")]
     when_closed: Option<WhenClosed>,
@@ -360,7 +367,9 @@ fn when_closed<'de, D: Deserializer<'de>>(value: D) -> Result<Option<WhenClosed>
 #[serde(rename_all = "kebab-case", deny_unknown_fields, default)]
 struct SleepBlock {
     lock_first: Option<bool>,
+    #[serde(deserialize_with = "command")]
     before: Option<String>,
+    #[serde(deserialize_with = "command")]
     after: Option<String>,
 }
 
@@ -527,6 +536,14 @@ fn level<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Level>, D::Error>
 }
 
 /// Reads patterns for names.
+fn command<'de, D: Deserializer<'de>>(value: D) -> Result<Option<String>, D::Error> {
+    let command = Option::<String>::deserialize(value)?;
+    if command.as_ref().is_some_and(|text| text.trim().is_empty()) {
+        return Err(D::Error::custom("a command can't be empty"));
+    }
+    Ok(command)
+}
+
 fn patterns<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Vec<String>>, D::Error> {
     let patterns = Vec::<String>::deserialize(value)?;
     if patterns.iter().any(|pattern| pattern.trim().is_empty()) {

@@ -815,3 +815,17 @@ fn the_move_from_1_7_adds_up_the_timeouts() {
         "dim at 5m → lock at 10m → suspend at 11m"
     );
 }
+
+#[test]
+fn an_empty_command_is_a_mistake() {
+    for text in [
+        r#"lock { at 5m, run "" }"#,
+        r#"lock { at 5m, run "true", resume " " }"#,
+        r#"sleep { before "" }"#,
+        r#"run-on { ac "" }"#,
+        r#"lid { on-close "" }"#,
+    ] {
+        let error = load("empty-command", text).unwrap_err();
+        assert!(error.contains("command can't be empty"), "{error}");
+    }
+}
