@@ -54,7 +54,7 @@ impl Notifier {
         self.open.insert(name.clone(), open);
         self.tasks.spawn(async move {
             if let Err(error) = look_after(&name, notification, closed).await {
-                eprintln!("{name}: trouble with the notification: {error}");
+                log!("{name}: trouble with the notification: {error}");
             }
         });
     }
@@ -95,7 +95,7 @@ async fn look_after(
     loop {
         let shown = show_patiently(name, &bus, &service, &notification).await;
         if let Err(error) = &shown {
-            eprintln!("{name}: can't show a notification yet: {error}");
+            log!("{name}: can't show a notification yet: {error}");
         }
         // Another service knows nothing of this notification. From here on it
         // is asked directly: by name, one that crashes would start forever.
@@ -152,7 +152,7 @@ async fn show_patiently(
     if let Ok(reply) = timeout(PATIENCE, &mut shown).await {
         return reply;
     }
-    eprintln!("{name}: the notification service doesn't answer");
+    log!("{name}: the notification service doesn't answer");
     let gave_up = |_| zbus::Error::Failure("the notification service never answered".into());
     timeout(LONGEST, shown).await.map_err(gave_up)?
 }

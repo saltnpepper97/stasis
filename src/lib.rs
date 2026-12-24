@@ -1,3 +1,9 @@
+// These panic once nobody reads the output any more.
+#![warn(clippy::print_stderr, clippy::print_stdout)]
+
+#[macro_use]
+mod log;
+
 pub mod cli;
 pub mod commands;
 pub mod config;

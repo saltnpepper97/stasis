@@ -16,7 +16,7 @@ const UPOWER_PATH: &str = "/org/freedesktop/UPower";
 /// reach. While UPower doesn't answer, the last one stands.
 pub async fn watch(power: UnboundedSender<Power>) {
     if let Err(error) = listen(&power).await {
-        eprintln!(
+        log!(
             "power: the system bus isn't available, so Stasis doesn't notice when you plug in \
              or unplug: {error}"
         );
@@ -57,7 +57,7 @@ async fn listen(power: &UnboundedSender<Power>) -> zbus::Result<()> {
             answer = answer => {
                 question = None;
                 if let Err(error) = &answer && reachable {
-                    eprintln!(
+                    log!(
                         "power: couldn't ask UPower, so Stasis may not notice when you plug in \
                          or unplug: {error}"
                     );

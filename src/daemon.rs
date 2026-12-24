@@ -37,7 +37,7 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
     let settings = config.settings(&mode);
     let manager = Manager::new(steps(settings), sleep_rules(settings));
     let idle = IdleWatch::connect(signal_after(&manager))?;
-    eprintln!("stasis: ready. Steps: {}", settings.order());
+    log!("stasis: ready. Steps: {}", settings.order());
 
     let (sender, events) = mpsc::unbounded_channel();
     let (allow_sleep, sleep_allowed) = mpsc::unbounded_channel();
@@ -77,7 +77,7 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
     }
     drop(claim);
     if let Ok(by) = &stopped_by {
-        eprintln!("stasis: stopped by {by}");
+        log!("stasis: stopped by {by}");
     }
     daemon.notifier.stop().await;
     stopped_by.map(drop)
@@ -101,7 +101,7 @@ fn first_load() -> (Config, Option<Problem>) {
         Err(error) => error,
     };
     if let Some(config) = saved::load() {
-        eprintln!("config: using the last one that worked, as this one can't be used\n{error}");
+        log!("config: using the last one that worked, as this one can't be used\n{error}");
         let title = "Your config can't be used, so Stasis uses the last one that worked";
         return (
             config,
@@ -116,13 +116,13 @@ fn first_load() -> (Config, Option<Problem>) {
     let locker = first::locker();
     match first::write(locker) {
         Ok(Some(path)) => {
-            eprintln!("config: there was none, so Stasis wrote {}", path.display());
+            log!("config: there was none, so Stasis wrote {}", path.display());
             match load() {
                 Ok(config) => {
                     saved::save(&config);
                     let problem = locker.is_none().then(|| {
                         let error = first::no_locker_yet(&path);
-                        eprintln!("lock: the screen won't lock. {error}");
+                        log!("lock: the screen won't lock. {error}");
                         Problem {
                             title: "The screen won't lock, as there is no locker",
                             error,
@@ -140,14 +140,14 @@ fn first_load() -> (Config, Option<Problem>) {
     }
     let title = match locker {
         Some(locker) => {
-            eprintln!(
+            log!(
                 "config: only locking the screen, with {locker}, as your config can't be used\n\
                  {error}"
             );
             "Your config can't be used, so Stasis only locks the screen"
         }
         None => {
-            eprintln!(
+            log!(
                 "config: yours can't be used\n{error}\n{}",
                 first::no_locker()
             );
@@ -167,7 +167,7 @@ fn first_load() -> (Config, Option<Problem>) {
 fn load() -> Result<Config, String> {
     let config = config::load(&config::find()?).map_err(|error| error.to_string())?;
     for warning in &config.warnings {
-        eprintln!("config: {warning}");
+        log!("config: {warning}");
     }
     Ok(config)
 }
@@ -201,9 +201,7 @@ fn signal_after(manager: &Manager) -> Duration {
 /// without a socket, so only a second Stasis is an error.
 fn open_socket() -> Result<(Option<File>, Option<UnixListener>), &'static str> {
     let unavailable = |problem: String| {
-        eprintln!(
-            "socket: not available, so commands such as \"stasis info\" won't work: {problem}"
-        );
+        log!("socket: not available, so commands such as \"stasis info\" won't work: {problem}");
     };
     let folder = match socket::folder() {
         Ok(folder) => folder,
@@ -323,7 +321,7 @@ impl Daemon {
                 }
                 self.show_mistake("Not reloaded, so nothing changed", &error);
                 let error = format!("not reloaded, so nothing changed\n{error}");
-                eprintln!("config: {error}");
+                log!("config: {error}");
                 return Reply::error(error);
             }
         };
@@ -332,14 +330,14 @@ impl Daemon {
         if let Some(gone) = mode.profile.take_if(|name| !new.has_profile(name)) {
             let warning =
                 format!("the profile \"{gone}\" is gone, so your main settings are in use");
-            eprintln!("config: {warning}");
+            log!("config: {warning}");
             warnings.push(warning);
         }
         saved::save(&new);
         self.config_error = None;
         self.notifier.close(MISTAKE);
         self.change_settings(Some(new), mode);
-        eprintln!("stasis: reloaded. Steps: {}", self.settings().order());
+        log!("stasis: reloaded. Steps: {}", self.settings().order());
         Reply {
             warnings,
             ..Reply::info(self.info())
@@ -366,7 +364,7 @@ impl Daemon {
                 self.change_settings(None, mode);
                 let name = self.mode.profile.as_deref().unwrap_or(NO_PROFILE);
                 let order = self.settings().order();
-                eprintln!("stasis: switched to profile {name}. Steps: {order}");
+                log!("stasis: switched to profile {name}. Steps: {order}");
             }
         }
         Reply {
@@ -393,7 +391,7 @@ impl Daemon {
             Power::Ac => "plugged in",
             Power::Battery => "on battery",
         };
-        eprintln!("stasis: {source}. Steps: {}", self.settings().order());
+        log!("stasis: {source}. Steps: {}", self.settings().order());
     }
 
     /// Follows another config, mode or both from now on.
@@ -518,11 +516,11 @@ impl Daemon {
                     // Without logind there is nobody to tell.
                     let _ = self.allow_sleep.send(id);
                 }
-                Action::ExplainUnsureSleep => eprintln!(
+                Action::ExplainUnsureSleep => log!(
                     "sleep: nothing confirmed the lock in time, so your screen may be visible after \
                  waking"
                 ),
-                Action::ExplainUnconfirmedLock => eprintln!(
+                Action::ExplainUnconfirmedLock => log!(
                     "lock: the command finished within 2 seconds and nothing confirmed the lock, so \
                  the screen counts as unlocked. If you didn't unlock it yourself, use a command \
                  that runs until you do, without \"&\" or a daemon option"
@@ -587,7 +585,7 @@ async fn system_stops() {
         }
         // It still stops, only without closing its notifications.
         Err(error) => {
-            eprintln!("stasis: can't notice when the system wants it to stop: {error}");
+            log!("stasis: can't notice when the system wants it to stop: {error}");
             pending().await
         }
     }

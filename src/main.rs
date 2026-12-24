@@ -20,7 +20,8 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("stasis: {error}");
+            // The exit code says it too.
+            let _ = writeln!(std::io::stderr(), "stasis: {error}");
             ExitCode::FAILURE
         }
     }

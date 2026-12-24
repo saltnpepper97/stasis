@@ -1051,3 +1051,26 @@ fn another_stasis_can_start_while_one_says_goodbye() {
     stasis.tell(&["stop"]);
     assert!(asked.elapsed() >= ms(400), "it didn't wait");
 }
+
+#[test]
+fn steps_still_run_when_nobody_reads_the_log_any_more() {
+    let folder = Folder::new("no-log");
+    folder.write_config(
+        r#"
+lock { at 1s, run "echo lock >> $LOG; exec sleep 3" }
+step "dim" { at 1h, run "echo dim >> $LOG" }
+"#,
+    );
+    let compositor = Compositor::start(&folder.0.join("wayland"));
+    let mut daemon = command(&folder, &[]).spawn().unwrap();
+    drop(daemon.stderr.take());
+    let stasis = Stasis {
+        folder,
+        compositor,
+        daemon,
+    };
+    stasis.wait_until_ready();
+    stasis.wait_for_log(&["lock"]);
+    stasis.tell(&["run", "dim"]);
+    stasis.wait_for_log(&["lock", "dim"]);
+}
