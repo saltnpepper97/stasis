@@ -186,8 +186,8 @@ fn command(folder: &Folder, args: &[&str]) -> Command {
         .env("PATH", path)
         .env("XDG_RUNTIME_DIR", folder)
         .env("HOME", folder)
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("XDG_STATE_HOME")
+        .env("XDG_CONFIG_HOME", folder.join(".config"))
+        .env("XDG_STATE_HOME", folder.join(".local/state"))
         .env("WAYLAND_DISPLAY", folder.join("wayland"))
         .env_remove("WAYLAND_SOCKET")
         // Never the real ones. Nothing is there unless the test starts it.
@@ -1613,4 +1613,19 @@ fn stasis_says_if_it_cannot_see_windows() {
             .contains("doesn't say which windows are open")
     });
     assert!(stasis.tell(&["blame"]).starts_with("Nothing"));
+}
+
+#[test]
+fn a_restarted_upower_answers_even_if_the_old_one_never_did() {
+    let folder = Folder::new("restart");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let upower = UPower::start(&bus);
+    let stasis = Stasis::start_in(folder, "");
+    wait_for("the power source", || {
+        stasis.tell(&["info", "--json"]).contains(r#""power":"ac""#)
+    });
+    upower.order(Order::RestartDuringRead);
+    wait_for("the new UPower", || {
+        stasis.tell(&["info"]).contains("On battery")
+    });
 }

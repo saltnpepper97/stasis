@@ -44,6 +44,7 @@ pub enum Order {
     /// Says that something changed, this many times in a row.
     Repeat(usize),
     Stop,
+    RestartDuringRead,
     /// Starts again, on battery or not.
     Start(bool),
 }
@@ -235,6 +236,7 @@ async fn serve_power(
 ) -> zbus::Result<()> {
     let mut on_battery = false;
     let mut fail = false;
+    let mut restart = false;
     let changed = async || {
         let changed = HashMap::<&str, Variant>::new();
         let body = (UPOWER, changed, ["OnBattery"]);
@@ -248,6 +250,12 @@ async fn serve_power(
                 let message = message?;
                 let header = message.header();
                 if header.message_type() != Type::MethodCall {
+                    continue;
+                }
+                if std::mem::take(&mut restart) {
+                    bus.release_name(UPOWER).await?;
+                    on_battery = true;
+                    bus.request_name(UPOWER).await?;
                     continue;
                 }
                 if std::mem::take(&mut fail) {
@@ -269,6 +277,10 @@ async fn serve_power(
                 Order::Repeat(times) => for _ in 0..times {
                     changed().await?;
                 },
+                Order::RestartDuringRead => {
+                    restart = true;
+                    changed().await?;
+                }
                 Order::Stop => {
                     bus.release_name(UPOWER).await?;
                 }
