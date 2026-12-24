@@ -1,18 +1,100 @@
 :: version 1
 
-// Times count from the moment you stop using the computer.
+// Everything Stasis can do so far. Copy what you like to
+// ~/.config/stasis/stasis.kugi, then run: stasis reload
+// To look for mistakes without using it, run: stasis check
+//
+// A "!" switches off what comes after it. Remove it to switch that part on.
 
+
+// What happens when you walk away
+//
+// Times count from the moment you stop using the computer, so lock comes one
+// minute after dim here. Steps at the same time run in the order they have in
+// this file.
+
+// A step of your own. It can have any name but lock, screen-off and suspend.
+// resume runs when you come back.
 step "dim" {
   at 4m
   run "brightnessctl -s set 20%"
   resume "brightnessctl -r"
 }
 
+// Any locker works. Best are those that run until you unlock, such as
+// hyprlock, swaylock or gtklock, as that is how Stasis knows it's locked.
 lock {
   at 5m
   run "hyprlock"
+  // A notification before the step. Input cancels both.
+  warn { before 10s, message "Locking in 10 seconds" }
 }
 
+// The commands depend on your compositor. These are for niri. For others, change
+// both lines, with on or enable in resume:
+//   sway                run "swaymsg 'output * power off'"
+//   Hyprland            run "hyprctl dispatch 'hl.dsp.dpms({ action = \"disable\" })'"
+//   Hyprland up to 0.54 run "hyprctl dispatch dpms off"
+! screen-off {
+  at 6m
+  run "niri msg action power-off-monitors"
+  resume "niri msg action power-on-monitors"
+}
+
+// Works without a command, and then asks the system to suspend.
 suspend {
   at 30m
+}
+
+
+// Around sleep, also when you close the lid or suspend by hand
+
+sleep {
+  // Lock first, so nobody sees your screen after waking.
+  lock-first true
+  ! before "playerctl pause"
+  ! after "notify-send 'Welcome back'"
+}
+
+
+// On battery
+//
+// Only what differs from the settings above.
+
+! on-battery {
+  step "dim" { at 1m }
+  lock { at 2m }
+  suspend { at 10m }
+}
+
+
+// Profiles
+//
+// Switch with: stasis profile presenting
+// And back with: stasis profile none
+// A profile also has only what differs, and wins over on-battery.
+
+profile "presenting" {
+  // These no longer run by themselves. The screen still locks before sleep, and
+  // when you run: stasis run lock
+  step "dim" { enabled false }
+  lock { enabled false }
+  suspend { enabled false }
+}
+
+// This one starts from nothing instead of the settings above.
+profile "night" {
+  inherit false
+  lock { at 2m, run "hyprlock" }
+  suspend { at 5m }
+}
+
+
+// Notifications from Stasis itself
+
+notifications {
+  // Say when a timed pause ends, as after: stasis pause for 30m
+  resume true
+  // A name from your icon theme, or a path. A warn can have its own.
+  icon "stasis"
 }

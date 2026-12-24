@@ -96,17 +96,36 @@ fn suspend_works_without_a_command() {
     assert_eq!(config.settings(&Mode::default()).steps[0].run, None);
 }
 
+/// Also with every part on that is switched off, or those would go stale.
 #[test]
 fn the_example_loads() {
-    let example = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/stasis.kugi");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/stasis.kugi");
+    let example = std::fs::read_to_string(path).unwrap();
+    let all = example.replace("! ", "").replace(":: version 1\n", "");
+    assert_ne!(all, example);
+    let (as_it_is, all) = (config::load(path).unwrap(), load("all", &all).unwrap());
+    let nothing: [String; 0] = [];
     assert_eq!(
-        config::load(example)
-            .unwrap()
-            .settings(&Mode::default())
-            .steps
-            .len(),
-        3
+        (&as_it_is.warnings[..], &all.warnings[..]),
+        (&nothing[..], &nothing[..])
     );
+
+    let order = |config: &Config, mode: &Mode| config.settings(mode).order();
+    let usual = Mode::default();
+    assert_eq!(
+        order(&as_it_is, &usual),
+        "dim at 4m → lock at 5m → suspend at 30m"
+    );
+    let with_screen = "dim at 4m → lock at 5m → screen-off at 6m → suspend at 30m";
+    assert_eq!(order(&all, &usual), with_screen);
+    let battery = "dim at 1m → lock at 2m → screen-off at 6m → suspend at 10m";
+    assert_eq!(order(&all, &on_battery(None)), battery);
+    assert_eq!(order(&as_it_is, &with_profile("presenting")), "none");
+    assert_eq!(
+        order(&as_it_is, &with_profile("night")),
+        "lock at 2m → suspend at 5m"
+    );
+    assert!(all.settings(&usual).sleep.before.is_some());
 }
 
 #[test]
