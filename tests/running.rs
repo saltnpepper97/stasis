@@ -344,12 +344,17 @@ step "new" { at 1s, run "echo new >> $LOG", resume "echo back >> $LOG" }
     assert!(answer.contains("Steps: new at 1s"), "{answer}");
     let line = lines.recv_timeout(PATIENCE).unwrap();
     assert!(line.contains(r#""step":"new""#), "{line}");
+    // Later ones come from the new timer.
+    assert!(line.contains(r#""state":"awake""#), "{line}");
     assert!(stasis.folder.messages().contains("defined twice"));
 
     // The old config undoes its own step, and the new timer counts from now.
     stasis.wait_for_log(&["dim", "undim", "new"]);
-    assert!(reloaded.elapsed() >= ms(1000), "ran too early");
+    let ran = reloaded.elapsed();
+    // The usual idle signal takes 5 seconds.
+    assert!(ran >= ms(1000) && ran < ms(4000), "{ran:?}");
     assert_eq!(stasis.compositor.timers(), 1);
     stasis.compositor.input();
     stasis.wait_for_log(&["dim", "undim", "new", "back"]);
+    stasis.wait_for_log(&["dim", "undim", "new", "back", "new"]);
 }
