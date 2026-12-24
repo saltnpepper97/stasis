@@ -29,17 +29,14 @@ pub async fn property(
 
 /// Hears when a service starts, stops or restarts.
 pub async fn owners(bus: &Connection, service: &str) -> zbus::Result<MessageStream> {
-    MessageStream::for_match_rule(owner_rule(service)?, bus, None).await
-}
-
-pub fn owner_rule(service: &str) -> zbus::Result<MatchRule<'_>> {
-    MatchRule::builder()
+    let owners = MatchRule::builder()
         .msg_type(Type::Signal)
         .sender(BUS)
         .interface(BUS)
         .member("NameOwnerChanged")
         .arg(0, service)
-        .build()
+        .build()?;
+    MessageStream::for_match_rule(owners, bus, None).await
 }
 
 /// The bus name that a service has now. Empty if it stopped.

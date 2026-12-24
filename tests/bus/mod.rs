@@ -466,6 +466,31 @@ impl App {
         self.runtime.block_on(call).unwrap();
     }
 
+    /// Leaves out the interface, as D-Bus allows.
+    pub fn uninhibit_briefly(&self, program: &str, cookie: u32) -> zbus::Result<()> {
+        let path = "/org/freedesktop/ScreenSaver";
+        let body = &(cookie,);
+        let call = self
+            .bus
+            .call_method(Some(program), path, None::<&str>, "UnInhibit", body);
+        self.runtime.block_on(call).map(drop)
+    }
+
+    pub fn uninhibit_silently_at(&self, program: &str, cookie: u32) {
+        let call = zbus::Message::method_call("/org/freedesktop/ScreenSaver", "UnInhibit")
+            .with_flags(zbus::message::Flags::NO_REPLY_EXPECTED)
+            .destination(program)
+            .interface("org.freedesktop.ScreenSaver")
+            .build(&(cookie,))
+            .unwrap();
+        self.runtime.block_on(self.bus.send(&call)).unwrap();
+    }
+
+    /// Its own name on the bus.
+    pub fn name(&self) -> String {
+        self.bus.unique_name().unwrap().to_string()
+    }
+
     pub fn uninhibit(&self, cookie: u32) -> zbus::Result<()> {
         self.call("UnInhibit", &(cookie,)).map(drop)
     }

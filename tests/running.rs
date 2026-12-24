@@ -1410,3 +1410,42 @@ fn stasis_hears_what_apps_ask_the_desktop() {
     browser.uninhibit(new).unwrap();
     wait_for("the end", || blame().starts_with("Nothing"));
 }
+
+#[test]
+fn stasis_keeps_what_the_desktop_keeps() {
+    let folder = Folder::new("keeps");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let _desktop = Desktop::start(&bus);
+    let stasis = Stasis::start_in(folder, r#"suspend { at 1h, run "true" }"#);
+    let app = App::start(&bus);
+    let blame = || stasis.tell(&["blame"]);
+    let mut asked = Vec::new();
+    wait_for("Stasis to listen", || {
+        asked.push(app.inhibit("early", "").unwrap());
+        blame().contains("early")
+    });
+
+    // Each app is still there, but wants nothing any more.
+    let apps: Vec<_> = (0..60).map(|_| App::start(&bus)).collect();
+    for app in &apps {
+        let film = app.inhibit("film", "").unwrap();
+        app.uninhibit(film).unwrap();
+    }
+    // However many there were, the last one still counts.
+    asked.extend((0..150).map(|_| app.inhibit("many", "").unwrap()));
+    let late = App::start(&bus);
+    let last = late.inhibit("last", "").unwrap();
+    for cookie in asked {
+        app.uninhibit_briefly("org.freedesktop.ScreenSaver", cookie)
+            .unwrap();
+    }
+    // This program is no desktop, so it says nothing about the film.
+    late.uninhibit_silently_at(&apps[1].name(), last);
+    wait_for("the others to end", || {
+        !blame().contains("many") && !blame().contains("early") && !blame().contains("film")
+    });
+    sleep(ms(200));
+    assert!(blame().contains("  last, for"), "{}", blame());
+    late.uninhibit(last).unwrap();
+    wait_for("the end", || blame().starts_with("Nothing"));
+}

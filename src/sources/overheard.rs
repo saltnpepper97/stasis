@@ -1,10 +1,11 @@
 //! Hears what apps ask of another program that offers
-//! `org.freedesktop.ScreenSaver`, and what it answers.
+//! `org.freedesktop.ScreenSaver`, and what it answers. `dbus-broker` doesn't
+//! tell a connection like this when a service stops, so that isn't known here.
 
 use std::num::NonZeroU32;
 
 use zbus::message::{Flags, Type};
-use zbus::{Connection, MatchRule, Message, MessageStream};
+use zbus::{Connection, Message, MessageStream};
 
 use super::bus::{self, BUS, BUS_PATH};
 use super::screensaver::{MOST, Request, SERVICE};
@@ -15,9 +16,9 @@ pub enum Overheard {
     Ended {
         client: String,
         cookie: u32,
+        /// The program it told. `dbus-broker` also passes on what others are told.
+        told: String,
     },
-    /// Another program answers from now on. Empty if there is none.
-    Owner(String),
 }
 
 /// A connection that can only listen, as the bus wants it.
@@ -40,26 +41,21 @@ impl Listener {
     pub async fn start() -> zbus::Result<Self> {
         let bus = Connection::session().await?;
         let messages = MessageStream::from(&bus);
-        let call = |member| {
-            let rule = MatchRule::builder().msg_type(Type::MethodCall);
-            rule.interface(SERVICE).member(member).build()
-        };
-        let answer = |kind| MatchRule::builder().msg_type(kind).sender(SERVICE).build();
+        // Without the interface, as programs may leave it out. In text, as zbus
+        // only takes unique names as a destination.
         let rules = [
-            call("Inhibit")?,
-            call("UnInhibit")?,
-            answer(Type::MethodReturn)?,
-            answer(Type::Error)?,
-            bus::owner_rule(SERVICE)?,
+            format!("type='method_call',destination='{SERVICE}',member='Inhibit'"),
+            format!("type='method_call',destination='{SERVICE}',member='UnInhibit'"),
+            format!("type='method_return',sender='{SERVICE}'"),
+            format!("type='error',sender='{SERVICE}'"),
         ];
-        let rules: Vec<_> = rules.iter().map(ToString::to_string).collect();
         let monitoring = Some("org.freedesktop.DBus.Monitoring");
         bus.call_method(
             Some(BUS),
             BUS_PATH,
             monitoring,
             "BecomeMonitor",
-            &(rules, 0_u32),
+            &(&rules[..], 0_u32),
         )
         .await?;
         Ok(Self {
@@ -83,6 +79,9 @@ impl Unanswered {
         let header = message.header();
         let sender = header.sender()?.to_string();
         let body = message.body();
+        if header.interface().is_some_and(|name| name != SERVICE) {
+            return None;
+        }
         match header.message_type() {
             Type::MethodCall if header.member()? == "Inhibit" => {
                 // Without an answer there is no number to end it with.
@@ -103,22 +102,21 @@ impl Unanswered {
             Type::MethodCall => Some(Overheard::Ended {
                 client: sender,
                 cookie: body.deserialize().ok()?,
+                told: header.destination()?.to_string(),
             }),
-            Type::MethodReturn | Type::Error => {
+            kind @ (Type::MethodReturn | Type::Error) => {
                 let (client, serial) = (header.destination()?, header.reply_serial()?);
                 let is_it = |asked: &Asked| asked.serial == serial && client == &*asked.client;
                 let asked = self.0.remove(self.0.iter().position(is_it)?);
+                if kind == Type::Error {
+                    return None;
+                }
                 Some(Overheard::Added(Request {
-                    // An error has none.
                     cookie: body.deserialize().ok()?,
                     client: asked.client,
                     holder: asked.holder,
                     answered_by: sender,
                 }))
-            }
-            // The bus also says that this connection lost its own name.
-            Type::Signal if header.member()? == "NameOwnerChanged" => {
-                bus::new_owner(message).ok().map(Overheard::Owner)
             }
             Type::Signal => None,
         }
@@ -158,6 +156,17 @@ mod tests {
         assert_eq!(added(&music, ":1.6", 7), (Some("music".into()), 7));
         assert_eq!(added(&film, ":1.5", 9), (Some("film".into()), 9));
         assert_eq!(added(&film, ":1.5", 9), (None, 0), "it was answered");
+    }
+
+    #[test]
+    fn a_refused_request_counts_for_nothing() {
+        let mut asked = Unanswered::default();
+        let film = ask(":1.5", "film");
+        asked.hear(&film);
+        let refused = Message::error(&film.header(), "org.example.No");
+        let refused = refused.sender(":1.1").destination(":1.5");
+        assert!(asked.hear(&refused.build(&7_u32).unwrap()).is_none());
+        assert!(asked.0.is_empty());
     }
 
     #[test]
