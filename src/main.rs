@@ -3,7 +3,7 @@ use std::future::pending;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use stasis::commands::{Job, Runner};
+use stasis::commands::{Job, Runner, Work};
 use stasis::config::{self, Config};
 use stasis::manager::{Action, Event, Manager, SleepRules};
 use stasis::sources::logind;
@@ -98,7 +98,8 @@ fn carry_out(
                 let Some(step) = step(&name) else { continue };
                 let job = Job {
                     label: name.to_string(),
-                    command: step.run.clone(),
+                    // Only `suspend` can go without a command.
+                    work: step.run.clone().map_or(Work::Suspend, Work::Command),
                 };
                 if name == StepName::Lock {
                     runner.lock.start(job);
@@ -110,7 +111,7 @@ fn carry_out(
                 if let Some(command) = step(&name).and_then(|step| step.resume.clone()) {
                     jobs.push(Job {
                         label: format!("{name} resume"),
-                        command,
+                        work: Work::Command(command),
                     });
                 }
             }
@@ -118,7 +119,7 @@ fn carry_out(
                 if let Some(command) = config.sleep.before.clone() {
                     runner.start_before_sleep(Job {
                         label: "sleep before".into(),
-                        command,
+                        work: Work::Command(command),
                     });
                 }
             }
@@ -126,7 +127,7 @@ fn carry_out(
                 if let Some(command) = config.sleep.after.clone() {
                     jobs.push(Job {
                         label: "sleep after".into(),
-                        command,
+                        work: Work::Command(command),
                     });
                 }
             }

@@ -37,7 +37,8 @@ impl Default for Sleep {
 pub struct StepConfig {
     pub name: StepName,
     pub at: Duration,
-    pub run: String,
+    /// Only `suspend` can go without, and then logind suspends the computer.
+    pub run: Option<String>,
     pub resume: Option<String>,
 }
 
@@ -46,7 +47,7 @@ pub struct StepConfig {
 struct File {
     lock: Option<Block>,
     screen_off: Option<Block>,
-    suspend: Option<Block>,
+    suspend: Option<Block<Option<String>>>,
     #[serde(default)]
     step: Vec<(String, Block)>,
     #[serde(default)]
@@ -55,19 +56,19 @@ struct File {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Block {
+struct Block<R = String> {
     #[serde(deserialize_with = "some_time")]
     at: Duration,
-    run: String,
+    run: R,
     resume: Option<String>,
 }
 
-impl Block {
+impl<R: Into<Option<String>>> Block<R> {
     fn named(self, name: StepName) -> StepConfig {
         StepConfig {
             name,
             at: self.at,
-            run: self.run,
+            run: self.run.into(),
             resume: self.resume,
         }
     }

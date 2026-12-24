@@ -1,4 +1,4 @@
-//! Runs the user's commands without ever making Stasis wait for them.
+//! Runs the user's commands, and suspends, without ever making Stasis wait for them.
 
 use std::future::pending;
 use std::process::Stdio;
@@ -9,6 +9,8 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 
+use crate::sources::logind;
+
 /// How long a command may hold up the next one, counted from its own start.
 /// Long enough for a slow fade to finish before the command that undoes it.
 const LIMIT: Duration = Duration::from_secs(5);
@@ -17,7 +19,15 @@ const LIMIT: Duration = Duration::from_secs(5);
 pub struct Job {
     /// What to call it in the log.
     pub label: String,
-    pub command: String,
+    pub work: Work,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Work {
+    /// A shell command.
+    Command(String),
+    /// Ask logind to suspend the computer.
+    Suspend,
 }
 
 pub struct Runner {
@@ -110,12 +120,25 @@ impl Watched {
     }
 }
 
-/// Runs a command to its end, logs a failure and says whether it succeeded.
+/// Does a job to its end, logs a failure and says whether it succeeded.
 async fn run(job: Job) -> bool {
     eprintln!("{}: running", job.label);
+    let result = match &job.work {
+        Work::Command(command) => shell(command).await,
+        Work::Suspend => logind::suspend()
+            .await
+            .map_err(|error| format!("logind didn't suspend the computer: {error}")),
+    };
+    if let Err(error) = &result {
+        eprintln!("{}: {error}", job.label);
+    }
+    result.is_ok()
+}
+
+async fn shell(command: &str) -> Result<(), String> {
     let status = Command::new("sh")
         .arg("-c")
-        .arg(&job.command)
+        .arg(command)
         // Its own group, so Ctrl+C on Stasis doesn't also stop a locker.
         .process_group(0)
         // Outside the terminal's own group, reading from it would hang.
@@ -123,11 +146,10 @@ async fn run(job: Job) -> bool {
         .status()
         .await;
     match status {
-        Ok(status) if status.success() => return true,
-        Ok(status) => eprintln!("{}: the command failed ({status})", job.label),
-        Err(error) => eprintln!("{}: couldn't start the command: {error}", job.label),
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("the command failed ({status})")),
+        Err(error) => Err(format!("couldn't start the command: {error}")),
     }
-    false
 }
 
 #[cfg(test)]
@@ -138,7 +160,7 @@ mod tests {
     fn jobs(commands: &[&str]) -> Vec<Job> {
         let job = |command: &&str| Job {
             label: "test".into(),
-            command: command.to_string(),
+            work: Work::Command(command.to_string()),
         };
         commands.iter().map(job).collect()
     }

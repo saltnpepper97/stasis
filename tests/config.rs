@@ -24,7 +24,7 @@ lock { at 5m, run "hyprlock" }
     let step = |name, minutes: u64, run: &str, resume: Option<&str>| StepConfig {
         name,
         at: Duration::from_secs(minutes * 60),
-        run: run.into(),
+        run: Some(run.into()),
         resume: resume.map(Into::into),
     };
     assert_eq!(
@@ -58,6 +58,8 @@ fn mistakes_name_the_setting_and_the_line() {
     for (name, text, expected) in [
         ("typo", "lock { at 5m, rum \"x\" }", "rum"),
         ("no-run", "lock { at 5m }", "run"),
+        ("no-run-screen", "screen-off { at 5m }", "run"),
+        ("no-run-step", "step \"dim\" { at 5m }", "run"),
         ("quoted-time", "lock { at \"5m\", run \"x\" }", "lock.at"),
         ("zero", "lock { at 0s, run \"x\" }", "more than zero"),
     ] {
@@ -65,6 +67,12 @@ fn mistakes_name_the_setting_and_the_line() {
         assert!(error.contains(expected), "{error}");
         assert!(error.contains(&format!("{name}.kugi:2")), "{error}");
     }
+}
+
+#[test]
+fn suspend_works_without_a_command() {
+    let config = load("no-run-suspend", "suspend { at 30m }").unwrap();
+    assert_eq!(config.steps[0].run, None);
 }
 
 #[test]
