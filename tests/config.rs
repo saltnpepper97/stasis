@@ -648,3 +648,11 @@ profile "own" { inherit false }
     assert!(count(&on_battery(None)));
     assert!(count(&with_profile("own")));
 }
+
+#[test]
+fn log_takes_only_the_four_levels() {
+    for level in ["error", "warn", "info", "debug"] {
+        load("level", &format!("log \"{level}\"")).unwrap();
+    }
+    assert!(load("level", r#"log "quiet""#).is_err());
+}

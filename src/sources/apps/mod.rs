@@ -32,7 +32,11 @@ pub async fn watch(events: UnboundedSender<Event>) {
         });
     };
     if let Err(error) = serve(&send).await {
-        log!("apps: the session bus isn't available, so apps can't ask Stasis to wait: {error}");
+        log!(
+            Warn,
+            "apps: the session bus isn't available, so apps can't ask Stasis to wait: {}",
+            crate::log::bus_error(&error)
+        );
     }
     send(Vec::new());
 }
@@ -52,7 +56,11 @@ async fn serve(send: &impl Fn(Vec<Holder>)) -> zbus::Result<()> {
     let mut listener = match Listener::start().await {
         Ok(listener) => Some(listener),
         Err(error) => {
-            log!("apps: can't hear what apps ask of other programs: {error}");
+            log!(
+                Warn,
+                "apps: can't hear what apps ask of other programs: {}",
+                crate::log::bus_error(&error)
+            );
             None
         }
     };
@@ -112,7 +120,7 @@ async fn serve(send: &impl Fn(Vec<Holder>)) -> zbus::Result<()> {
                     requests.end_elsewhere(&client, &id, &told)
                 }
                 Err(error) => {
-                    log!("apps: no longer hears what apps ask of other programs: {error}");
+                    log!(Warn, "apps: no longer hears what apps ask of other programs: {}", crate::log::bus_error(&error));
                     listener = None;
                     let saver = requests.answered_only_by(SERVICE, "", u64::MAX);
                     requests.answered_only_by(PORTAL, "", u64::MAX) || saver
@@ -156,7 +164,11 @@ async fn serve(send: &impl Fn(Vec<Holder>)) -> zbus::Result<()> {
                     .await
                     .unwrap_or_else(|error| {
                         // Without a way to know, it must not hold anything off.
-                        log!("apps: dropped a request, as its end could be missed: {error}");
+                        log!(
+                            Warn,
+                            "apps: dropped a request, as its end could be missed: {}",
+                            crate::log::bus_error(&error)
+                        );
                         true
                     });
                 if left {

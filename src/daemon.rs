@@ -10,6 +10,7 @@ use crate::config::{
     self, Config, KeepAwake, Mode, NO_PROFILE, NoSuspend, Power, Settings, StepConfig,
 };
 use crate::first;
+use crate::log;
 use crate::manager::{Action, Blocks, Event, Holder, Manager, Rules, Source, State, Status};
 use crate::notify::{Lasts, Notification, Notifier};
 use crate::pattern;
@@ -41,7 +42,7 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
     let settings = config.settings(&mode);
     let manager = Manager::new(steps(settings), rules(settings));
     let idle = IdleWatch::connect(idle_when(&manager, settings))?;
-    log!("stasis: ready. Steps: {}", settings.order());
+    log!(Info, "stasis: ready. Steps: {}", settings.order());
 
     let (sender, events) = mpsc::unbounded_channel();
     let (allow_sleep, sleep_allowed) = mpsc::unbounded_channel();
@@ -88,7 +89,7 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
     }
     drop(claim);
     if let Ok(by) = &stopped_by {
-        log!("stasis: stopped by {by}");
+        log!(Info, "stasis: stopped by {by}");
     }
     daemon.notifier.stop().await;
     stopped_by.map(drop)
@@ -104,7 +105,7 @@ struct Problem {
 
 /// Finds a config to start with, whatever state the file is in.
 fn first_load() -> (Config, Option<Problem>) {
-    let mut error = match load() {
+    let mut error = match load(&Mode::default()) {
         Ok(config) => {
             saved::save(&config);
             return (config, None);
@@ -112,7 +113,11 @@ fn first_load() -> (Config, Option<Problem>) {
         Err(error) => error,
     };
     if let Some(config) = saved::load() {
-        log!("config: using the last one that worked, as this one can't be used\n{error}");
+        log::set(config.settings(&Mode::default()).log);
+        log!(
+            Error,
+            "config: using the last one that worked, as this one can't be used. Run stasis check"
+        );
         let title = "Your config can't be used, so Stasis uses the last one that worked";
         return (
             config,
@@ -127,13 +132,17 @@ fn first_load() -> (Config, Option<Problem>) {
     let locker = first::locker();
     match first::write(locker) {
         Ok(Some(path)) => {
-            log!("config: there was none, so Stasis wrote {}", path.display());
-            match load() {
+            log!(
+                Info,
+                "config: there was none, so Stasis wrote {}",
+                path.display()
+            );
+            match load(&Mode::default()) {
                 Ok(config) => {
                     saved::save(&config);
                     let problem = locker.is_none().then(|| {
                         let error = first::no_locker_yet(&path);
-                        log!("lock: the screen won't lock. {error}");
+                        log!(Error, "lock: the screen won't lock. {error}");
                         Problem {
                             title: "The screen won't lock, as there is no locker",
                             error,
@@ -152,14 +161,15 @@ fn first_load() -> (Config, Option<Problem>) {
     let title = match locker {
         Some(locker) => {
             log!(
-                "config: only locking the screen, with {locker}, as your config can't be used\n\
-                 {error}"
+                Error,
+                "config: only locking the screen, with {locker}, as your config can't be used. Run stasis check"
             );
             "Your config can't be used, so Stasis only locks the screen"
         }
         None => {
             log!(
-                "config: yours can't be used\n{error}\n{}",
+                Error,
+                "config: yours can't be used. Run stasis check\n{}",
                 first::no_locker()
             );
             "Your config can't be used and there is no locker, so the screen won't lock"
@@ -175,10 +185,16 @@ fn first_load() -> (Config, Option<Problem>) {
     )
 }
 
-fn load() -> Result<Config, String> {
+fn load(mode: &Mode) -> Result<Config, String> {
     let config = config::load(&config::find()?).map_err(|error| error.to_string())?;
+    log::set(config.settings(mode).log);
+    // The source lines in a report can contain private commands.
     for warning in &config.warnings {
-        log!("config: {warning}");
+        log!(
+            Warn,
+            "config: {}",
+            warning.lines().next().unwrap_or_default()
+        );
     }
     Ok(config)
 }
@@ -203,7 +219,7 @@ fn rules(settings: &Settings) -> Rules {
     }
 }
 
-/// All but how notifications look.
+/// Settings that affect the countdown.
 fn what_runs(settings: &Settings) -> (&[StepConfig], &config::Sleep, &KeepAwake, &NoSuspend) {
     let Settings {
         steps,
@@ -211,6 +227,7 @@ fn what_runs(settings: &Settings) -> (&[StepConfig], &config::Sleep, &KeepAwake,
         keep_awake,
         no_suspend,
         notifications: _,
+        log: _,
     } = settings;
     (steps, sleep, keep_awake, no_suspend)
 }
@@ -251,7 +268,10 @@ fn idle_when(manager: &Manager, settings: &Settings) -> When {
 /// without a socket, so only a second Stasis is an error.
 fn open_socket() -> Result<(Option<File>, Option<UnixListener>), &'static str> {
     let unavailable = |problem: String| {
-        log!("socket: not available, so commands such as \"stasis info\" won't work: {problem}");
+        log!(
+            Error,
+            "socket: not available, so commands such as \"stasis info\" won't work: {problem}"
+        );
     };
     let folder = match socket::folder() {
         Ok(folder) => folder,
@@ -372,7 +392,7 @@ impl Daemon {
     /// Starts to use the config as it is now. With a mistake in it, nothing
     /// changes.
     fn reload(&mut self) -> Reply {
-        let new = match load() {
+        let new = match load(&self.mode) {
             Ok(new) => new,
             Err(error) => {
                 if self.config_error.as_ref().is_some_and(|old| *old != error) {
@@ -381,7 +401,10 @@ impl Daemon {
                 }
                 self.show_mistake("Not reloaded, so nothing changed", &error);
                 let error = format!("not reloaded, so nothing changed\n{error}");
-                log!("config: {error}");
+                log!(
+                    Error,
+                    "config: not reloaded, so nothing changed. Run stasis check"
+                );
                 return Reply::error(error);
             }
         };
@@ -390,14 +413,14 @@ impl Daemon {
         if let Some(gone) = mode.profile.take_if(|name| !new.has_profile(name)) {
             let warning =
                 format!("the profile \"{gone}\" is gone, so your main settings are in use");
-            log!("config: {warning}");
+            log!(Warn, "config: {warning}");
             warnings.push(warning);
         }
         saved::save(&new);
         self.config_error = None;
         self.notifier.close(MISTAKE);
         self.change_settings(Some(new), mode);
-        log!("stasis: reloaded. Steps: {}", self.settings().order());
+        log!(Info, "stasis: reloaded. Steps: {}", self.settings().order());
         Reply {
             warnings,
             ..Reply::info(self.info())
@@ -424,7 +447,7 @@ impl Daemon {
                 self.change_settings(None, mode);
                 let name = self.mode.profile.as_deref().unwrap_or(NO_PROFILE);
                 let order = self.settings().order();
-                log!("stasis: switched to profile {name}. Steps: {order}");
+                log!(Info, "stasis: switched to profile {name}. Steps: {order}");
             }
         }
         Reply {
@@ -441,6 +464,7 @@ impl Daemon {
         // Without a change to what runs and when, a loose plug shouldn't restart
         // the clock.
         if what_runs(self.config.settings(&mode)) == what_runs(self.settings()) {
+            log::set(self.config.settings(&mode).log);
             self.mode = mode;
             self.publish();
             return;
@@ -450,13 +474,14 @@ impl Daemon {
             Power::Ac => "plugged in",
             Power::Battery => "on battery",
         };
-        log!("stasis: {source}. Steps: {}", self.settings().order());
+        log!(Info, "stasis: {source}. Steps: {}", self.settings().order());
     }
 
     /// Follows another config, mode or both from now on.
     fn change_settings(&mut self, config: Option<Config>, mode: Mode) {
         let new = config.as_ref().unwrap_or(&self.config);
         let new = new.settings(&mode);
+        log::set(new.log);
         let actions = self
             .manager
             .reconfigure(steps(new), rules(new), Instant::now());
@@ -597,10 +622,12 @@ impl Daemon {
                     let _ = self.allow_sleep.send(id);
                 }
                 Action::ExplainUnsureSleep => log!(
+                    Error,
                     "sleep: nothing confirmed the lock in time, so your screen may be visible after \
                  waking"
                 ),
                 Action::ExplainUnconfirmedLock => log!(
+                    Error,
                     "lock: the command finished within 2 seconds and nothing confirmed the lock, so \
                  the screen counts as unlocked. If you didn't unlock it yourself, use a command \
                  that runs until you do, without \"&\" or a daemon option"
@@ -665,7 +692,10 @@ async fn system_stops() {
         }
         // It still stops, only without closing its notifications.
         Err(error) => {
-            log!("stasis: can't notice when the system wants it to stop: {error}");
+            log!(
+                Warn,
+                "stasis: can't notice when the system wants it to stop: {error}"
+            );
             pending().await
         }
     }

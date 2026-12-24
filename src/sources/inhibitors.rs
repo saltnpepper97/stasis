@@ -21,8 +21,10 @@ pub async fn watch(events: UnboundedSender<Event>) {
     };
     if let Err(error) = listen(&send).await {
         log!(
+            Warn,
             "logind: not available, so Stasis can't tell which programs want to hold off \
-             suspend: {error}"
+             suspend: {}",
+            crate::log::bus_error(&error)
         );
     }
     send(Vec::new());
@@ -41,7 +43,11 @@ async fn listen(send: &impl Fn(Vec<Holder>)) -> zbus::Result<()> {
             }
             Heard::Trouble(error) => {
                 if std::mem::take(&mut reachable) {
-                    log!("logind: couldn't ask which programs want to hold off suspend: {error}");
+                    log!(
+                        Warn,
+                        "logind: couldn't ask which programs want to hold off suspend: {}",
+                        crate::log::bus_error(&error)
+                    );
                 }
                 Vec::new()
             }

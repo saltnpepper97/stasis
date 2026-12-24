@@ -186,8 +186,8 @@ fn command(folder: &Folder, args: &[&str]) -> Command {
         .env("PATH", path)
         .env("XDG_RUNTIME_DIR", folder)
         .env("HOME", folder)
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("XDG_STATE_HOME")
+        .env("XDG_CONFIG_HOME", folder.join(".config"))
+        .env("XDG_STATE_HOME", folder.join(".local/state"))
         .env("WAYLAND_DISPLAY", folder.join("wayland"))
         .env_remove("WAYLAND_SOCKET")
         // Never the real ones. Nothing is there unless the test starts it.
@@ -1613,4 +1613,40 @@ fn stasis_says_if_it_cannot_see_windows() {
             .contains("doesn't say which windows are open")
     });
     assert!(stasis.tell(&["blame"]).starts_with("Nothing"));
+}
+
+#[test]
+fn the_log_level_follows_the_settings_in_use() {
+    let stasis = Stasis::start(
+        "levels",
+        r#"
+log "error"
+step "test" { at 1h, run "false private" }
+profile "more" { log "debug" }
+"#,
+    );
+    stasis.tell(&["run", "test"]);
+    wait_for("the failure", || {
+        stasis.folder.messages().contains("the command failed")
+    });
+    let messages = stasis.folder.messages();
+    assert!(!messages.contains("ready") && !messages.contains("running"));
+    assert!(!messages.contains("power:"));
+    stasis.tell(&["profile", "more"]);
+    stasis.tell(&["run", "test"]);
+    wait_for("the command", || {
+        stasis.folder.messages().contains("step \"test\": running")
+    });
+    assert!(
+        stasis
+            .folder
+            .messages()
+            .contains("switched to profile more")
+    );
+    stasis
+        .folder
+        .write_config(r#"profile "more" { log "warn" }"#);
+    stasis.tell(&["reload"]);
+    let messages = stasis.folder.messages();
+    assert!(!messages.contains("reloaded") && !messages.contains("private"));
 }

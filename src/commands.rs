@@ -122,22 +122,25 @@ impl Watched {
 
 /// Does a job to its end, logs a failure and says whether it succeeded.
 async fn run(job: Job) -> bool {
-    log!("{}: running", job.label);
+    log!(Debug, "{}: running", job.label);
     let result = match &job.work {
         Work::Command(command) => shell(command).await,
         Work::Suspend => suspend().await,
     };
     if let Err(error) = &result {
-        log!("{}: {error}", job.label);
+        log!(Error, "{}: {error}", job.label);
     }
     result.is_ok()
 }
 
 async fn suspend() -> Result<(), String> {
     match timeout(LIMIT, logind::suspend()).await {
-        Ok(result) => {
-            result.map_err(|error| format!("logind didn't suspend the computer: {error}"))
-        }
+        Ok(result) => result.map_err(|error| {
+            format!(
+                "logind didn't suspend the computer: {}",
+                crate::log::bus_error(&error)
+            )
+        }),
         Err(_) => Err("logind didn't answer in time".into()),
     }
 }

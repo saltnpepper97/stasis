@@ -21,8 +21,10 @@ const SESSION: &str = "org.freedesktop.login1.Session";
 pub async fn watch(events: UnboundedSender<Event>, mut allow_sleep: UnboundedReceiver<u32>) {
     if let Err(error) = listen(&events, &mut allow_sleep).await {
         log!(
+            Warn,
             "logind: not available, so Stasis can't lock before sleep, and only the lock \
-             command shows whether the screen is locked: {error}"
+             command shows whether the screen is locked: {}",
+            crate::log::bus_error(&error)
         );
     }
     // The receiver is only gone when Stasis stops.
@@ -178,8 +180,10 @@ async fn delay_sleep(bus: &Connection) -> Option<OwnedFd> {
         Ok(delay) => Some(delay),
         Err(error) => {
             log!(
+                Warn,
                 "logind: won't wait for Stasis before sleep, so the screen may lock too late: \
-                 {error}"
+                 {}",
+                crate::log::bus_error(&error)
             );
             None
         }

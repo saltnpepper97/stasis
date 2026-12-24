@@ -7,6 +7,10 @@
 // A "!" switches off what comes after it. Remove it to switch that part on.
 
 
+// How much Stasis says, from least to most: error, warn, info or debug
+! log "info"
+
+
 // Notifications from Stasis itself
 
 notifications {

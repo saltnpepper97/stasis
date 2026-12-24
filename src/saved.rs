@@ -34,7 +34,10 @@ pub fn save(config: &Config) {
         write(config, &path).map_err(|error| format!("{}: {error}", path.display()))
     });
     if let Err(error) = saved {
-        log!("config: couldn't save a copy for when the next one has a mistake: {error}");
+        log!(
+            Warn,
+            "config: couldn't save a copy for when the next one has a mistake: {error}"
+        );
     }
 }
 
@@ -43,7 +46,10 @@ pub fn load() -> Option<Config> {
     let read =
         path().and_then(|path| read(&path).map_err(|error| format!("{}: {error}", path.display())));
     read.unwrap_or_else(|error| {
-        log!("config: can't use the copy of the last one that worked: {error}");
+        log!(
+            Warn,
+            "config: can't use the copy of the last one that worked: {error}"
+        );
         None
     })
 }
