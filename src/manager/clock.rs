@@ -13,6 +13,8 @@ pub struct Clock {
     idle_since: Option<Instant>,
     /// The countdown starts here if the last input was earlier.
     not_before: Option<Instant>,
+    /// A held control can be released early, unlike other reasons to wait.
+    held_until: Option<Instant>,
     usual_plan: Vec<Due>,
     /// Takes over after input on the lock screen.
     lock_screen_plan: Vec<Due>,
@@ -46,6 +48,7 @@ impl Clock {
             steps,
             idle_since: None,
             not_before: None,
+            held_until: None,
             on_lock_screen: false,
             done: Vec::new(),
             ran: Vec::new(),
@@ -78,6 +81,13 @@ impl Clock {
     /// leaves out `lock`, which waits until you unlock.
     pub fn active(&mut self, locked: bool) -> Vec<StepName> {
         self.idle_since = None;
+        self.start_over(locked)
+    }
+
+    /// Wayland may still say idle, and may never send another idle signal.
+    pub fn used(&mut self, locked: bool, at: Instant, until: Option<Instant>) -> Vec<StepName> {
+        self.held_until = until;
+        self.not_before = self.not_before.max(Some(at));
         self.start_over(locked)
     }
 
@@ -218,7 +228,9 @@ impl Clock {
     /// When the countdown started. `None` while the computer is in use.
     fn start(&self) -> Option<Instant> {
         // `None` is less than any time, so `max` ignores a missing `not_before`.
-        Some(self.idle_since?).max(self.not_before)
+        Some(self.idle_since?)
+            .max(self.not_before)
+            .max(self.held_until)
     }
 
     /// The steps still to come that have a warning, and when that starts.

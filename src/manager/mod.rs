@@ -25,6 +25,8 @@ pub enum Event {
     Idle { last_input: Instant },
     /// There was input after a time without any.
     Active,
+    /// Input the compositor cannot see, and how long a held control counts.
+    Used { at: Instant, until: Option<Instant> },
     /// The lock command ended.
     LockCommandExited { succeeded: bool },
     /// What logind's `LockedHint` says about the screen.
@@ -223,6 +225,7 @@ impl Manager {
                 Vec::new()
             }
             Event::Active => resume(self.clock.active(self.lock.is_locked())),
+            Event::Used { at, until } => resume(self.clock.used(self.lock.is_locked(), at, until)),
             Event::LockCommandExited { succeeded } => {
                 let change = self.lock.command_exited(succeeded, now);
                 self.lock_changed(change, now)
@@ -532,6 +535,40 @@ mod tests {
         fn done(&mut self) -> Vec<(u64, Action)> {
             std::mem::take(&mut self.done)
         }
+    }
+
+    #[test]
+    fn gamepad_input_restarts_the_clock_while_wayland_stays_idle() {
+        let mut desk = desk_with_warnings(&[(Lock, 10)]);
+        desk.wait_until(295).done();
+        desk.send(Event::Used {
+            at: desk.at(295),
+            until: None,
+        });
+        assert_eq!(desk.done(), [(295, Resume(dim())), (295, EndWarning(Lock))]);
+        desk.idle_from(0);
+        assert_eq!(desk.wait_until(535).done(), [(535, Run(dim()))]);
+        desk.send(Event::Active);
+        assert_eq!(desk.wait_until(900).done(), [(535, Resume(dim()))]);
+        desk.idle_from(900);
+        assert_eq!(desk.wait_until(1140).done(), [(1140, Run(dim()))]);
+    }
+
+    #[test]
+    fn a_gamepad_also_counts_on_the_lock_screen() {
+        let mut desk = spec_desk();
+        desk.wait_until(400).done();
+        desk.send(Event::Used {
+            at: desk.at(400),
+            until: Some(desk.at(520)),
+        });
+        assert_eq!(
+            desk.done(),
+            [(400, Resume(ScreenOff)), (400, Resume(dim()))]
+        );
+        desk.wait_until(405).input();
+        assert_eq!(desk.wait_until(580).done(), [(580, Run(ScreenOff))]);
+        assert_eq!(desk.manager.state(), State::Locked);
     }
 
     /// The example config from the spec.
