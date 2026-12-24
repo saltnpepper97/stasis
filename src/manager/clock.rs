@@ -126,6 +126,15 @@ impl Clock {
         self.start_plan();
     }
 
+    /// Starts a full countdown, but nobody is back: steps that ran stay as they
+    /// are, so the screen doesn't light up. On the lock screen, `lock` isn't due
+    /// again.
+    pub fn count_again(&mut self, locked: bool, now: Instant) {
+        self.not_before = Some(now);
+        self.on_lock_screen = locked;
+        self.start_plan();
+    }
+
     /// Runs `lock` ahead of its time, if there is one.
     pub fn lock_now(&mut self, now: Instant) -> Option<StepName> {
         let lock = self.lock_step()?;

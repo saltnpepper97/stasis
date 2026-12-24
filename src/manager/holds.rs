@@ -11,6 +11,8 @@ pub enum Source {
     /// The compositor stops the countdown by itself, and says nothing about the
     /// app that asked for it.
     Compositor,
+    /// It asked Stasis itself.
+    App,
     Logind,
 }
 
@@ -24,9 +26,14 @@ pub enum Blocks {
 impl Source {
     pub fn blocks(self) -> Blocks {
         match self {
-            Self::Compositor => Blocks::Everything,
+            Self::Compositor | Self::App => Blocks::Everything,
             Self::Logind => Blocks::Suspend,
         }
+    }
+
+    /// Whether Stasis has to stop the clock for it.
+    pub fn stops_clock(self) -> bool {
+        self.blocks() == Blocks::Everything && self != Self::Compositor
     }
 }
 
@@ -35,6 +42,17 @@ impl Source {
 pub struct Holder {
     pub name: Option<String>,
     pub reason: Option<String>,
+}
+
+impl Holder {
+    /// Programs can send any text. The start is enough to recognise it.
+    pub fn new(name: &str, reason: &str) -> Self {
+        let text = |text: &str| (!text.is_empty()).then(|| text.chars().take(200).collect());
+        Self {
+            name: text(name),
+            reason: text(reason),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

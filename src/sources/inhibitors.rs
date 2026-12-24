@@ -65,11 +65,7 @@ async fn list(bus: Connection) -> zbus::Result<Vec<Holder>> {
 fn holder((what, who, why, mode, _, _): Inhibitor) -> Option<Holder> {
     let blocks_idle =
         what.split(':').any(|what| what == "idle") && matches!(&*mode, "block" | "block-weak");
-    let text = |text: String| (!text.is_empty()).then_some(text);
-    blocks_idle.then(|| Holder {
-        name: text(who),
-        reason: text(why),
-    })
+    blocks_idle.then(|| Holder::new(&who, &why))
 }
 
 #[cfg(test)]
