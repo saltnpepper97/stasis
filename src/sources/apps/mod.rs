@@ -1,0 +1,184 @@
+//! Lets apps ask Stasis itself to keep the computer awake, with
+//! `org.freedesktop.ScreenSaver`. If another program offers that already,
+//! Stasis stands in line for it, and listens to what apps ask there.
+
+mod overheard;
+mod requests;
+
+use std::collections::HashMap;
+use std::future::pending;
+
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
+use zbus::{Connection, MessageStream};
+
+use self::overheard::{Listener, Overheard};
+use self::requests::{MOST, Request, Requests, SERVICE};
+use super::bus::{self, BUS, BUS_PATH};
+use crate::manager::{Event, Holder, Source};
+
+/// Lets a desktop that starts later take over, and waits until it leaves.
+const ALLOW_REPLACEMENT: u32 = 1;
+
+/// Sends the full list on every change, until the bus is out of reach.
+pub async fn watch(events: UnboundedSender<Event>) {
+    let send = |holders| {
+        // The receiver is only gone when Stasis stops.
+        let _ = events.send(Event::Holds {
+            source: Source::App,
+            holders,
+        });
+    };
+    if let Err(error) = serve(&send).await {
+        log!("apps: the session bus isn't available, so apps can't ask Stasis to wait: {error}");
+    }
+    send(Vec::new());
+}
+
+/// What the bus was asked in the background.
+enum Later {
+    Gone(String),
+    /// The program that answers, asked after the request with this number.
+    Owner(String, u64),
+}
+
+async fn serve(send: &impl Fn(Vec<Holder>)) -> zbus::Result<()> {
+    let bus = Connection::session().await?;
+    let mut listener = match Listener::start().await {
+        Ok(listener) => Some(listener),
+        Err(error) => {
+            log!("apps: can't hear what apps ask of other programs: {error}");
+            None
+        }
+    };
+    // Listening comes first: a request may follow the name at once.
+    let mut messages = MessageStream::from(&bus);
+    let ask = (SERVICE, ALLOW_REPLACEMENT);
+    bus.call_method(Some(BUS), BUS_PATH, Some(BUS), "RequestName", &ask)
+        .await?;
+
+    let mut owners = bus::owners(&bus, SERVICE).await?;
+
+    let (sender, mut later) = unbounded_channel();
+    let me = bus.unique_name().map(ToString::to_string);
+    let mut requests = Requests::new(me.unwrap_or_default());
+    let ask_owner = |requests: &Requests| {
+        let (bus, sender, number) = (bus.clone(), sender.clone(), requests.last_number);
+        tokio::spawn(async move {
+            // It is an error if there is none.
+            let owner = owner(&bus).await.unwrap_or_default();
+            let _ = sender.send(Later::Owner(owner, number));
+        });
+    };
+    // Dropping the sender ends the wait for an app to leave.
+    let mut watched: HashMap<String, oneshot::Sender<()>> = HashMap::new();
+    loop {
+        // Nothing here waits for an answer, as the bus stops reading when too
+        // many messages are left.
+        let overheard = async {
+            match &mut listener {
+                Some(listener) => listener.next().await,
+                None => pending().await,
+            }
+        };
+        let changed = tokio::select! {
+            message = bus::next(&mut messages) => requests.hear(&bus, &message?).await?,
+            news = overheard => match news {
+                Ok(Overheard::Added(request)) => {
+                    let is_new = requests.add(request);
+                    // Its program may have lost the service by now.
+                    if is_new {
+                        ask_owner(&requests);
+                    }
+                    is_new
+                }
+                Ok(Overheard::Ended { client, cookie, told }) => {
+                    requests.end_elsewhere(&client, cookie, &told)
+                }
+                Err(error) => {
+                    log!("apps: no longer hears what apps ask of other programs: {error}");
+                    listener = None;
+                    requests.answered_only_by("", u64::MAX)
+                }
+            },
+            // This may be old news, and the listener ahead of it.
+            change = bus::next(&mut owners) => {
+                change?;
+                ask_owner(&requests);
+                false
+            }
+            Some(news) = later.recv() => match news {
+                Later::Gone(client) => requests.end(|request| request.client == client),
+                Later::Owner(owner, number) => requests.answered_only_by(&owner, number),
+            },
+        };
+        if !changed {
+            continue;
+        }
+        watched.retain(|client, _| {
+            let mut left = requests.list.iter();
+            left.any(|request| request.client == *client)
+        });
+        for Request { client, .. } in &requests.list {
+            if watched.contains_key(client) {
+                continue;
+            }
+            let (stop, stopped) = oneshot::channel();
+            watched.insert(client.clone(), stop);
+            let (bus, client, sender) = (bus.clone(), client.clone(), sender.clone());
+            tokio::spawn(async move {
+                let left = leaves(&bus, &client, stopped)
+                    .await
+                    .unwrap_or_else(|error| {
+                        // Without a way to know, it must not hold anything off.
+                        log!("apps: dropped a request, as its end could be missed: {error}");
+                        true
+                    });
+                if left {
+                    let _ = sender.send(Later::Gone(client));
+                }
+            });
+        }
+        // One is enough to keep the computer awake.
+        let shown = requests.list.iter().take(MOST);
+        let holders = shown.map(|request| request.holder.clone());
+        send(holders.collect());
+    }
+}
+
+/// The program that answers now.
+async fn owner(bus: &Connection) -> zbus::Result<String> {
+    let ask = (SERVICE,);
+    let reply = bus
+        .call_method(Some(BUS), BUS_PATH, Some(BUS), "GetNameOwner", &ask)
+        .await?;
+    reply.body().deserialize()
+}
+
+/// Waits until a program is gone from the bus, however it ended. Returns false
+/// if that no longer matters.
+async fn leaves(
+    bus: &Connection,
+    client: &str,
+    mut stopped: oneshot::Receiver<()>,
+) -> zbus::Result<bool> {
+    // Listening comes first, so an end in between isn't missed. Stopping halfway
+    // through could leave the bus listening for nothing.
+    let mut owners = bus::owners(bus, client).await?;
+    let reply = bus
+        .call_method(Some(BUS), BUS_PATH, Some(BUS), "NameHasOwner", &(client,))
+        .await?;
+    if !reply.body().deserialize()? {
+        return Ok(true);
+    }
+    loop {
+        tokio::select! {
+            change = bus::next(&mut owners) => {
+                if bus::new_owner(&change?)?.is_empty() {
+                    return Ok(true);
+                }
+            }
+            _ = &mut stopped => return Ok(false),
+        }
+    }
+}

@@ -7,9 +7,9 @@ use std::num::NonZeroU32;
 use zbus::message::{Flags, Type};
 use zbus::{Connection, Message, MessageStream};
 
-use super::bus::{self, BUS, BUS_PATH};
-use super::screensaver::{Request, SERVICE};
+use super::requests::{Request, SERVICE};
 use crate::manager::Holder;
+use crate::sources::bus::{self, BUS, BUS_PATH};
 
 pub enum Overheard {
     Added(Request),
