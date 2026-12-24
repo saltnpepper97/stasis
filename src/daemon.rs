@@ -17,6 +17,7 @@ use crate::sources::wayland::IdleWatch;
 use crate::sources::{logind, upower};
 use crate::step::{Step, StepName};
 use tokio::net::UnixListener;
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 
 /// Long enough not to fire between keystrokes.
@@ -29,7 +30,7 @@ const MISTAKE: &str = "config";
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn start() -> Result<(), Box<dyn Error>> {
-    let (_claim, listener) = open_socket()?;
+    let (claim, listener) = open_socket()?;
     let (config, problem) = first_load();
     // A profile that was forgotten shouldn't outlive a restart.
     let mode = Mode::default();
@@ -57,26 +58,40 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
         allow_sleep,
         states,
     };
-    if let Some(Problem { error, title }) = problem {
-        daemon.show_mistake(title, &error);
-        daemon.config_error = Some(error);
+    if let Some(problem) = problem {
+        daemon.show_mistake(problem.title, &problem.error);
+        daemon.config_error = problem.not_in_use.then_some(problem.error);
     }
     daemon.publish();
-    if let Some(listener) = listener {
-        tokio::spawn(socket::serve(listener, asked, state));
+    let server = listener.map(|listener| tokio::spawn(socket::serve(listener, asked, state)));
+
+    let stopped_by = tokio::select! {
+        by = daemon.run(events, power, requests) => by,
+        () = system_stops() => Ok("the system"),
+    };
+    // Another Stasis may start from here on, even while a slow notification
+    // service keeps this one waiting.
+    if let Some(server) = server {
+        server.abort();
+        let _ = server.await;
     }
-    daemon.run(events, power, requests).await
+    drop(claim);
+    if let Ok(by) = &stopped_by {
+        eprintln!("stasis: stopped by {by}");
+    }
+    daemon.notifier.stop().await;
+    stopped_by.map(drop)
 }
 
-/// Why Stasis doesn't use the config in the file.
+/// What the user has to know about the config at the start.
 struct Problem {
-    error: String,
-    /// What it does instead.
     title: &'static str,
+    error: String,
+    /// Whether Stasis uses another config than the one in the file.
+    not_in_use: bool,
 }
 
-/// Finds a config to start with, whatever state the file is in. With anything
-/// but the file, also says why.
+/// Finds a config to start with, whatever state the file is in.
 fn first_load() -> (Config, Option<Problem>) {
     let mut error = match load() {
         Ok(config) => {
@@ -88,7 +103,14 @@ fn first_load() -> (Config, Option<Problem>) {
     if let Some(config) = saved::load() {
         eprintln!("config: using the last one that worked, as this one can't be used\n{error}");
         let title = "Your config can't be used, so Stasis uses the last one that worked";
-        return (config, Some(Problem { error, title }));
+        return (
+            config,
+            Some(Problem {
+                title,
+                error,
+                not_in_use: true,
+            }),
+        );
     }
 
     let locker = first::locker();
@@ -98,10 +120,16 @@ fn first_load() -> (Config, Option<Problem>) {
             match load() {
                 Ok(config) => {
                     saved::save(&config);
-                    if locker.is_none() {
-                        eprintln!("{}", first::no_locker());
-                    }
-                    return (config, None);
+                    let problem = locker.is_none().then(|| {
+                        let error = first::no_locker_yet(&path);
+                        eprintln!("lock: the screen won't lock. {error}");
+                        Problem {
+                            title: "The screen won't lock, as there is no locker",
+                            error,
+                            not_in_use: false,
+                        }
+                    });
+                    return (config, problem);
                 }
                 Err(problem) => error = problem,
             }
@@ -126,7 +154,14 @@ fn first_load() -> (Config, Option<Problem>) {
             "Your config can't be used and there is no locker, so the screen won't lock"
         }
     };
-    (first::config(locker), Some(Problem { error, title }))
+    (
+        first::config(locker),
+        Some(Problem {
+            title,
+            error,
+            not_in_use: true,
+        }),
+    )
 }
 
 fn load() -> Result<Config, String> {
@@ -207,12 +242,13 @@ struct Daemon {
 }
 
 impl Daemon {
+    /// Does everything until a command stops it or the compositor is gone.
     async fn run(
-        mut self,
+        &mut self,
         mut events: mpsc::UnboundedReceiver<Event>,
         mut power: mpsc::UnboundedReceiver<Power>,
         mut requests: mpsc::UnboundedReceiver<Asked>,
-    ) -> Result<(), Box<dyn Error>> {
+    ) -> Result<&'static str, Box<dyn Error>> {
         loop {
             let event = tokio::select! {
                 event = self.idle.next() => Some(event?),
@@ -227,9 +263,7 @@ impl Daemon {
                 _ = self.runner.before_sleep.exited() => Some(Event::BeforeSleepExited),
                 Some((request, reply)) = requests.recv() => {
                     if request == (Request::Stop {}) {
-                        eprintln!("stasis: stopped by a command");
-                        self.notifier.stop().await;
-                        return Ok(());
+                        return Ok("a command");
                     }
                     if request == (Request::Reload {}) {
                         let _ = reply.send(self.reload());
@@ -540,6 +574,22 @@ fn work(step: &StepConfig) -> Option<Work> {
         (Some(command), _) => Some(Work::Command(command.clone())),
         (None, StepName::Suspend) => Some(Work::Suspend),
         (None, _) => None,
+    }
+}
+
+/// Waits until the system asks Stasis to stop, as `systemctl stop` does. Not
+/// Ctrl+C: noticing it would also stop a Stasis that a script started in the
+/// background, where it is ignored on purpose.
+async fn system_stops() {
+    match signal(SignalKind::terminate()) {
+        Ok(mut terminate) => {
+            terminate.recv().await;
+        }
+        // It still stops, only without closing its notifications.
+        Err(error) => {
+            eprintln!("stasis: can't notice when the system wants it to stop: {error}");
+            pending().await
+        }
     }
 }
 

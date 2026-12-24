@@ -1,7 +1,7 @@
 //! Lets other programs ask Stasis things, and Stasis's own commands too.
 
 use std::fs::{DirBuilder, File, TryLockError};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream as BlockingStream;
 use std::path::{Path, PathBuf};
@@ -181,7 +181,12 @@ async fn say(to: &mut OwnedWriteHalf, reply: &Reply) -> io::Result<()> {
 /// Asks the running Stasis something, and waits for the answer.
 pub fn ask(folder: &Path, request: &Request) -> Result<Reply, String> {
     let mut stream = connect(folder)?;
-    exchange(&mut stream, request)
+    let reply = exchange(&mut stream, request)?;
+    if *request == (Request::Stop {}) {
+        // It hangs up when it is gone, and then another one can start.
+        let _ = stream.read_to_end(&mut Vec::new());
+    }
+    Ok(reply)
 }
 
 /// Passes on the state, and every new one as a line of JSON, until `show` has
