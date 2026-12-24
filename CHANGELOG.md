@@ -35,3 +35,4 @@ Bad:  "Refactored SleepManager::prepare()." -->
 - A mistake in your config also shows as a notification, with the file and line. It stays until you close it or `stasis reload` works.
 - A notification says when a timed pause ends. `notifications { resume false }` turns that off, and `icon` there changes the icon of all notifications.
 - If Stasis finds no locker when it starts for the first time, a notification says that the screen won't lock, and what to do.
+- Steps, including the lock, still run when whatever reads Stasis's messages goes away.

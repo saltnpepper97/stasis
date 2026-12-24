@@ -122,13 +122,13 @@ impl Watched {
 
 /// Does a job to its end, logs a failure and says whether it succeeded.
 async fn run(job: Job) -> bool {
-    eprintln!("{}: running", job.label);
+    log!("{}: running", job.label);
     let result = match &job.work {
         Work::Command(command) => shell(command).await,
         Work::Suspend => suspend().await,
     };
     if let Err(error) = &result {
-        eprintln!("{}: {error}", job.label);
+        log!("{}: {error}", job.label);
     }
     result.is_ok()
 }

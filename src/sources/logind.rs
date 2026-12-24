@@ -20,7 +20,7 @@ const SESSION: &str = "org.freedesktop.login1.Session";
 /// each `SleepComing`, `allow_sleep` brings its number once Stasis is ready.
 pub async fn watch(events: UnboundedSender<Event>, mut allow_sleep: UnboundedReceiver<u32>) {
     if let Err(error) = listen(&events, &mut allow_sleep).await {
-        eprintln!(
+        log!(
             "logind: not available, so Stasis can't lock before sleep, and only the lock \
              command shows whether the screen is locked: {error}"
         );
@@ -177,7 +177,7 @@ async fn delay_sleep(bus: &Connection) -> Option<OwnedFd> {
     match reply.and_then(|reply| reply.body().deserialize()) {
         Ok(delay) => Some(delay),
         Err(error) => {
-            eprintln!(
+            log!(
                 "logind: won't wait for Stasis before sleep, so the screen may lock too late: \
                  {error}"
             );
