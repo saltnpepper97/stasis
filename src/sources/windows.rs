@@ -19,37 +19,51 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::{
 
 use super::wayland::Link;
 
-/// Sends the ids of all apps with a window on every change, each once. An empty
-/// list comes last, if the compositor stops.
-pub async fn watch(apps: UnboundedSender<Vec<String>>) {
+/// Sends each app id once per list. An empty list means no windows are
+/// open. `None` means the compositor can't tell us.
+pub async fn watch(apps: UnboundedSender<Option<Vec<String>>>) {
     if let Err(error) = listen(&apps).await {
-        log!("windows: the apps in your config don't keep the computer awake: {error}");
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            log!(
+                "windows: games and the apps in your config don't keep the computer awake: {error}"
+            );
+        });
     }
     // The receiver is only gone when Stasis stops.
-    let _ = apps.send(Vec::new());
+    let _ = apps.send(None);
 }
 
 #[derive(Default)]
 struct State {
     windows: HashMap<ObjectId, Window>,
     stopped: bool,
+    changed: bool,
 }
 
 /// The app that a window belongs to.
 #[derive(Default)]
 struct Window {
     app: Option<String>,
+    open: bool,
     /// What it is about to be, once the compositor has said everything.
     next: Option<String>,
 }
 
 impl Window {
-    fn settle(&mut self) {
-        self.app = self.next.take().or(self.app.take());
+    fn settle(&mut self) -> bool {
+        let first = !self.open;
+        self.open = true;
+        let Some(app) = self.next.take() else {
+            return first;
+        };
+        let changed = self.app.as_ref() != Some(&app);
+        self.app = Some(app);
+        first || changed
     }
 }
 
-async fn listen(apps: &UnboundedSender<Vec<String>>) -> Result<(), Box<dyn Error>> {
+async fn listen(apps: &UnboundedSender<Option<Vec<String>>>) -> Result<(), Box<dyn Error>> {
     let (globals, mut link) = Link::<State>::connect()?;
     let handle = link.queue.handle();
     // The first one says less that doesn't matter here, so it wakes Stasis less.
@@ -62,24 +76,23 @@ async fn listen(apps: &UnboundedSender<Vec<String>>) -> Result<(), Box<dyn Error
     let mut state = State::default();
     // Everything that is open now comes with this, so the first list is complete.
     link.queue.roundtrip(&mut state)?;
-    let mut last = None;
+    state.changed = true;
     loop {
         link.queue.dispatch_pending(&mut state)?;
         if state.stopped {
             return Err("the compositor no longer says which windows are open".into());
         }
-        let mut open: Vec<_> = state
-            .windows
-            .values()
-            .filter_map(|window| window.app.clone())
-            .collect();
-        open.sort();
-        open.dedup();
-        // Most news is about titles. The first list always counts, as an older one
-        // may still be around.
-        if last.as_ref() != Some(&open) {
-            last = Some(open.clone());
-            let _ = apps.send(open);
+        // Even a second window of the same app can be a new game. Titles
+        // and focus changes say nothing about that.
+        if std::mem::take(&mut state.changed) {
+            let mut open: Vec<_> = state
+                .windows
+                .values()
+                .filter_map(|window| window.app.clone())
+                .collect();
+            open.sort();
+            open.dedup();
+            let _ = apps.send(Some(open));
         }
         link.read().await?;
     }
@@ -116,10 +129,10 @@ impl Dispatch<ExtForeignToplevelHandleV1, ()> for State {
                 state.windows.entry(window.id()).or_default().next = Some(app_id);
             }
             ext_window::Event::Done => {
-                state.windows.entry(window.id()).or_default().settle();
+                state.changed |= state.windows.entry(window.id()).or_default().settle();
             }
             ext_window::Event::Closed => {
-                state.windows.remove(&window.id());
+                state.changed |= state.windows.remove(&window.id()).is_some();
                 window.destroy();
             }
             _ => {}
@@ -158,10 +171,10 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for State {
                 state.windows.entry(window.id()).or_default().next = Some(app_id);
             }
             wlr_window::Event::Done => {
-                state.windows.entry(window.id()).or_default().settle();
+                state.changed |= state.windows.entry(window.id()).or_default().settle();
             }
             wlr_window::Event::Closed => {
-                state.windows.remove(&window.id());
+                state.changed |= state.windows.remove(&window.id()).is_some();
                 window.destroy();
             }
             _ => {}
@@ -178,5 +191,25 @@ impl Dispatch<WlRegistry, GlobalListContents> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_window_counts_once_even_before_it_has_an_app_id() {
+        for _ in 0..2 {
+            let mut window = Window::default();
+            assert!(window.settle());
+            assert!(!window.settle());
+            window.next = Some("game".into());
+            assert!(window.settle());
+            window.next = Some("game".into());
+            assert!(!window.settle());
+            assert!(!window.settle());
+            assert_eq!(window.app.as_deref(), Some("game"));
+        }
     }
 }

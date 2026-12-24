@@ -168,6 +168,10 @@ pub struct KeepAwake {
     /// Whether an app that plays something does so.
     #[serde(default = "yes")]
     pub media: bool,
+    #[serde(default = "yes")]
+    pub games: bool,
+    #[serde(default)]
+    pub extra_games: Vec<String>,
 }
 
 /// What older copies mean without a setting.
@@ -181,6 +185,8 @@ impl Default for KeepAwake {
             inhibitors: true,
             apps: Vec::new(),
             media: true,
+            games: true,
+            extra_games: Vec::new(),
         }
     }
 }
@@ -204,6 +210,8 @@ pub struct Ignore {
     pub media: Vec<String>,
     /// Whether that goes for all sound from other devices.
     pub remote_media: bool,
+    #[serde(default)]
+    pub games: Vec<String>,
 }
 
 impl Default for Ignore {
@@ -211,6 +219,7 @@ impl Default for Ignore {
         Self {
             media: Vec::new(),
             remote_media: true,
+            games: Vec::new(),
         }
     }
 }
@@ -296,12 +305,15 @@ struct SleepBlock {
 }
 
 #[derive(Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields, default)]
 struct KeepAwakeBlock {
     inhibitors: Option<bool>,
     #[serde(deserialize_with = "patterns")]
     apps: Option<Vec<String>>,
     media: Option<bool>,
+    games: Option<bool>,
+    #[serde(deserialize_with = "patterns")]
+    extra_games: Option<Vec<String>>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -319,6 +331,8 @@ struct IgnoreBlock {
     #[serde(deserialize_with = "patterns")]
     media: Option<Vec<String>>,
     remote_media: Option<bool>,
+    #[serde(deserialize_with = "patterns")]
+    games: Option<Vec<String>>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -563,12 +577,15 @@ impl Draft {
         old.inhibitors = later_on.inhibitors.or(old.inhibitors);
         old.apps = later_on.apps.or(old.apps.take());
         old.media = later_on.media.or(old.media);
+        old.games = later_on.games.or(old.games);
+        old.extra_games = later_on.extra_games.or(old.extra_games.take());
         let (old, later_on) = (&mut self.no_suspend, later.no_suspend);
         old.apps = later_on.apps.or(old.apps.take());
         old.media = later_on.media.or(old.media.take());
         let (old, later_on) = (&mut self.ignore, later.ignore);
         old.media = later_on.media.or(old.media.take());
         old.remote_media = later_on.remote_media.or(old.remote_media);
+        old.games = later_on.games.or(old.games.take());
         let (old, later_on) = (&mut self.notifications, later.notifications);
         old.resume = later_on.resume.or(old.resume);
         old.icon = later_on.icon.or(old.icon.take());
@@ -594,6 +611,8 @@ impl Draft {
                 inhibitors: self.keep_awake.inhibitors.unwrap_or(true),
                 apps: self.keep_awake.apps.unwrap_or_default(),
                 media: self.keep_awake.media.unwrap_or(true),
+                games: self.keep_awake.games.unwrap_or(true),
+                extra_games: self.keep_awake.extra_games.unwrap_or_default(),
             },
             no_suspend: NoSuspend {
                 apps: self.no_suspend.apps.unwrap_or_default(),
@@ -602,6 +621,7 @@ impl Draft {
             ignore: Ignore {
                 media: self.ignore.media.unwrap_or_default(),
                 remote_media: self.ignore.remote_media.unwrap_or(true),
+                games: self.ignore.games.unwrap_or_default(),
             },
             notifications: Notifications {
                 resume: self.notifications.resume.unwrap_or(usual.resume),

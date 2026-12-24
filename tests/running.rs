@@ -186,8 +186,8 @@ fn command(folder: &Folder, args: &[&str]) -> Command {
         .env("PATH", path)
         .env("XDG_RUNTIME_DIR", folder)
         .env("HOME", folder)
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("XDG_STATE_HOME")
+        .env("XDG_CONFIG_HOME", folder.join(".config"))
+        .env("XDG_STATE_HOME", folder.join(".local/state"))
         .env("WAYLAND_DISPLAY", folder.join("wayland"))
         .env_remove("WAYLAND_SOCKET")
         // The same goes for sound.
@@ -1524,7 +1524,7 @@ fn stasis_hears_what_apps_ask_the_portal() {
 fn an_app_in_the_config_counts_while_it_has_a_window() {
     let config = r#"
 step "dim" { at 1s, run "echo dim >> $LOG" }
-keep-awake { inhibitors false, apps ["mpv"] }
+keep-awake { inhibitors false, games false, apps ["mpv"] }
 no-suspend { apps ["*handbrake*"] }
 profile "quiet" {
   keep-awake { apps [] }
@@ -1730,4 +1730,48 @@ esac"#,
     std::fs::write(path.join("inputs"), playing.replacen("false", "true", 1)).unwrap();
     append(&stasis.folder, "events", "Event 'change' on sink-input #5");
     wait_for("the pause", || blame().starts_with("Nothing"));
+}
+
+#[test]
+fn a_window_can_be_the_only_sign_of_a_game() {
+    let stasis = Stasis::start(
+        "game-id",
+        r#"
+keep-awake { extra-games ["org.?.Game"] }
+suspend { at 1h, run "true" }
+"#,
+    );
+    let blame = || stasis.tell(&["blame"]);
+    stasis.compositor.open("steam_app_0");
+    let game = stasis.compositor.open("steam_app_42");
+    wait_for("Steam", || blame().contains("steam_app_42 (Steam)"));
+    stasis.compositor.close(game);
+    wait_for("the game to end", || blame().starts_with("Nothing"));
+    let extra = stasis.compositor.open("org.X.game");
+    wait_for("an extra game", || blame().contains("org.X.game"));
+    stasis.compositor.close(extra);
+    wait_for("the last window", || blame().starts_with("Nothing"));
+}
+
+#[test]
+fn games_need_a_window_list() {
+    let folder = Folder::new("no-games");
+    folder.write_config(r#"suspend { at 1h, run "true" }"#);
+    let compositor = Compositor::with(&folder.0.join("wayland"), 2, None);
+    let stasis = Stasis::launch_with(folder, compositor);
+    stasis.wait_until_ready();
+    wait_for("the message", || {
+        stasis.folder.messages().contains("windows: games")
+    });
+    stasis.tell(&["reload"]);
+    sleep(ms(500));
+    assert_eq!(
+        stasis
+            .folder
+            .messages()
+            .matches("doesn't say which windows are open")
+            .count(),
+        1
+    );
+    assert!(stasis.tell(&["blame"]).starts_with("Nothing"));
 }

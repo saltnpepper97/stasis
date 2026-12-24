@@ -140,7 +140,14 @@ profile "tv" { inherit false, sleep { before "h" } }
             let path = folder.join("last-config.json");
             write(&some_config(folder), &path).unwrap();
             let now = fs::read_to_string(&path).unwrap();
-            let before = now
+            let without_games = now
+                .replace(r#","games":true,"extra_games":[]"#, "")
+                .replace(r#","games":[]"#, "");
+            assert!(!without_games.contains("games"));
+            fs::write(&path, &without_games).unwrap();
+            let config = read(&path).unwrap().unwrap();
+            assert!(config.settings(&Default::default()).keep_awake.games);
+            let before = without_games
                 .replace(r#","notifications":{"resume":false,"icon":"j"}"#, "")
                 .replace(r#","notifications":{"resume":true,"icon":"stasis"}"#, "");
             // The one in between had no apps or media yet.

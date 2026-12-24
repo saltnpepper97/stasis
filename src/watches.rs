@@ -7,6 +7,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 
 use crate::config::Settings;
+use crate::game;
 use crate::manager::{Blocks, Event, Holder, Source};
 use crate::pattern;
 use crate::sources::media::{self, Sound, Stream};
@@ -15,7 +16,8 @@ use crate::sources::windows;
 #[derive(Default)]
 pub struct Watches {
     /// The apps with a window open.
-    windows: Watch<Vec<String>>,
+    windows: Watch<Option<Vec<String>>>,
+    games_changed: bool,
     media: Watch<Vec<Stream>>,
 }
 
@@ -25,22 +27,44 @@ impl Watches {
     pub fn follow(&mut self, settings: &Settings) {
         let (keep_awake, no_suspend) = (&settings.keep_awake, &settings.no_suspend);
         let apps = !keep_awake.apps.is_empty() || !no_suspend.apps.is_empty();
-        self.windows.follow(apps, windows::watch);
+        self.windows
+            .follow(apps || keep_awake.games, windows::watch);
         let media = keep_awake.media || !no_suspend.media.is_empty();
         self.media.follow(media, media::watch);
     }
 
     /// Waits for news, and says what about.
     pub async fn changed(&mut self) -> Source {
+        if std::mem::take(&mut self.games_changed) {
+            return Source::Game;
+        }
         tokio::select! {
-            () = self.windows.changed() => Source::Window,
+            () = self.windows.changed() => {
+                self.games_changed = true;
+                Source::Window
+            }
+
             () = self.media.changed() => Source::Media,
         }
     }
 
     /// Everything that these sources hold off with some settings.
-    pub fn all(&self, settings: &Settings) -> [Event; 2] {
-        [Source::Window, Source::Media].map(|source| self.held(source, settings))
+    pub fn all(&self, settings: &Settings) -> [Event; 3] {
+        [Source::Window, Source::Media, Source::Game].map(|source| self.held(source, settings))
+    }
+
+    fn playing(&self, settings: &Settings) -> Vec<Holder> {
+        let extra = &settings.keep_awake.extra_games;
+        let windows = self
+            .windows
+            .now
+            .iter()
+            .flatten()
+            .filter_map(|app| game::window(app, extra));
+        windows
+            .filter(|game| !game.matches(&settings.ignore.games))
+            .map(|game| Holder::new(&game.name, game.launcher, Blocks::Everything))
+            .collect()
     }
 
     /// What one source holds off.
@@ -48,9 +72,10 @@ impl Watches {
         let mut holders = Vec::new();
         let found: Vec<_> = match source {
             Source::Window => {
-                let apps = self.windows.now.iter();
+                let apps = self.windows.now.iter().flatten();
                 apps.filter_map(|app| window(app, settings)).collect()
             }
+            Source::Game if settings.keep_awake.games => self.playing(settings),
             Source::Media => {
                 let streams = self.media.now.iter();
                 streams
@@ -119,15 +144,19 @@ impl<T: Default> Default for Watch<T> {
 }
 
 impl<T: Default> Watch<T> {
+    fn stop(&mut self) {
+        if let Some((task, _)) = self.task.take() {
+            task.abort();
+        }
+        self.now = T::default();
+    }
+
     fn follow<F>(&mut self, is_needed: bool, watch: impl FnOnce(UnboundedSender<T>) -> F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
         if !is_needed {
-            if let Some((task, _)) = self.task.take() {
-                task.abort();
-            }
-            self.now = T::default();
+            self.stop();
         } else if self
             .task
             .as_ref()

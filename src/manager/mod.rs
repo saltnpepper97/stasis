@@ -1694,6 +1694,25 @@ mod tests {
     }
 
     #[test]
+    fn a_game_stops_everything_even_when_requests_do_not_count() {
+        let mut desk = spec_desk();
+        desk.manager.rules.inhibitors = false;
+        let games = |holders| Event::Holds {
+            source: Source::Game,
+            holders,
+        };
+        desk.send(games(vec![Holder::new(
+            "Hades II",
+            "Steam",
+            Blocks::Everything,
+        )]));
+        assert_eq!(desk.manager.state(), State::Held);
+        assert_eq!(desk.wait_until(1000).done(), []);
+        desk.send(games(Vec::new()));
+        assert_eq!(desk.wait_until(1240).done(), [(1240, Run(dim()))]);
+    }
+
+    #[test]
     fn an_app_in_the_config_counts_even_if_requests_do_not() {
         let mut desk = spec_desk();
         desk.manager.rules.inhibitors = false;

@@ -9,6 +9,7 @@ pub mod commands;
 pub mod config;
 pub mod daemon;
 mod first;
+mod game;
 pub mod manager;
 mod notify;
 mod pattern;
