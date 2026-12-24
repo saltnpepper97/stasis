@@ -118,6 +118,9 @@ pub struct Info {
     pub paused_until_ms: Option<u64>,
     /// What keeps the computer awake.
     pub holds: Vec<Hold>,
+    /// The mistake that kept Stasis from using your config when it started. It
+    /// uses the last one that worked instead.
+    pub config_error: Option<String>,
     /// The steps that run by themselves, the soonest first.
     pub steps: Vec<StepInfo>,
 }
@@ -144,7 +147,13 @@ pub struct StepInfo {
 
 impl Info {
     /// `now` and `clock` are the same moment, on the two clocks.
-    pub fn new(manager: &Manager, mode: &Mode, now: Instant, clock: SystemTime) -> Self {
+    pub fn new(
+        manager: &Manager,
+        mode: &Mode,
+        config_error: Option<&str>,
+        now: Instant,
+        clock: SystemTime,
+    ) -> Self {
         let since_1970 = clock.duration_since(UNIX_EPOCH).unwrap_or_default();
         let on_clock = |at: Instant| {
             let past = now.saturating_duration_since(at);
@@ -170,6 +179,7 @@ impl Info {
                 })
                 .into_iter()
                 .collect(),
+            config_error: config_error.map(Into::into),
             steps: manager
                 .steps()
                 .iter()
@@ -256,10 +266,10 @@ mod tests {
         manager.handle(Event::Idle { last_input }, now);
         let line = |reply: &Reply| serde_json::to_string(reply).unwrap();
 
-        let counting = Reply::info(Info::new(&manager, &Mode::default(), now, clock));
+        let counting = Reply::info(Info::new(&manager, &Mode::default(), None, now, clock));
         assert_eq!(
             line(&counting),
-            r#"{"ok":true,"v":1,"state":"counting","profile":null,"power":null,"next":{"step":"lock","at_ms":1290000},"paused_until_ms":null,"holds":[],"steps":[{"step":"lock","after_ms":300000}]}"#
+            r#"{"ok":true,"v":1,"state":"counting","profile":null,"power":null,"next":{"step":"lock","at_ms":1290000},"paused_until_ms":null,"holds":[],"config_error":null,"steps":[{"step":"lock","after_ms":300000}]}"#
         );
         assert_eq!(
             serde_json::from_str::<Reply>(&line(&counting)).unwrap(),
@@ -273,8 +283,14 @@ mod tests {
             power: Some(Power::Battery),
         };
         assert_eq!(
-            line(&Reply::info(Info::new(&manager, &tv, now, clock))),
-            r#"{"ok":true,"v":1,"state":"paused","profile":"tv","power":"battery","next":null,"paused_until_ms":1005000,"holds":[{"kind":"pause","blocks":"everything","since_ms":999000}],"steps":[{"step":"lock","after_ms":300000}]}"#
+            line(&Reply::info(Info::new(
+                &manager,
+                &tv,
+                Some("no"),
+                now,
+                clock
+            ))),
+            r#"{"ok":true,"v":1,"state":"paused","profile":"tv","power":"battery","next":null,"paused_until_ms":1005000,"holds":[{"kind":"pause","blocks":"everything","since_ms":999000}],"config_error":"no","steps":[{"step":"lock","after_ms":300000}]}"#
         );
 
         assert_eq!(line(&Reply::done()), r#"{"ok":true}"#);

@@ -9,6 +9,7 @@ use crate::commands::{Job, Runner, Work};
 use crate::config::{self, Config, Mode, NO_PROFILE, Power, Settings, StepConfig};
 use crate::manager::{Action, Event, Manager, SleepRules, State, Status};
 use crate::protocol::{Info, Reply, Request};
+use crate::saved;
 use crate::socket::{self, Asked, OpenError};
 use crate::sources::wayland::IdleWatch;
 use crate::sources::{logind, upower};
@@ -22,7 +23,17 @@ const IDLE_SIGNAL: Duration = Duration::from_secs(5);
 #[tokio::main(flavor = "current_thread")]
 pub async fn start() -> Result<(), Box<dyn Error>> {
     let (_claim, listener) = open_socket()?;
-    let config = load()?;
+    let (config, config_error) = match load() {
+        Ok(config) => {
+            saved::save(&config);
+            (config, None)
+        }
+        Err(error) => {
+            let config = saved::load().ok_or_else(|| error.clone())?;
+            eprintln!("config: using the last one that worked, as this one can't be used\n{error}");
+            (config, Some(error))
+        }
+    };
     // A profile that was forgotten shouldn't outlive a restart.
     let mode = Mode::default();
     let settings = config.settings(&mode);
@@ -36,13 +47,11 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
     let (sender, power) = mpsc::unbounded_channel();
     tokio::spawn(upower::watch(sender));
     let (asked, requests) = mpsc::unbounded_channel();
-    let (states, state) = watch::channel(state_line(&manager, &mode));
-    if let Some(listener) = listener {
-        tokio::spawn(socket::serve(listener, asked, state));
-    }
-    let daemon = Daemon {
+    let (states, state) = watch::channel(String::new());
+    let mut daemon = Daemon {
         shown: manager.status(),
         config,
+        config_error,
         mode,
         manager,
         idle,
@@ -50,6 +59,10 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
         allow_sleep,
         states,
     };
+    daemon.publish();
+    if let Some(listener) = listener {
+        tokio::spawn(socket::serve(listener, asked, state));
+    }
     daemon.run(events, power, requests).await
 }
 
@@ -114,6 +127,8 @@ fn open_socket() -> Result<(Option<File>, Option<UnixListener>), &'static str> {
 /// Everything that changes while Stasis runs.
 struct Daemon {
     config: Config,
+    /// Why this isn't the config that the file has now, if so since the start.
+    config_error: Option<String>,
     /// A profile in here is always one from the config.
     mode: Mode,
     manager: Manager,
@@ -158,8 +173,11 @@ impl Daemon {
                         let _ = reply.send(self.profile(name));
                         continue;
                     }
-                    let (event, answer) =
-                        answer(request, &self.manager, &self.mode, Instant::now());
+                    if request == (Request::Info {}) {
+                        let _ = reply.send(Reply::info(self.info()));
+                        continue;
+                    }
+                    let (event, answer) = answer(request, &self.manager, Instant::now());
                     // An error means that the other program left.
                     let _ = reply.send(answer);
                     let Some(event) = event else { continue };
@@ -188,8 +206,9 @@ impl Daemon {
     /// Tells subscribers the state.
     fn publish(&mut self) {
         self.shown = self.manager.status();
-        self.states
-            .send_replace(state_line(&self.manager, &self.mode));
+        // Plain numbers and text always fit into JSON.
+        let line = serde_json::to_string(&self.info()).unwrap_or_default();
+        self.states.send_replace(line + "\n");
     }
 
     /// Starts to use the config as it is now. With a mistake in it, nothing
@@ -198,6 +217,10 @@ impl Daemon {
         let new = match load() {
             Ok(new) => new,
             Err(error) => {
+                if let Some(old) = &mut self.config_error {
+                    old.clone_from(&error);
+                    self.publish();
+                }
                 let error = format!("not reloaded, so nothing changed\n{error}");
                 eprintln!("config: {error}");
                 return Reply::error(error);
@@ -211,6 +234,8 @@ impl Daemon {
             eprintln!("config: {warning}");
             warnings.push(warning);
         }
+        saved::save(&new);
+        self.config_error = None;
         self.change_settings(Some(new), mode);
         eprintln!("stasis: reloaded. Steps: {}", self.settings().order());
         Reply {
@@ -289,7 +314,9 @@ impl Daemon {
     }
 
     fn info(&self) -> Info {
-        Info::new(&self.manager, &self.mode, Instant::now(), SystemTime::now())
+        let (now, clock) = (Instant::now(), SystemTime::now());
+        let error = self.config_error.as_deref();
+        Info::new(&self.manager, &self.mode, error, now, clock)
     }
 
     fn carry_out(&mut self, actions: Vec<Action>) {
@@ -354,26 +381,9 @@ impl Daemon {
     }
 }
 
-/// The state as subscribers get it.
-fn state_line(manager: &Manager, mode: &Mode) -> String {
-    let info = Info::new(manager, mode, Instant::now(), SystemTime::now());
-    // Plain numbers and text always fit into JSON.
-    let line = serde_json::to_string(&info).unwrap_or_default();
-    line + "\n"
-}
-
 /// What a request changes, if anything, and what to say.
-fn answer(
-    request: Request,
-    manager: &Manager,
-    mode: &Mode,
-    now: Instant,
-) -> (Option<Event>, Reply) {
+fn answer(request: Request, manager: &Manager, now: Instant) -> (Option<Event>, Reply) {
     match request {
-        Request::Info {} => {
-            let info = Info::new(manager, mode, now, SystemTime::now());
-            (None, Reply::info(info))
-        }
         Request::Pause { for_ms: None } => (Some(Event::Paused { until: None }), Reply::done()),
         Request::Pause { for_ms: Some(0) } => (None, Reply::error("for_ms must be more than 0")),
         Request::Pause { for_ms: Some(ms) } => match now.checked_add(Duration::from_millis(ms)) {
@@ -398,9 +408,11 @@ fn answer(
             ),
         },
         // The socket and the main loop take care of these.
-        Request::Subscribe {} | Request::Reload {} | Request::Profile { .. } | Request::Stop {} => {
-            (None, Reply::done())
-        }
+        Request::Info {}
+        | Request::Subscribe {}
+        | Request::Reload {}
+        | Request::Profile { .. }
+        | Request::Stop {} => (None, Reply::done()),
     }
 }
 
@@ -457,7 +469,7 @@ mod tests {
         };
         let mut manager = Manager::new(vec![lock], rules);
         let now = Instant::now();
-        let pause = |for_ms| answer(Request::Pause { for_ms }, &manager, &Mode::default(), now);
+        let pause = |for_ms| answer(Request::Pause { for_ms }, &manager, now);
 
         let until = Some(now + Duration::from_secs(5));
         assert_eq!(
@@ -471,34 +483,21 @@ mod tests {
         let (event, reply) = pause(Some(0));
         assert_eq!((event, reply.ok), (None, false));
         assert_eq!(
-            answer(Request::Resume {}, &manager, &Mode::default(), now),
+            answer(Request::Resume {}, &manager, now),
             (Some(Event::Unpaused), Reply::done())
         );
-        assert!(
-            answer(Request::Info {}, &manager, &Mode::default(), now)
-                .1
-                .info
-                .is_some()
-        );
 
-        let run = |step: &str| {
-            answer(
-                Request::Run { step: step.into() },
-                &manager,
-                &Mode::default(),
-                now,
-            )
-        };
+        let run = |step: &str| answer(Request::Run { step: step.into() }, &manager, now);
         let requested = Event::StepRequested(StepName::Lock);
         assert_eq!(run("lock"), (Some(requested), Reply::done()));
         let (event, reply) = run("dim");
         assert_eq!((event, reply.ok), (None, false));
 
-        let (event, reply) = answer(Request::Toggle {}, &manager, &Mode::default(), now);
+        let (event, reply) = answer(Request::Toggle {}, &manager, now);
         assert_eq!(reply, Reply::paused(true));
         manager.handle(event.unwrap(), now);
         assert_eq!(
-            answer(Request::Toggle {}, &manager, &Mode::default(), now),
+            answer(Request::Toggle {}, &manager, now),
             (Some(Event::Unpaused), Reply::paused(false))
         );
 
@@ -509,7 +508,6 @@ mod tests {
                 step: "lock".into(),
             },
             &manager,
-            &Mode::default(),
             now,
         );
         assert_eq!((event, reply.ok), (None, false));

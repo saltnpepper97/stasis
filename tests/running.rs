@@ -66,20 +66,28 @@ impl Stasis {
 
     fn start_in(folder: Folder, config: &str) -> Self {
         folder.write_config(config);
-        let compositor = Compositor::start(&folder.0.join("wayland"));
-        let messages = std::fs::File::create(folder.0.join("messages")).unwrap();
-        let daemon = command(&folder, &[]).stderr(messages).spawn().unwrap();
+        let (compositor, daemon) = launch(&folder);
         let stasis = Self {
             folder,
             compositor,
             daemon,
         };
-        wait_for("Stasis to answer", || {
-            stasis.ask(&["info"]).status.success()
-        });
-        // It may answer before the compositor has seen its idle timer.
-        wait_for("the idle timer", || stasis.compositor.timers() == 1);
+        stasis.wait_until_ready();
         stasis
+    }
+
+    fn restart(&mut self) {
+        self.tell(&["stop"]);
+        self.daemon.wait().unwrap();
+        std::fs::remove_file(self.folder.0.join("wayland")).unwrap();
+        (self.compositor, self.daemon) = launch(&self.folder);
+        self.wait_until_ready();
+    }
+
+    fn wait_until_ready(&self) {
+        wait_for("Stasis to answer", || self.ask(&["info"]).status.success());
+        // It may answer before the compositor has seen its idle timer.
+        wait_for("the idle timer", || self.compositor.timers() == 1);
     }
 
     fn ask(&self, args: &[&str]) -> Output {
@@ -131,6 +139,13 @@ impl Drop for Stasis {
     }
 }
 
+fn launch(folder: &Folder) -> (Compositor, Child) {
+    let compositor = Compositor::start(&folder.0.join("wayland"));
+    let messages = std::fs::File::create(folder.0.join("messages")).unwrap();
+    let daemon = command(folder, &[]).stderr(messages).spawn().unwrap();
+    (compositor, daemon)
+}
+
 fn command(folder: &Folder, args: &[&str]) -> Command {
     let folder = &folder.0;
     let mut command = Command::new(env!("CARGO_BIN_EXE_stasis"));
@@ -139,6 +154,7 @@ fn command(folder: &Folder, args: &[&str]) -> Command {
         .env("LOG", folder.join("log"))
         .env("XDG_CONFIG_HOME", folder)
         .env("XDG_RUNTIME_DIR", folder)
+        .env("XDG_STATE_HOME", folder.join("state"))
         .env("WAYLAND_DISPLAY", folder.join("wayland"))
         .env_remove("WAYLAND_SOCKET")
         // Never the real one. Nothing is there unless the test starts it.
@@ -464,4 +480,46 @@ fn trouble_with_upower_passes() {
     upower.order(Order::Stop);
     upower.order(Order::Start(true));
     wait_for("the battery after a restart", on_battery);
+}
+
+#[test]
+fn a_mistake_at_the_start_brings_back_the_last_config() {
+    let config = r#"
+step "dim" { at 1h, run "echo dim >> $LOG" }
+profile "tv" { step "dim" { at 2h } }
+on-battery { step "dim" { at 3h } }
+"#;
+    let mut stasis = Stasis::start("last", config);
+    stasis.folder.write_config("lok { at 5m }");
+    stasis.restart();
+
+    let info = stasis.tell(&["info"]);
+    assert!(info.contains("Steps: dim at 1h"), "{info}");
+    assert!(info.contains("stasis.kugi:2"), "{info}");
+    assert!(
+        stasis
+            .folder
+            .messages()
+            .contains("the last one that worked")
+    );
+    stasis.tell(&["run", "dim"]);
+    stasis.wait_for_log(&["dim"]);
+    assert!(stasis.tell(&["profile", "tv"]).contains("dim at 2h"));
+    stasis.folder.write_config("\nlok { at 5m }");
+    assert!(!stasis.ask(&["reload"]).status.success());
+    let info = stasis.tell(&["info"]);
+    assert!(info.contains("stasis.kugi:3"), "{info}");
+
+    // The mistake must not have replaced the copy.
+    stasis.restart();
+    stasis.folder.write_config("suspend { at 4h }");
+    stasis.tell(&["reload"]);
+    let info = stasis.tell(&["info"]);
+    assert!(info.ends_with("Steps: suspend at 4h"), "{info}");
+
+    std::fs::remove_file(stasis.folder.0.join("stasis/stasis.kugi")).unwrap();
+    stasis.restart();
+    let info = stasis.tell(&["info"]);
+    assert!(info.contains("Steps: suspend at 4h"), "{info}");
+    assert!(info.contains("there is no config"), "{info}");
 }

@@ -15,6 +15,13 @@ When a decision changes, add a new entry and mark the old one "Replaced by" with
 
 -->
 
+## 2026-12-24: The saved copy of the config is the finished result, not the files
+
+- **Why:** a config can include other files, and any of them can be the broken one. The result needs none of them
+- **Instead of:** copying `stasis.kugi` and everything it includes
+- **Cost:** a version of Stasis that stores settings differently can't read an older copy, and then acts as if there is none
+- **Decided by:** agent with the owner's yes
+
 ## 2026-12-24: Stasis always starts with the main settings, not the last profile
 
 - **Why:** a forgotten "presenting" profile could keep the screen from locking for weeks

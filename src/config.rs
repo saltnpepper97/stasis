@@ -9,13 +9,14 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use crate::step::StepName;
 use crate::text::show_steps;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     /// What applies without a profile.
     main: Plan,
     /// What applies with each profile, main settings included.
     profiles: Vec<(String, Plan)>,
     /// Problems that didn't stop the config from loading.
+    #[serde(skip)]
     pub warnings: Vec<String>,
 }
 
@@ -57,13 +58,13 @@ pub enum Power {
 }
 
 /// The settings for each power source.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Plan {
     ac: Settings,
     battery: Settings,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     /// In file order.
     pub steps: Vec<StepConfig>,
@@ -80,14 +81,14 @@ impl Settings {
 }
 
 /// What to do around any sleep, whoever started it.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sleep {
     pub lock_first: bool,
     pub before: Option<String>,
     pub after: Option<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepConfig {
     pub name: StepName,
     pub at: Duration,
@@ -416,10 +417,16 @@ pub fn find() -> Result<String, String> {
 
 /// Where the config lives.
 fn path() -> Result<PathBuf, &'static str> {
-    let folder = std::env::var_os("XDG_CONFIG_HOME")
+    Ok(folder("XDG_CONFIG_HOME", ".config")?.join("stasis.kugi"))
+}
+
+/// Stasis's own folder in one of the usual places: the one the variable names,
+/// or else the one in the home folder.
+pub fn folder(variable: &str, in_home: &str) -> Result<PathBuf, &'static str> {
+    let folder = std::env::var_os(variable)
         .filter(|folder| !folder.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|home| home.join(".config")))
+        .or_else(|| std::env::home_dir().map(|home| home.join(in_home)))
         .ok_or("couldn't find your home folder")?;
-    Ok(folder.join("stasis/stasis.kugi"))
+    Ok(folder.join("stasis"))
 }

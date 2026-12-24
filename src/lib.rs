@@ -4,6 +4,7 @@ pub mod config;
 pub mod daemon;
 pub mod manager;
 pub mod protocol;
+mod saved;
 pub mod socket;
 pub mod sources;
 pub mod step;

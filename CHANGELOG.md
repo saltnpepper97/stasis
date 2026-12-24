@@ -29,3 +29,4 @@ Bad:  "Refactored SleepManager::prepare()." -->
 - `enabled false` in a step stops it from running by itself. You can still run it with `stasis run`, and `lock` still locks before sleep and on `loginctl lock-session`.
 - `profile "presenting" { … }` changes only the settings you write in it, or starts from nothing with `inherit false`. `stasis profile presenting` switches to it, `stasis profile none` switches back, and `stasis profile` shows them all. Switching starts a fresh countdown.
 - `on-battery { … }` changes only the settings you write in it while the computer runs on battery. A profile wins over it. Plugging in or unplugging starts a fresh countdown if it changes a setting. This needs UPower.
+- If your config has a mistake when Stasis starts, it uses the last one that worked, and `stasis info` shows what to fix. The copy is in `~/.local/state/stasis`.
