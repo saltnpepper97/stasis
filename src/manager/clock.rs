@@ -71,9 +71,9 @@ impl Clock {
 
     /// Starts a full countdown, as if there was input just now. Returns the
     /// steps to resume.
-    pub fn restart(&mut self, now: Instant) -> Vec<StepName> {
+    pub fn restart(&mut self, locked: bool, now: Instant) -> Vec<StepName> {
         self.not_before = Some(now);
-        self.start_over(false)
+        self.start_over(locked)
     }
 
     /// The screen turned out not to be locked. That doesn't mean the user is
@@ -81,7 +81,7 @@ impl Clock {
     /// can't, so it gives way to a full countdown.
     pub fn lock_failed(&mut self, now: Instant) -> Vec<StepName> {
         if self.on_lock_screen {
-            self.restart(now)
+            self.restart(false, now)
         } else {
             Vec::new()
         }
@@ -321,7 +321,7 @@ mod tests {
         let mut clock = idle_clock(&[("dim", 10)], start);
 
         clock.advance(start + secs(10));
-        assert_eq!(clock.restart(start + secs(15)), [name("dim")]);
+        assert_eq!(clock.restart(false, start + secs(15)), [name("dim")]);
         assert_eq!(clock.next_due(), Some(start + secs(25)));
     }
 
@@ -331,7 +331,7 @@ mod tests {
         let mut clock = idle_clock(&[("dim", 10)], start);
 
         clock.active(false);
-        clock.restart(start + secs(5));
+        clock.restart(false, start + secs(5));
         assert_eq!(clock.next_due(), None);
         clock.idle(start + secs(8));
         assert_eq!(clock.next_due(), Some(start + secs(18)));

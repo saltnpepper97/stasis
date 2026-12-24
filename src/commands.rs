@@ -5,8 +5,9 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::process::Command;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 
 /// How long a command may hold up the next one, counted from its own start.
 /// Long enough for a slow fade to finish before the command that undoes it.
@@ -24,8 +25,15 @@ pub struct Runner {
     limit: Duration,
     /// Ends when every command given so far has had its turn.
     queue: Option<JoinHandle<()>>,
-    /// Says whether the lock command succeeded, once it ends.
-    lock: Option<JoinHandle<bool>>,
+    pub lock: Watched,
+    pub before_sleep: Watched,
+}
+
+/// A command that runs beside the queue, and whose end matters.
+#[derive(Default)]
+pub struct Watched {
+    /// Says whether the command succeeded, once it ends.
+    command: Option<JoinHandle<bool>>,
 }
 
 impl Default for Runner {
@@ -33,7 +41,8 @@ impl Default for Runner {
         Self {
             limit: LIMIT,
             queue: None,
-            lock: None,
+            lock: Watched::default(),
+            before_sleep: Watched::default(),
         }
     }
 }
@@ -47,33 +56,56 @@ impl Runner {
             return;
         }
         let limit = self.limit;
+        self.queue(async move {
+            for job in jobs {
+                let _ = timeout(limit, tokio::spawn(run(job))).await;
+            }
+        });
+    }
+
+    /// Starts the command to run before sleep at once, as there is no time to
+    /// wait for earlier ones. Later ones wait for it as usual.
+    pub fn start_before_sleep(&mut self, job: Job) {
+        let (running, ended) = oneshot::channel::<()>();
+        self.before_sleep.command = Some(tokio::spawn(async move {
+            let _running = running;
+            run(job).await
+        }));
+        let end = Instant::now() + self.limit;
+        self.queue(async move {
+            // Nothing is ever sent: `ended` returns once `running` is dropped.
+            let _ = timeout_at(end, ended).await;
+        });
+    }
+
+    fn queue(&mut self, turn: impl Future<Output = ()> + Send + 'static) {
         let earlier = self.queue.take();
         self.queue = Some(tokio::spawn(async move {
             if let Some(earlier) = earlier {
                 // Only a panic makes this fail, and later commands still matter.
                 let _ = earlier.await;
             }
-            for job in jobs {
-                let _ = timeout(limit, tokio::spawn(run(job))).await;
-            }
+            turn.await;
         }));
     }
+}
 
-    /// Starts the lock command at once. It never waits for other commands, nor
-    /// they for it.
-    pub fn lock(&mut self, job: Job) {
-        self.lock = Some(tokio::spawn(run(job)));
+impl Watched {
+    /// Starts the command at once. It never waits for others, nor they for it.
+    /// An earlier one still running carries on, but its end is no longer told.
+    pub fn start(&mut self, job: Job) {
+        self.command = Some(tokio::spawn(run(job)));
     }
 
-    /// Waits for the lock command to end and says whether it succeeded. Never
+    /// Waits for the command to end and says whether it succeeded. Never
     /// returns without one. Safe to cancel.
-    pub async fn lock_exited(&mut self) -> bool {
-        let Some(command) = &mut self.lock else {
+    pub async fn exited(&mut self) -> bool {
+        let Some(command) = &mut self.command else {
             return pending().await;
         };
-        // Only a panic makes this fail, and then nothing locked the screen.
+        // Only a panic makes this fail, and then it did nothing.
         let succeeded = command.await.unwrap_or(false);
-        self.lock = None;
+        self.command = None;
         succeeded
     }
 }
@@ -101,7 +133,6 @@ async fn run(job: Job) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
     use tokio::time::sleep;
 
     fn jobs(commands: &[&str]) -> Vec<Job> {
@@ -174,15 +205,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_lock_command_waits_for_nothing_and_reports_its_end() {
+    async fn a_watched_command_waits_for_nothing_and_reports_its_end() {
         let mut runner = runner(LIMIT);
         runner.start(jobs(&["sleep 5"]));
         for (command, succeeded) in [("true", true), ("exit 3", false)] {
-            runner.lock(jobs(&[command]).remove(0));
-            let end = timeout(Duration::from_secs(3), runner.lock_exited()).await;
+            runner.lock.start(jobs(&[command]).remove(0));
+            let end = timeout(Duration::from_secs(3), runner.lock.exited()).await;
             assert_eq!(end, Ok(succeeded));
         }
-        let again = timeout(Duration::from_millis(50), runner.lock_exited()).await;
+        let again = timeout(Duration::from_millis(50), runner.lock.exited()).await;
         assert!(again.is_err(), "one end was reported twice");
     }
 
@@ -192,5 +223,26 @@ mod tests {
         runner(LIMIT).start(jobs(&[&format!("readlink /proc/self/fd/0 >> {log}")]));
 
         assert_eq!(lines(&log, 1).await, ["/dev/null"]);
+    }
+
+    #[tokio::test]
+    async fn what_runs_after_sleep_waits_for_what_ran_before_it() {
+        let log = log("sleep");
+        let mut runner = runner(LIMIT);
+        let before = format!("sleep 0.3; echo before >> {log}");
+        runner.start_before_sleep(jobs(&[&before]).remove(0));
+        runner.start(jobs(&[&format!("echo after >> {log}")]));
+
+        assert_eq!(lines(&log, 2).await, ["before", "after"]);
+    }
+
+    #[tokio::test]
+    async fn a_stuck_command_before_sleep_holds_up_later_ones_only_for_a_while() {
+        let log = log("stuck-sleep");
+        let mut runner = runner(Duration::from_millis(200));
+        runner.start_before_sleep(jobs(&["sleep 5"]).remove(0));
+        runner.start(jobs(&[&format!("echo after >> {log}")]));
+
+        assert_eq!(lines(&log, 1).await, ["after"]);
     }
 }
