@@ -94,6 +94,15 @@ pub fn config(locker: Option<&str>) -> Config {
     Config::only_lock(Duration::from_secs(300), locker)
 }
 
+/// What to do after a first config was written without a locker.
+pub fn no_locker_yet(path: &Path) -> String {
+    format!(
+        "Stasis found none of these: {}. Install one, turn on lock in {}, and run: stasis reload",
+        LOCKERS.join(", "),
+        path.display()
+    )
+}
+
 /// What to say if nothing can lock the screen.
 pub fn no_locker() -> String {
     format!(

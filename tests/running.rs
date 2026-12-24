@@ -623,9 +623,26 @@ fn a_mistake_at_the_first_start_still_locks_and_stays_as_it_is() {
 
 #[test]
 fn a_start_without_a_locker_is_not_worth_going_back_to() {
-    let mut stasis = Stasis::launch_in(first_start("no-locker", &[]));
+    let folder = first_start("no-locker", &[]);
+    let bus = Bus::start(&folder.0.join("bus"));
+    let notifications = Notifications::start(&bus);
+    let mut stasis = Stasis::launch_in(folder);
     assert!(stasis.folder.messages().contains("the screen won't lock"));
+    let Notice::Shown { title, text, .. } = notifications.next() else {
+        panic!("nothing showed");
+    };
+    assert_eq!(title, "The screen won't lock, as there is no locker");
+    assert!(
+        text.contains("swaylock") && text.contains("stasis.kugi"),
+        "{text}"
+    );
+    // The config itself is fine.
     assert!(stasis.tell(&["info"]).ends_with("Steps: none"));
+    assert!(
+        stasis
+            .tell(&["info", "--json"])
+            .contains(r#""config_error":null"#)
+    );
     stasis.tell(&["reload"]);
 
     // Installing one and making a typo must not bring back "never lock".
@@ -966,4 +983,26 @@ on-battery { notifications { icon "battery" } }
     }
     stasis.wait_for_log(&["dim"]);
     assert!(started.elapsed() < ms(2500), "the plug put it off");
+}
+
+#[test]
+fn no_mistake_stays_on_screen_after_stasis() {
+    for end in ["TERM", "INT", "compositor"] {
+        let folder = first_start(end, &["swaylock"]);
+        let bus = Bus::start(&folder.0.join("bus"));
+        let notifications = Notifications::start(&bus);
+        folder.write_config("lok { at 5m }");
+        let mut stasis = Stasis::launch_in(folder);
+        assert!(matches!(notifications.next(), Notice::Shown { .. }));
+        if end == "compositor" {
+            stasis.compositor = Compositor::start(&stasis.folder.0.join("other"));
+        } else {
+            let id = stasis.daemon.id().to_string();
+            let sent = Command::new("kill").args(["-s", end, &id]).status();
+            assert!(sent.unwrap().success());
+        }
+        assert_eq!(notifications.next(), Notice::Closed(7), "{end}");
+        let status = stasis.daemon.wait().unwrap();
+        assert_eq!(status.success(), end != "compositor", "{end}");
+    }
 }

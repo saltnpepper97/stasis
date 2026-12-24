@@ -17,6 +17,7 @@ use crate::sources::wayland::IdleWatch;
 use crate::sources::{logind, upower};
 use crate::step::{Step, StepName};
 use tokio::net::UnixListener;
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 
 /// Long enough not to fire between keystrokes.
@@ -57,9 +58,9 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
         allow_sleep,
         states,
     };
-    if let Some(Problem { error, title }) = problem {
-        daemon.show_mistake(title, &error);
-        daemon.config_error = Some(error);
+    if let Some(problem) = problem {
+        daemon.show_mistake(problem.title, &problem.error);
+        daemon.config_error = problem.not_in_use.then_some(problem.error);
     }
     daemon.publish();
     if let Some(listener) = listener {
@@ -68,15 +69,15 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
     daemon.run(events, power, requests).await
 }
 
-/// Why Stasis doesn't use the config in the file.
+/// What the user has to know about the config at the start.
 struct Problem {
-    error: String,
-    /// What it does instead.
     title: &'static str,
+    error: String,
+    /// Whether Stasis uses another config than the one in the file.
+    not_in_use: bool,
 }
 
-/// Finds a config to start with, whatever state the file is in. With anything
-/// but the file, also says why.
+/// Finds a config to start with, whatever state the file is in.
 fn first_load() -> (Config, Option<Problem>) {
     let mut error = match load() {
         Ok(config) => {
@@ -88,7 +89,14 @@ fn first_load() -> (Config, Option<Problem>) {
     if let Some(config) = saved::load() {
         eprintln!("config: using the last one that worked, as this one can't be used\n{error}");
         let title = "Your config can't be used, so Stasis uses the last one that worked";
-        return (config, Some(Problem { error, title }));
+        return (
+            config,
+            Some(Problem {
+                title,
+                error,
+                not_in_use: true,
+            }),
+        );
     }
 
     let locker = first::locker();
@@ -98,10 +106,16 @@ fn first_load() -> (Config, Option<Problem>) {
             match load() {
                 Ok(config) => {
                     saved::save(&config);
-                    if locker.is_none() {
-                        eprintln!("{}", first::no_locker());
-                    }
-                    return (config, None);
+                    let problem = locker.is_none().then(|| {
+                        let error = first::no_locker_yet(&path);
+                        eprintln!("lock: the screen won't lock. {error}");
+                        Problem {
+                            title: "The screen won't lock, as there is no locker",
+                            error,
+                            not_in_use: false,
+                        }
+                    });
+                    return (config, problem);
                 }
                 Err(problem) => error = problem,
             }
@@ -126,7 +140,14 @@ fn first_load() -> (Config, Option<Problem>) {
             "Your config can't be used and there is no locker, so the screen won't lock"
         }
     };
-    (first::config(locker), Some(Problem { error, title }))
+    (
+        first::config(locker),
+        Some(Problem {
+            title,
+            error,
+            not_in_use: true,
+        }),
+    )
 }
 
 fn load() -> Result<Config, String> {
@@ -209,6 +230,24 @@ struct Daemon {
 impl Daemon {
     async fn run(
         mut self,
+        events: mpsc::UnboundedReceiver<Event>,
+        power: mpsc::UnboundedReceiver<Power>,
+        requests: mpsc::UnboundedReceiver<Asked>,
+    ) -> Result<(), Box<dyn Error>> {
+        let result = tokio::select! {
+            result = self.follow(events, power, requests) => result,
+            signal = stop_signal() => {
+                eprintln!("stasis: stopped by {signal}");
+                Ok(())
+            }
+        };
+        self.notifier.stop().await;
+        result
+    }
+
+    /// Does everything until a command stops it or the compositor is gone.
+    async fn follow(
+        &mut self,
         mut events: mpsc::UnboundedReceiver<Event>,
         mut power: mpsc::UnboundedReceiver<Power>,
         mut requests: mpsc::UnboundedReceiver<Asked>,
@@ -228,7 +267,6 @@ impl Daemon {
                 Some((request, reply)) = requests.recv() => {
                     if request == (Request::Stop {}) {
                         eprintln!("stasis: stopped by a command");
-                        self.notifier.stop().await;
                         return Ok(());
                     }
                     if request == (Request::Reload {}) {
@@ -540,6 +578,22 @@ fn work(step: &StepConfig) -> Option<Work> {
         (Some(command), _) => Some(Work::Command(command.clone())),
         (None, StepName::Suspend) => Some(Work::Suspend),
         (None, _) => None,
+    }
+}
+
+/// Waits until the system or Ctrl+C asks Stasis to stop.
+async fn stop_signal() -> &'static str {
+    let (terminate, interrupt) = (SignalKind::terminate(), SignalKind::interrupt());
+    match (signal(terminate), signal(interrupt)) {
+        (Ok(mut terminate), Ok(mut interrupt)) => tokio::select! {
+            _ = terminate.recv() => "the system",
+            _ = interrupt.recv() => "Ctrl+C",
+        },
+        // It still stops, only without closing its notifications.
+        (Err(error), _) | (_, Err(error)) => {
+            eprintln!("stasis: can't notice when the system wants it to stop: {error}");
+            pending().await
+        }
     }
 }
 

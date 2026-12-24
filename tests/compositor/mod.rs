@@ -6,7 +6,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 pub struct Compositor {
@@ -21,7 +21,7 @@ struct Counts {
 }
 
 impl Compositor {
-    /// Serves one program, until it leaves.
+    /// Serves one program, until it leaves or this is dropped.
     pub fn start(socket: &Path) -> Self {
         let listener = UnixListener::bind(socket).unwrap();
         let (inputs, input) = channel();
@@ -81,7 +81,11 @@ impl Client {
     fn serve(&mut self, input: &Receiver<()>, counts: &Counts) -> std::io::Result<()> {
         let mut unread = Vec::new();
         loop {
-            if input.try_recv().is_ok() {
+            let input = input.try_recv();
+            if input == Err(TryRecvError::Disconnected) {
+                return Ok(());
+            }
+            if input.is_ok() {
                 self.last_input = Instant::now();
                 self.tell_timers(false)?;
             }
