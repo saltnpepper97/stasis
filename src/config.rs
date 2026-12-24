@@ -240,13 +240,10 @@ impl Default for Ignore {
 
 /// Commands for startup and changes of power source.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(deny_unknown_fields)]
 pub struct RunOn {
-    #[serde(deserialize_with = "command")]
     pub start: Option<String>,
-    #[serde(deserialize_with = "command")]
     pub ac: Option<String>,
-    #[serde(deserialize_with = "command")]
     pub battery: Option<String>,
 }
 
@@ -307,7 +304,7 @@ struct Layer {
     suspend: Option<Block>,
     step: Vec<(String, Block)>,
     sleep: SleepBlock,
-    run_on: RunOn,
+    run_on: RunOnBlock,
     lid: LidBlock,
     keep_awake: KeepAwakeBlock,
     no_suspend: NoSuspendBlock,
@@ -342,6 +339,17 @@ struct WarnBlock {
     before: Option<Duration>,
     message: Option<String>,
     icon: Option<String>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct RunOnBlock {
+    #[serde(deserialize_with = "command")]
+    start: Option<String>,
+    #[serde(deserialize_with = "command")]
+    ac: Option<String>,
+    #[serde(deserialize_with = "command")]
+    battery: Option<String>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -641,7 +649,7 @@ fn refuse(table: &Table, key: &str, message: &str) -> Result<(), kugi::Error> {
 struct Draft {
     steps: Vec<Written>,
     sleep: SleepBlock,
-    run_on: RunOn,
+    run_on: RunOnBlock,
     lid: LidBlock,
     keep_awake: KeepAwakeBlock,
     no_suspend: NoSuspendBlock,
@@ -738,7 +746,11 @@ impl Draft {
                 games: self.ignore.games.unwrap_or_default(),
             },
             log: self.log.unwrap_or_default(),
-            run_on: self.run_on,
+            run_on: RunOn {
+                start: self.run_on.start,
+                ac: self.run_on.ac,
+                battery: self.run_on.battery,
+            },
             notifications: Notifications {
                 resume: self.notifications.resume.unwrap_or(usual.resume),
                 icon: self.notifications.icon.unwrap_or(usual.icon),
