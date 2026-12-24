@@ -1,0 +1,360 @@
+//! Starts the real program with a pretend compositor and pretend commands.
+//! Nothing here touches the session it runs in.
+
+mod compositor;
+
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use compositor::Compositor;
+
+/// How long to wait for something that should happen right away. Only a slow
+/// computer or a bug takes this long.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+const fn ms(ms: u64) -> Duration {
+    Duration::from_millis(ms)
+}
+
+/// A folder that goes away with the test.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let name = format!("stasis-{}-run-{name}", std::process::id());
+        let folder = Self(std::env::temp_dir().join(name));
+        std::fs::create_dir_all(folder.0.join("stasis")).unwrap();
+        std::fs::write(folder.0.join("log"), "").unwrap();
+        folder
+    }
+
+    fn write_config(&self, config: &str) {
+        let config = format!(":: version 1\n{config}");
+        std::fs::write(self.0.join("stasis/stasis.kugi"), config).unwrap();
+    }
+
+    /// What the daemon had to say.
+    fn messages(&self) -> String {
+        std::fs::read_to_string(self.0.join("messages")).unwrap_or_default()
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A running Stasis, in a folder of its own.
+struct Stasis {
+    folder: Folder,
+    compositor: Compositor,
+    daemon: Child,
+}
+
+impl Stasis {
+    /// Commands in the config can write to `$LOG`.
+    fn start(name: &str, config: &str) -> Self {
+        let folder = Folder::new(name);
+        folder.write_config(config);
+        let compositor = Compositor::start(&folder.0.join("wayland"));
+        let messages = std::fs::File::create(folder.0.join("messages")).unwrap();
+        let daemon = command(&folder, &[]).stderr(messages).spawn().unwrap();
+        let stasis = Self {
+            folder,
+            compositor,
+            daemon,
+        };
+        wait_for("Stasis to answer", || {
+            stasis.ask(&["info"]).status.success()
+        });
+        // It may answer before the compositor has seen its idle timer.
+        wait_for("the idle timer", || stasis.compositor.timers() == 1);
+        stasis
+    }
+
+    fn ask(&self, args: &[&str]) -> Output {
+        command(&self.folder, args).output().unwrap()
+    }
+
+    /// Runs a command that has to work, and returns what it printed.
+    fn tell(&self, args: &[&str]) -> String {
+        let output = self.ask(args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn log(&self) -> Vec<String> {
+        let log = std::fs::read_to_string(self.folder.0.join("log")).unwrap();
+        log.lines().map(Into::into).collect()
+    }
+
+    fn wait_for_log(&self, expected: &[&str]) {
+        wait_for(&format!("{expected:?}"), || self.log() == expected);
+    }
+
+    /// Follows `stasis watch`, one line at a time.
+    fn watch(&self) -> Receiver<String> {
+        let mut watch = command(&self.folder, &["watch"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lines = BufReader::new(watch.stdout.take().unwrap()).lines();
+        let (sender, receiver) = channel();
+        std::thread::spawn(move || {
+            for line in lines.map_while(Result::ok) {
+                let _ = sender.send(line);
+            }
+            // It ends together with Stasis.
+            let _ = watch.wait();
+        });
+        receiver
+    }
+}
+
+impl Drop for Stasis {
+    fn drop(&mut self) {
+        let _ = self.daemon.kill();
+        let _ = self.daemon.wait();
+        if std::thread::panicking() {
+            eprintln!("Stasis said:\n{}", self.folder.messages());
+        }
+    }
+}
+
+fn command(folder: &Folder, args: &[&str]) -> Command {
+    let folder = &folder.0;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_stasis"));
+    command
+        .args(args)
+        .env("LOG", folder.join("log"))
+        .env("XDG_CONFIG_HOME", folder)
+        .env("XDG_RUNTIME_DIR", folder)
+        .env("WAYLAND_DISPLAY", folder.join("wayland"))
+        .env_remove("WAYLAND_SOCKET")
+        // Nothing is there, so the real logind never hears from these tests.
+        .env(
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            format!("unix:path={}/no-bus", folder.display()),
+        )
+        .stderr(Stdio::piped());
+    command
+}
+
+fn wait_for(what: &str, mut happened: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !happened() {
+        assert!(started.elapsed() < PATIENCE, "waited too long for {what}");
+        sleep(ms(10));
+    }
+}
+
+#[test]
+fn steps_run_after_input_ends_and_resume_when_it_is_back() {
+    let stasis = Stasis::start(
+        "steps",
+        r#"
+step "dim" { at 1500ms, run "echo dim >> $LOG", resume "echo undim >> $LOG" }
+screen-off { at 1800ms, run "echo off >> $LOG", resume "echo on >> $LOG" }
+"#,
+    );
+    let input = Instant::now();
+    stasis.compositor.input();
+    stasis.wait_for_log(&["dim"]);
+    let dimmed = input.elapsed();
+    // Counting from the idle signal instead of the input takes 3 seconds.
+    assert!(dimmed >= ms(1500) && dimmed < ms(2700), "{dimmed:?}");
+    stasis.wait_for_log(&["dim", "off"]);
+
+    stasis.compositor.input();
+    stasis.wait_for_log(&["dim", "off", "on", "undim"]);
+    stasis.wait_for_log(&["dim", "off", "on", "undim", "dim", "off"]);
+}
+
+#[test]
+fn running_a_step_never_puts_off_the_lock() {
+    let stasis = Stasis::start(
+        "put-off",
+        r#"
+step "dim" { at 2s, run "true" }
+lock { at 4s, run "echo lock >> $LOG; sleep 1" }
+"#,
+    );
+    // The first idle signal comes after 2 seconds, so there are runs on both
+    // sides of it.
+    let input = Instant::now();
+    stasis.compositor.input();
+    while stasis.log().is_empty() {
+        assert!(input.elapsed() < PATIENCE * 2, "the screen never locked");
+        stasis.tell(&["run", "dim"]);
+        sleep(ms(200));
+    }
+    let locked = input.elapsed();
+    // Counting from the last `run` takes 6 seconds or more.
+    assert!(locked >= ms(4000) && locked < ms(5500), "{locked:?}");
+}
+
+#[test]
+fn a_screen_turned_off_by_hand_comes_back_on_input() {
+    let stasis = Stasis::start(
+        "by-hand",
+        r#"screen-off { at 1h, run "echo off >> $LOG", resume "echo on >> $LOG" }"#,
+    );
+    assert_eq!(stasis.tell(&["run", "screen-off"]), "Running screen-off");
+    stasis.wait_for_log(&["off"]);
+    let asked = Instant::now();
+    wait_for("an idle signal", || stasis.compositor.idle_timers() > 0);
+    // The usual one takes 5 seconds.
+    assert!(asked.elapsed() < ms(4000), "the signal came late");
+    stasis.compositor.input();
+    stasis.wait_for_log(&["off", "on"]);
+    wait_for("the extra timer to go", || stasis.compositor.timers() == 1);
+}
+
+#[test]
+fn a_watcher_hears_every_change_once() {
+    let stasis = Stasis::start("watch", r#"lock { at 1s, run "sleep 0.1; false" }"#);
+    let lines = stasis.watch();
+    let next = || {
+        let line = lines.recv_timeout(PATIENCE).expect("a new state");
+        let start = line.find(r#""state":""#).unwrap() + 9;
+        line[start..].split('"').next().unwrap().to_owned()
+    };
+    // It may be idle already, so start from a pause.
+    stasis.tell(&["pause"]);
+    while next() != "paused" {}
+    // Going idle and coming back changes nothing during a pause.
+    stasis.compositor.input();
+    assert!(lines.recv_timeout(ms(1200)).is_err(), "nothing changed");
+    stasis.compositor.input();
+    assert!(lines.recv_timeout(ms(200)).is_err(), "nothing changed");
+
+    stasis.tell(&["toggle"]);
+    let mut seen = vec![next()];
+    while seen.last().unwrap() != "locked" {
+        seen.push(next());
+    }
+    assert!(
+        seen == ["awake", "counting", "locked"] || seen == ["counting", "locked"],
+        "{seen:?}"
+    );
+    // The lock command failed, so the screen isn't locked after all.
+    assert_eq!(next(), "counting");
+    stasis.tell(&["stop"]);
+    wait_for("the watcher to end", || {
+        lines.try_recv() == Err(std::sync::mpsc::TryRecvError::Disconnected)
+    });
+}
+
+#[test]
+fn stopping_leaves_the_locker_running() {
+    let mut stasis = Stasis::start(
+        "stop",
+        r#"lock { at 1h, run "echo locked >> $LOG; sleep 2; echo unlocked >> $LOG" }"#,
+    );
+    stasis.tell(&["run", "lock"]);
+    stasis.wait_for_log(&["locked"]);
+    assert_eq!(stasis.tell(&["stop"]), "Stopped");
+    let mut exit = None;
+    wait_for("Stasis to stop", || {
+        exit = stasis.daemon.try_wait().unwrap();
+        exit.is_some()
+    });
+    assert!(exit.unwrap().success());
+    assert_eq!(stasis.log(), ["locked"]);
+    stasis.wait_for_log(&["locked", "unlocked"]);
+}
+
+#[test]
+fn a_timed_pause_holds_the_lock_off_and_then_ends() {
+    let stasis = Stasis::start(
+        "pause",
+        r#"lock { at 1500ms, run "echo lock >> $LOG; sleep 1" }"#,
+    );
+    stasis.compositor.input();
+    let paused = Instant::now();
+    stasis.tell(&["pause", "for", "2s"]);
+    stasis.wait_for_log(&["lock"]);
+    assert!(paused.elapsed() >= ms(3500), "locked too early");
+}
+
+#[test]
+fn a_second_stasis_does_not_start() {
+    let stasis = Stasis::start("second", "");
+    let messages = stasis.folder.0.join("second");
+    let mut second = command(&stasis.folder, &[])
+        .stderr(std::fs::File::create(&messages).unwrap())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while second.try_wait().unwrap().is_none() && started.elapsed() < PATIENCE {
+        sleep(ms(10));
+    }
+    let _ = second.kill();
+    assert!(!second.wait().unwrap().success());
+    let error = std::fs::read_to_string(messages).unwrap();
+    assert!(error.contains("already running"), "{error}");
+}
+
+// Ctrl+C in a terminal goes to the whole group, and must not stop a locker.
+#[test]
+fn a_locker_is_in_a_process_group_of_its_own() {
+    let stasis = Stasis::start(
+        "group",
+        r#"lock { at 1h, run "cut -d ' ' -f 1,5 /proc/$$/stat >> $LOG" }"#,
+    );
+    stasis.tell(&["run", "lock"]);
+    wait_for("the locker", || !stasis.log().is_empty());
+    let log = stasis.log();
+    let (process, group) = log[0].split_once(' ').unwrap();
+    assert_eq!(process, group);
+}
+
+#[test]
+fn a_reload_replaces_the_steps_and_a_mistake_changes_nothing() {
+    let stasis = Stasis::start(
+        "reload",
+        r#"step "dim" { at 500ms, run "echo dim >> $LOG", resume "echo undim >> $LOG" }"#,
+    );
+    let lines = stasis.watch();
+    stasis.wait_for_log(&["dim"]);
+    while lines.recv_timeout(ms(300)).is_ok() {}
+
+    stasis.folder.write_config("lok { at 5m }");
+    let refused = stasis.ask(&["reload"]);
+    assert!(!refused.status.success());
+    let error = String::from_utf8(refused.stderr).unwrap();
+    assert!(error.contains("stasis.kugi:2"), "{error}");
+    assert!(lines.recv_timeout(ms(300)).is_err(), "nothing changed");
+    assert!(stasis.tell(&["info"]).contains("dim at"));
+
+    stasis.folder.write_config(
+        r#"
+! lock { at 5m, at 6m }
+step "new" { at 1s, run "echo new >> $LOG", resume "echo back >> $LOG" }
+"#,
+    );
+    let reloaded = Instant::now();
+    let answer = stasis.tell(&["reload"]);
+    assert!(answer.contains("defined twice"), "{answer}");
+    assert!(answer.contains("Steps: new at 1s"), "{answer}");
+    let line = lines.recv_timeout(PATIENCE).unwrap();
+    assert!(line.contains(r#""step":"new""#), "{line}");
+    // Later ones come from the new timer.
+    assert!(line.contains(r#""state":"awake""#), "{line}");
+    assert!(stasis.folder.messages().contains("defined twice"));
+
+    // The old config undoes its own step, and the new timer counts from now.
+    stasis.wait_for_log(&["dim", "undim", "new"]);
+    let ran = reloaded.elapsed();
+    // The usual idle signal takes 5 seconds.
+    assert!(ran >= ms(1000) && ran < ms(4000), "{ran:?}");
+    assert_eq!(stasis.compositor.timers(), 1);
+    stasis.compositor.input();
+    stasis.wait_for_log(&["dim", "undim", "new", "back"]);
+    stasis.wait_for_log(&["dim", "undim", "new", "back", "new"]);
+}
