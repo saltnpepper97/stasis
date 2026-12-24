@@ -125,14 +125,21 @@ async fn run(job: Job) -> bool {
     eprintln!("{}: running", job.label);
     let result = match &job.work {
         Work::Command(command) => shell(command).await,
-        Work::Suspend => logind::suspend()
-            .await
-            .map_err(|error| format!("logind didn't suspend the computer: {error}")),
+        Work::Suspend => suspend().await,
     };
     if let Err(error) = &result {
         eprintln!("{}: {error}", job.label);
     }
     result.is_ok()
+}
+
+async fn suspend() -> Result<(), String> {
+    match timeout(LIMIT, logind::suspend()).await {
+        Ok(result) => {
+            result.map_err(|error| format!("logind didn't suspend the computer: {error}"))
+        }
+        Err(_) => Err("logind didn't answer in time".into()),
+    }
 }
 
 async fn shell(command: &str) -> Result<(), String> {

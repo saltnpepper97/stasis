@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use stasis::commands::{Job, Runner, Work};
-use stasis::config::{self, Config};
+use stasis::config::{self, Config, StepConfig};
 use stasis::manager::{Action, Event, Manager, SleepRules};
 use stasis::sources::logind;
 use stasis::sources::wayland::IdleWatch;
@@ -96,10 +96,10 @@ fn carry_out(
         match action {
             Action::Run(name) => {
                 let Some(step) = step(&name) else { continue };
+                let Some(work) = work(step) else { continue };
                 let job = Job {
                     label: name.to_string(),
-                    // Only `suspend` can go without a command.
-                    work: step.run.clone().map_or(Work::Suspend, Work::Command),
+                    work,
                 };
                 if name == StepName::Lock {
                     runner.lock.start(job);
@@ -149,9 +149,42 @@ fn carry_out(
     runner.start(jobs);
 }
 
+/// What a step does: its own command, or what Stasis can do without one.
+fn work(step: &StepConfig) -> Option<Work> {
+    match (&step.run, &step.name) {
+        (Some(command), _) => Some(Work::Command(command.clone())),
+        (None, StepName::Suspend) => Some(Work::Suspend),
+        (None, _) => None,
+    }
+}
+
 async fn until(due: Option<Instant>) {
     match due {
         Some(due) => tokio::time::sleep_until(due.into()).await,
         None => pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_suspend_does_something_without_a_command() {
+        let step = |name, run: Option<&str>| StepConfig {
+            name,
+            at: Duration::from_secs(1),
+            run: run.map(Into::into),
+            resume: None,
+        };
+        let custom = StepName::Custom("suspend".into());
+        for name in [StepName::Lock, StepName::ScreenOff, custom] {
+            assert_eq!(work(&step(name, None)), None);
+        }
+        assert_eq!(work(&step(StepName::Suspend, None)), Some(Work::Suspend));
+        assert_eq!(
+            work(&step(StepName::Suspend, Some("zzz"))),
+            Some(Work::Command("zzz".into()))
+        );
     }
 }
