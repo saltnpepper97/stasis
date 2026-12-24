@@ -672,11 +672,6 @@ fn answer(request: Request, manager: &Manager, now: Instant) -> (Option<Event>, 
 /// What a step does: its own command, or what Stasis can do without one.
 fn work(step: &StepConfig) -> Option<Work> {
     match (&step.run, &step.name) {
-        // An older saved config could have only the off command.
-        (Some(_), StepName::ScreenOff) if step.resume.is_none() => {
-            log!("screen-off needs both run and resume or neither");
-            None
-        }
         (Some(command), _) => Some(Work::Command(command.clone())),
         (None, StepName::Suspend) => Some(Work::Suspend),
         (None, _) => None,
@@ -724,7 +719,6 @@ mod tests {
         for name in [StepName::Lock, StepName::ScreenOff, custom] {
             assert_eq!(work(&step(name, None)), None);
         }
-        assert_eq!(work(&step(StepName::ScreenOff, Some("true"))), None);
         assert_eq!(work(&step(StepName::Suspend, None)), Some(Work::Suspend));
         assert_eq!(
             work(&step(StepName::Suspend, Some("zzz"))),

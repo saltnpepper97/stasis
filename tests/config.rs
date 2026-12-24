@@ -84,11 +84,6 @@ fn mistakes_name_the_setting_and_the_line() {
             r#"screen-off { at 5m, resume "true" }"#,
             "run",
         ),
-        (
-            "no-resume-screen",
-            r#"screen-off { at 5m, run "true" }"#,
-            "resume",
-        ),
         ("no-run-step", "step \"dim\" { at 5m }", "run"),
         ("quoted-time", "lock { at \"5m\", run \"x\" }", "lock.at"),
         ("zero", "lock { at 0s, run \"x\" }", "more than zero"),
@@ -202,7 +197,7 @@ fn steps_are_shown_in_the_order_they_run() {
         "shown",
         r#"
 suspend { at 1h30m }
-screen-off { at 5m, run "a", resume "b" }
+screen-off { at 5m, run "a" }
 step "dim" { at 90s, run "b" }
 lock { at 5m, run "c" }
 "#,

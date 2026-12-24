@@ -329,12 +329,13 @@ impl Written {
                 .with_hint(format!("add something like {key} {example}"))
         };
         let at = block.at.ok_or_else(|| missing("at", "5m"))?;
-        if name == StepName::ScreenOff {
-            if block.run.is_some() != block.resume.is_some() {
-                let message = "screen-off needs both run and resume or neither";
-                return Err(mistake(message, place));
-            }
-        } else if block.run.is_none() && name != StepName::Suspend {
+        let works_alone = match name {
+            // With only resume, it isn't clear who turns the screen off.
+            StepName::ScreenOff => block.resume.is_none(),
+            StepName::Suspend => true,
+            _ => false,
+        };
+        if block.run.is_none() && !works_alone {
             return Err(missing("run", "\"a command\""));
         }
         let warn = match block.warn {
