@@ -13,10 +13,8 @@ fn main() -> ExitCode {
     let result = match cli::parse(&args) {
         Ok(Command::Start) => daemon::start().map_err(|error| error.to_string()),
         Ok(Command::Watch) => cli::watch(),
-        Ok(command) => cli::ask(&command).map(|text| {
-            // Nobody has to read it to the end, as with `stasis info | head -1`.
-            let _ = writeln!(std::io::stdout(), "{text}");
-        }),
+        Ok(Command::Check { file }) => cli::check(file.as_deref()).map(print),
+        Ok(command) => cli::ask(&command).map(print),
         Err(error) => Err(error),
     };
     match result {
@@ -26,4 +24,9 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn print(text: String) {
+    // Nobody has to read it to the end, as with `stasis info | head -1`.
+    let _ = writeln!(std::io::stdout(), "{text}");
 }

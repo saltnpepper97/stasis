@@ -22,4 +22,5 @@ Bad:  "Refactored SleepManager::prepare()." -->
 - Other programs can ask for the same over a socket, at `$XDG_RUNTIME_DIR/stasis/stasis.sock`.
 - `stasis watch` prints a line of JSON on every change, so bars don't have to ask again and again. On the socket, `subscribe` does the same.
 - `stasis toggle` pauses or ends a pause, `stasis run <step>` runs a step now, and `stasis stop` stops Stasis but leaves a running lock screen alone. `toggle-inhibit` and `trigger` from 1.7 still work.
+- `stasis check` looks for mistakes in your config, or in any other file, and shows the order the steps run in.
 - A second Stasis no longer starts while one is running.

@@ -3,15 +3,28 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use kugi::{Data, Item};
+use kugi::{Data, Item, Style};
 use serde::{Deserialize, Deserializer, de::Error};
 
 use crate::step::StepName;
+use crate::text::show_steps;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Config {
+    /// In file order.
     pub steps: Vec<StepConfig>,
     pub sleep: Sleep,
+    /// Problems that didn't stop the config from loading.
+    pub warnings: Vec<String>,
+}
+
+impl Config {
+    /// The steps in one line, in the order they run.
+    pub fn order(&self) -> String {
+        let mut steps: Vec<_> = self.steps.iter().collect();
+        steps.sort_by_key(|step| step.at);
+        show_steps(steps.iter().map(|step| (step.name.as_str(), step.at)))
+    }
 }
 
 /// What to do around any sleep, whoever started it.
@@ -119,11 +132,32 @@ pub fn load(path: &str) -> Result<Config, kugi::LoadError> {
     Ok(Config {
         steps: steps.into_iter().map(|(_, step)| step).collect(),
         sleep: file.sleep,
+        warnings: loaded
+            .warnings
+            .iter()
+            .map(|warning| {
+                let report = warning.report(&loaded.sources, Style::Plain);
+                report.trim_end().to_owned()
+            })
+            .collect(),
     })
 }
 
+/// The config that Stasis uses, if there is one.
+pub fn find() -> Result<String, String> {
+    let path = path()?;
+    if !path.exists() {
+        return Err(format!(
+            "there is no config at {}. Copy examples/stasis.kugi there to start",
+            path.display()
+        ));
+    }
+    let path = path.into_os_string().into_string();
+    path.map_err(|_| "the config path isn't valid UTF-8".into())
+}
+
 /// Where the config lives.
-pub fn path() -> Result<PathBuf, &'static str> {
+fn path() -> Result<PathBuf, &'static str> {
     let folder = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|folder| !folder.is_empty())
         .map(PathBuf::from)
