@@ -15,6 +15,12 @@ When a decision changes, add a new entry and mark the old one "Replaced by" with
 
 -->
 
+## 2026-12-24: The names of the built-in steps are reserved
+
+- **Why:** `step "lock"` wouldn't count as the real lock, and `stasis run lock` could run the wrong one
+- **But:** only exactly `lock`, `screen-off` and `suspend`. Names such as `lock-a` are the user's choice
+- **Decided by:** owner
+
 ## 2026-12-24: A custom step that already ran is skipped until you are back
 
 - **Why:** `stasis run dim` followed by the countdown would dim twice. `brightnessctl -s` would then save the dimmed brightness as the usual one. The spec says the same: steps that already ran don't run again until you come back

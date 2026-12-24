@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use kugi::{Data, Item, Style};
+use kugi::{Code, Data, Item, Label, Span, Style};
 use serde::{Deserialize, Deserializer, de::Error};
 
 use crate::step::StepName;
@@ -87,6 +87,17 @@ impl<R: Into<Option<String>>> Block<R> {
     }
 }
 
+/// Names that a custom step can't have. Stasis wouldn't treat it as the real
+/// lock, for one.
+const RESERVED: [StepName; 3] = [StepName::Lock, StepName::ScreenOff, StepName::Suspend];
+
+fn reserved(name: &str, place: Span) -> kugi::Error {
+    let message = format!("the name \"{name}\" is reserved for the built-in step");
+    kugi::Error::new(Code::BadValue, message, Label::new(place)).with_hint(format!(
+        "write {name} {{ … }} without step, or change the name"
+    ))
+}
+
 /// Reads a time that has to be more than zero.
 fn some_time<'de, D: Deserializer<'de>>(value: D) -> Result<Duration, D::Error> {
     let time = Duration::deserialize(value)?;
@@ -124,6 +135,12 @@ pub fn load(path: &str) -> Result<Config, kugi::LoadError> {
         if let ("step", Data::Labeled(items)) = (key, &item.data) {
             // Both lists hold the same steps in the same order.
             for ((_, item), (name, block)) in items.iter().zip(file.step.drain(..)) {
+                if RESERVED.iter().any(|step| step.as_str() == name) {
+                    return Err(kugi::LoadError {
+                        error: reserved(&name, item.origin),
+                        sources: loaded.sources.clone(),
+                    });
+                }
                 add(item, block.named(StepName::Custom(name)));
             }
         }

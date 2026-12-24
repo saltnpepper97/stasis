@@ -131,3 +131,23 @@ fn a_problem_in_switched_off_config_is_a_warning() {
         config.warnings
     );
 }
+
+#[test]
+fn names_of_built_in_steps_are_reserved() {
+    for name in ["lock", "screen-off", "suspend"] {
+        let text =
+            format!("step \"dim\" {{ at 4m, run \"x\" }}\nstep \"{name}\" {{ at 5m, run \"x\" }}");
+        let error = load(&format!("reserved-{name}"), &text).unwrap_err();
+        assert!(error.contains(&format!("write {name} {{ … }}")), "{error}");
+        assert!(
+            error.contains(&format!("reserved-{name}.kugi:3")),
+            "{error}"
+        );
+    }
+    // Only exactly these.
+    for name in ["lock-a", "lock-b", "Lock", "my lock", "suspend2"] {
+        let text = format!("step \"{name}\" {{ at 5m, run \"x\" }}");
+        let config = load("free", &text).unwrap();
+        assert_eq!(config.steps[0].name, StepName::Custom(name.into()));
+    }
+}
