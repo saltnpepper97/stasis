@@ -30,6 +30,8 @@ pub enum Request {
     /// After the reply comes the state, and then the new state whenever it
     /// changes, until the other side closes its half of the connection.
     Subscribe {},
+    /// Reads the config again. With a mistake in it, nothing changes.
+    Reload {},
     Stop {},
 }
 
@@ -46,6 +48,9 @@ pub struct Reply {
     /// What `toggle` did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<bool>,
+    /// Problems in the config that `reload` could live with.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     #[serde(flatten)]
     pub info: Option<Info>,
 }
@@ -181,6 +186,7 @@ mod tests {
                 Request::Run { step: "dim".into() },
             ),
             (r#"{"cmd":"subscribe"}"#, Request::Subscribe {}),
+            (r#"{"cmd":"reload"}"#, Request::Reload {}),
             (r#"{"cmd":"stop"}"#, Request::Stop {}),
         ] {
             assert_eq!(serde_json::from_str::<Request>(line).unwrap(), request);

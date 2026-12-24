@@ -25,6 +25,8 @@ const SOON: Duration = Duration::from_secs(1);
 pub struct IdleWatch {
     notifier: ExtIdleNotifierV1,
     seat: WlSeat,
+    /// The timer for all steps.
+    usual: ExtIdleNotificationV1,
     queue: EventQueue<State>,
     state: State,
     fd: AsyncFd<OwnedFd>,
@@ -58,17 +60,24 @@ impl IdleWatch {
         // the `AsyncFd` that owns it is dropped.
         let fd = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE)? };
 
-        let watch = Self {
+        let usual = want(&notifier, &seat, &handle, Wanted { after, once: false });
+        Ok(Self {
             notifier,
             seat,
+            usual,
             fd,
             queue,
             state: State {
                 events: VecDeque::new(),
             },
-        };
-        watch.want(Wanted { after, once: false });
-        Ok(watch)
+        })
+    }
+
+    /// Signals idle after another time from now on. The time without input
+    /// counts from now, too.
+    pub fn change(&mut self, after: Duration) {
+        self.usual.destroy();
+        self.usual = self.want(Wanted { after, once: false });
     }
 
     /// Also signals the next input that comes after a short break, so that a
@@ -80,10 +89,8 @@ impl IdleWatch {
         });
     }
 
-    fn want(&self, wanted: Wanted) {
-        let millis = u32::try_from(wanted.after.as_millis()).unwrap_or(u32::MAX);
-        self.notifier
-            .get_idle_notification(millis, &self.seat, &self.queue.handle(), wanted);
+    fn want(&self, wanted: Wanted) -> ExtIdleNotificationV1 {
+        want(&self.notifier, &self.seat, &self.queue.handle(), wanted)
     }
 
     /// Waits for the next event. Safe to cancel: no event is lost.
@@ -107,6 +114,16 @@ impl IdleWatch {
             }
         }
     }
+}
+
+fn want(
+    notifier: &ExtIdleNotifierV1,
+    seat: &WlSeat,
+    handle: &QueueHandle<State>,
+    wanted: Wanted,
+) -> ExtIdleNotificationV1 {
+    let millis = u32::try_from(wanted.after.as_millis()).unwrap_or(u32::MAX);
+    notifier.get_idle_notification(millis, seat, handle, wanted)
 }
 
 impl Dispatch<ExtIdleNotificationV1, Wanted> for State {
