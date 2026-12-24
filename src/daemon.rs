@@ -48,7 +48,7 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
         manager,
         idle,
         runner: Runner::default(),
-        notifier: Notifier::start(),
+        notifier: Notifier::default(),
         allow_sleep,
         states,
     };
@@ -204,6 +204,7 @@ impl Daemon {
                 Some((request, reply)) = requests.recv() => {
                     if request == (Request::Stop {}) {
                         eprintln!("stasis: stopped by a command");
+                        self.notifier.stop().await;
                         return Ok(());
                     }
                     if request == (Request::Reload {}) {
@@ -397,7 +398,7 @@ impl Daemon {
                         self.notifier.show(name.to_string(), notification);
                     }
                 }
-                Action::EndWarning(name) => self.notifier.close(name.to_string()),
+                Action::EndWarning(name) => self.notifier.close(&name.to_string()),
                 Action::RunBeforeSleep => {
                     if let Some(command) = settings.sleep.before.clone() {
                         self.runner.start_before_sleep(Job {

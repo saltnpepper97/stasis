@@ -9,6 +9,7 @@ use std::process::{Child, Command, Stdio};
 
 use futures_core::Stream;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::watch;
 use zbus::connection::Builder;
 use zbus::message::Type;
 use zbus::{Connection, MessageStream, Variant};
@@ -121,31 +122,46 @@ pub enum Notice {
     Closed(u32),
 }
 
-pub struct Notifications(std::sync::mpsc::Receiver<Notice>);
+pub struct Notifications {
+    notices: std::sync::mpsc::Receiver<Notice>,
+    answers: watch::Sender<bool>,
+}
 
 impl Notifications {
     /// Numbers what it shows from 7.
     pub fn start(bus: &Bus) -> Self {
         let (notices, received) = std::sync::mpsc::channel();
+        let (answers, may_answer) = watch::channel(true);
         bus.serve(NOTIFICATIONS, |bus| async move {
-            serve_notifications(&bus, notices).await
+            serve_notifications(&bus, notices, may_answer).await
         });
-        Self(received)
+        Self {
+            notices: received,
+            answers,
+        }
     }
 
     pub fn next(&self) -> Notice {
         let patience = std::time::Duration::from_secs(5);
-        self.0.recv_timeout(patience).expect("no notification came")
+        self.notices
+            .recv_timeout(patience)
+            .expect("no notification came")
+    }
+
+    /// Whether it answers. Until then, everyone waits.
+    pub fn answers(&self, now: bool) {
+        self.answers.send_replace(now);
     }
 
     pub fn is_quiet(&self) -> bool {
-        self.0.try_recv().is_err()
+        self.notices.try_recv().is_err()
     }
 }
 
 async fn serve_notifications(
     bus: &Connection,
     notices: std::sync::mpsc::Sender<Notice>,
+    mut may_answer: watch::Receiver<bool>,
 ) -> zbus::Result<()> {
     type Request<'a> = (
         &'a str,
@@ -166,13 +182,15 @@ async fn serve_notifications(
         let body = message.body();
         match member.as_deref() {
             Some("Notify") => {
-                let (_, _, icon, message, _, _, _, lasts): Request = body.deserialize()?;
+                let (_, _, icon, message, _, _, hints, lasts): Request = body.deserialize()?;
+                assert!(hints.contains_key("transient"));
                 last += 1;
                 let _ = notices.send(Notice::Shown {
                     icon,
                     message,
                     lasts,
                 });
+                let _ = may_answer.wait_for(|now| *now).await;
                 bus.reply(&header, &last).await?;
             }
             Some("CloseNotification") => {

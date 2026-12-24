@@ -50,13 +50,13 @@ impl Clock {
 
     /// The shortest time without input that a step or its warning waits for.
     pub fn shortest_wait(&self) -> Option<Duration> {
-        self.usual_plan
-            .iter()
-            .chain(&self.lock_screen_plan)
-            .map(|due| {
-                due.after
-                    .saturating_sub(self.steps[due.step].warn.unwrap_or_default())
-            })
+        let warning = |due: &Due| due.after.checked_sub(self.steps[due.step].warn?);
+        let usual = self.usual_plan.iter();
+        // There are no warnings on the lock screen.
+        let plans = usual.clone().chain(&self.lock_screen_plan);
+        plans
+            .map(|due| due.after)
+            .chain(usual.filter_map(warning))
             .min()
     }
 

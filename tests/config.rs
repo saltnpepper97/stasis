@@ -534,11 +534,7 @@ profile "tv" { lock { warn { before 20s, icon "tv" } } }
     for (name, warn, expected) in [
         ("w-before", "message \"soon\"", "lock needs before in warn"),
         ("w-message", "before 10s", "lock needs message in warn"),
-        (
-            "w-long",
-            "before 5m, message \"soon\"",
-            "can't warn 5m before it runs at 5m",
-        ),
+        ("w-long", "before 5m, message \"soon\"", "come too early"),
         ("w-typo", "before 10s, mesage \"soon\"", "mesage"),
     ] {
         let text = format!("lock {{ at 5m, run \"x\", warn {{ {warn} }} }}");
@@ -546,4 +542,24 @@ profile "tv" { lock { warn { before 20s, icon "tv" } } }
         assert!(error.contains(expected), "{error}");
         assert!(error.contains(&format!("{name}.kugi:2")), "{error}");
     }
+}
+
+#[test]
+fn a_mistake_is_blamed_on_the_layer_that_made_it() {
+    let main = "lock { at 5m, run \"x\", warn { before 10s, message \"m\" } }";
+    for (name, text, expected) in [
+        ("late-battery", "on-battery { lock { at 5s } }", "too early"),
+        (
+            "late-profile",
+            "profile \"a\" { lock { at 5s } }",
+            "too early",
+        ),
+    ] {
+        let error = load(name, &format!("{main}\n{text}")).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        assert!(error.contains(&format!("{name}.kugi:3")), "{error}");
+    }
+    let text = "lock { at 5m }\nprofile \"a\" { lock { at 6m } }";
+    let error = load("late-main", text).unwrap_err();
+    assert!(error.contains("late-main.kugi:2"), "{error}");
 }

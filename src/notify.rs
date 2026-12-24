@@ -3,15 +3,18 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
+use tokio::task::JoinSet;
 use tokio::time::timeout;
-use zbus::{Connection, Variant};
+use zbus::{Connection, Message, Variant};
 
 const SERVICE: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 
-/// A service that takes longer is as good as none.
+/// After this, the log says that the service doesn't answer.
 const PATIENCE: Duration = Duration::from_secs(5);
+/// How long the last notifications may take to close when Stasis stops.
+const GOODBYE: Duration = Duration::from_millis(500);
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Notification {
@@ -21,72 +24,78 @@ pub struct Notification {
     pub lasts: Duration,
 }
 
-enum Order {
-    Show(String, Notification),
-    Close(String),
-}
-
-/// Carries out orders one after another in the background, so a notification
-/// is never closed before it shows.
+/// Each notification has a task of its own, so trouble with one never touches
+/// another.
+#[derive(Default)]
 pub struct Notifier {
-    orders: UnboundedSender<Order>,
+    /// Those that show or are about to. Dropping one closes it.
+    open: HashMap<String, oneshot::Sender<()>>,
+    tasks: JoinSet<()>,
 }
 
 impl Notifier {
-    pub fn start() -> Self {
-        let (orders, received) = unbounded_channel();
-        tokio::spawn(carry_out(received));
-        Self { orders }
-    }
-
     /// Shows a notification under a name to close it by.
-    pub fn show(&self, name: String, notification: Notification) {
-        // The receiver is only gone when Stasis stops.
-        let _ = self.orders.send(Order::Show(name, notification));
-    }
-
-    pub fn close(&self, name: String) {
-        let _ = self.orders.send(Order::Close(name));
-    }
-}
-
-async fn carry_out(mut orders: UnboundedReceiver<Order>) {
-    // Some services close the notifications of a program that disconnects.
-    let mut bus = None;
-    let mut shown = HashMap::new();
-    while let Some(order) = orders.recv().await {
-        match order {
-            Order::Show(name, notification) => match within(show(&mut bus, notification)).await {
-                Ok(id) => {
-                    shown.insert(name, id);
-                }
-                Err(error) => {
-                    bus = None;
-                    eprintln!("{name}: couldn't show the warning: {error}");
-                }
-            },
-            Order::Close(name) => {
-                if let (Some(id), Some(bus)) = (shown.remove(&name), &bus) {
-                    // An error means that it is gone already.
-                    let _ = within(close(bus, id)).await;
-                }
+    pub fn show(&mut self, name: String, notification: Notification) {
+        while self.tasks.try_join_next().is_some() {}
+        let (open, closed) = oneshot::channel();
+        self.open.insert(name.clone(), open);
+        self.tasks.spawn(async move {
+            if let Err(error) = look_after(&name, notification, closed).await {
+                eprintln!("{name}: trouble with the notification: {error}");
             }
+        });
+    }
+
+    pub fn close(&mut self, name: &str) {
+        self.open.remove(name);
+    }
+
+    /// Closes all of them, as nobody would do so later.
+    pub async fn stop(mut self) {
+        self.open.clear();
+        let closed = async { while self.tasks.join_next().await.is_some() {} };
+        let _ = timeout(GOODBYE, closed).await;
+    }
+}
+
+/// Shows a notification, and closes it once `closed` returns. However late the
+/// service answers, it doesn't stay open.
+async fn look_after(
+    name: &str,
+    notification: Notification,
+    closed: oneshot::Receiver<()>,
+) -> zbus::Result<()> {
+    // Some services close the notifications of a program that disconnects, so
+    // the connection stays as long as the notification.
+    let bus = Connection::session().await?;
+    let mut shown = Box::pin(show(&bus, notification));
+    let reply = match timeout(PATIENCE, &mut shown).await {
+        Ok(reply) => reply?,
+        Err(_) => {
+            eprintln!("{name}: the notification service doesn't answer");
+            shown.await?
         }
-    }
-}
-
-async fn within<T>(call: impl Future<Output = zbus::Result<T>>) -> Result<T, String> {
-    match timeout(PATIENCE, call).await {
-        Ok(result) => result.map_err(|error| error.to_string()),
-        Err(_) => Err("the notification service didn't answer".into()),
-    }
-}
-
-async fn show(bus: &mut Option<Connection>, notification: Notification) -> zbus::Result<u32> {
-    let bus = match bus {
-        Some(bus) => bus,
-        None => bus.insert(Connection::session().await?),
     };
+    let id: u32 = reply.body().deserialize()?;
+    // Nothing is ever sent: it returns once the other half is dropped.
+    let _ = closed.await;
+    // After a restart, the same number could belong to another notification.
+    let header = reply.header();
+    let service = header.sender().ok_or(zbus::Error::MissingField)?;
+    // An error means that it is gone already.
+    let _ = bus
+        .call_method(
+            Some(service),
+            PATH,
+            Some(SERVICE),
+            "CloseNotification",
+            &(id,),
+        )
+        .await;
+    Ok(())
+}
+
+async fn show(bus: &Connection, notification: Notification) -> zbus::Result<Message> {
     let Notification {
         message,
         icon,
@@ -99,20 +108,6 @@ async fn show(bus: &mut Option<Connection>, notification: Notification) -> zbus:
     let request = (
         "Stasis", replaces, icon, message, body, actions, hints, lasts,
     );
-    let reply = bus
-        .call_method(Some(SERVICE), PATH, Some(SERVICE), "Notify", &request)
-        .await?;
-    reply.body().deserialize()
-}
-
-async fn close(bus: &Connection, id: u32) -> zbus::Result<()> {
-    bus.call_method(
-        Some(SERVICE),
-        PATH,
-        Some(SERVICE),
-        "CloseNotification",
-        &(id,),
-    )
-    .await?;
-    Ok(())
+    bus.call_method(Some(SERVICE), PATH, Some(SERVICE), "Notify", &request)
+        .await
 }

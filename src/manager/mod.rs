@@ -1448,4 +1448,33 @@ mod tests {
         let wait = desk.manager.shortest_wait();
         assert_eq!(wait, Some(Duration::from_secs(2)));
     }
+
+    #[test]
+    fn a_warning_soon_after_the_lock_does_not_wake_stasis_on_every_input() {
+        // Its time on the lock screen is only the gap of 60 seconds.
+        let desk = desk_with_warnings(&[(ScreenOff, 60)]);
+        let wait = desk.manager.shortest_wait();
+        assert_eq!(wait, Some(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn a_step_that_ran_does_not_warn_again() {
+        let mut desk = Desk::new(&[(ScreenOff, 60)]);
+        let mut steps = desk.manager.steps().to_vec();
+        steps[0].warn = Some(Duration::from_secs(10));
+        let rules = SleepRules {
+            lock_first: true,
+            before: false,
+        };
+        desk.manager = Manager::new(steps, rules);
+        desk.idle_from(0);
+        assert_eq!(
+            desk.wait_until(500).done(),
+            [
+                (50, Warn(ScreenOff)),
+                (60, Run(ScreenOff)),
+                (60, EndWarning(ScreenOff)),
+            ]
+        );
+    }
 }

@@ -714,6 +714,53 @@ fn a_step_runs_without_a_notification_service() {
         stasis
             .folder
             .messages()
-            .contains("couldn't show the warning")
+            .contains("trouble with the notification")
     });
+}
+
+#[test]
+fn a_slow_notification_service_holds_up_nothing() {
+    let folder = Folder::new("slow");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let notifications = Notifications::start(&bus);
+    notifications.answers(false);
+    let stasis = Stasis::start_in(
+        folder,
+        r#"step "dim" { at 1500ms, run "echo dim >> $LOG", warn { before 500ms, message "x" } }"#,
+    );
+    assert!(matches!(notifications.next(), Notice::Shown { .. }));
+    let warned = Instant::now();
+    stasis.wait_for_log(&["dim"]);
+    assert!(warned.elapsed() < ms(1500), "the step waited");
+    assert!(stasis.tell(&["info"]).contains("Idle"));
+
+    // It answers only after the step ran, and must not stay open.
+    assert!(notifications.is_quiet());
+    notifications.answers(true);
+    assert_eq!(notifications.next(), Notice::Closed(7));
+}
+
+#[test]
+fn each_warning_closes_by_itself_and_none_outlives_stasis() {
+    let folder = Folder::new("two");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let notifications = Notifications::start(&bus);
+    let stasis = Stasis::start_in(
+        folder,
+        r#"
+step "late" { at 1h, run "true", warn { before 3599s, message "late", icon "own" } }
+step "early" { at 2s, run "true", warn { before 500ms, message "early" } }
+"#,
+    );
+    let shown = |icon: &str, message: &str, lasts| Notice::Shown {
+        icon: icon.into(),
+        message: message.into(),
+        lasts,
+    };
+    assert_eq!(notifications.next(), shown("own", "late", 3_599_000));
+    assert_eq!(notifications.next(), shown("stasis", "early", 500));
+    assert_eq!(notifications.next(), Notice::Closed(8));
+    assert!(notifications.is_quiet());
+    stasis.tell(&["stop"]);
+    assert_eq!(notifications.next(), Notice::Closed(7));
 }

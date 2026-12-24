@@ -7,7 +7,7 @@ use kugi::{Code, Data, Item, Label, Span, Style, Table};
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
 
 use crate::step::StepName;
-use crate::text::{show_steps, show_time};
+use crate::text::show_steps;
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -207,6 +207,8 @@ struct SleepBlock {
 struct Written {
     name: StepName,
     place: Span,
+    /// The last layer that changed it, for mistakes that only show together.
+    changed: Span,
     block: Block,
 }
 
@@ -220,6 +222,7 @@ impl Written {
             enabled,
             warn,
         } = later.block;
+        self.changed = later.place;
         let block = &mut self.block;
         block.at = at.or(block.at);
         block.run = run.or(block.run.take());
@@ -234,7 +237,12 @@ impl Written {
     }
 
     fn finish(self) -> Result<StepConfig, kugi::Error> {
-        let Self { name, place, block } = self;
+        let Self {
+            name,
+            changed: place,
+            block,
+            ..
+        } = self;
         let missing = |setting: &str, example: &str| {
             let key = setting.split(' ').next().unwrap_or_default();
             mistake(format!("{name} needs {setting}"), place)
@@ -252,8 +260,7 @@ impl Written {
             }) => {
                 let before = before.ok_or_else(|| missing("before in warn", "10s"))?;
                 if before >= at {
-                    let (before, at) = (show_time(before), show_time(at));
-                    let message = format!("{name} can't warn {before} before it runs at {at}");
+                    let message = format!("{name} has a warning that would come too early");
                     let hint = "make before in warn shorter than at";
                     return Err(mistake(message, place).with_hint(hint));
                 }
@@ -342,6 +349,10 @@ fn resolve(mut file: Layer, table: &Table) -> Result<(Plan, Profiles), kugi::Err
         battery.change(Draft::read(*layer, table)?);
     }
 
+    // The main settings come first, so a mistake in them isn't blamed on a
+    // profile.
+    let main = plan(ac.clone(), battery.clone())?;
+
     let mut resolved = Vec::new();
     for ((name, layer), (_, item)) in profiles.into_iter().zip(labeled(table, "profile")?) {
         if name.is_empty() {
@@ -366,7 +377,7 @@ fn resolve(mut file: Layer, table: &Table) -> Result<(Plan, Profiles), kugi::Err
         battery.change(profile);
         resolved.push((name, plan(ac, battery)?));
     }
-    Ok((plan(ac, battery)?, resolved))
+    Ok((main, resolved))
 }
 
 fn plan(ac: Draft, battery: Draft) -> Result<Plan, kugi::Error> {
@@ -440,6 +451,7 @@ fn written(mut layer: Layer, table: &Table) -> Result<Vec<Written>, kugi::Error>
         built_in.extend(block.map(|block| Written {
             name,
             place: item.origin,
+            changed: item.origin,
             block,
         }));
     }
@@ -452,6 +464,7 @@ fn written(mut layer: Layer, table: &Table) -> Result<Vec<Written>, kugi::Error>
         named.push(Written {
             name: StepName::Custom(name),
             place: item.origin,
+            changed: item.origin,
             block,
         });
     }
