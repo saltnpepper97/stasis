@@ -446,7 +446,7 @@ fn a_power_change_counts_only_if_it_changes_a_setting() {
         folder,
         r#"
 step "dim" { at 500ms, run "echo dim >> $LOG", resume "echo undim >> $LOG" }
-on-battery { step "dim" { at 600ms, resume "echo low >> $LOG" } }
+on-battery { notifications { icon "battery" }, step "dim" { at 600ms, resume "echo low >> $LOG" } }
 profile "same" {
   inherit false
   step "dim" { at 500ms, run "echo same >> $LOG", resume "echo back >> $LOG" }
@@ -752,6 +752,7 @@ fn each_warning_closes_by_itself_and_none_outlives_stasis() {
         folder,
         r#"
 step "late" { at 1h, run "true", warn { before 3599s, message "late", icon "own" } }
+notifications { icon "all" }
 step "early" { at 2s, run "true", warn { before 500ms, message "early" } }
 "#,
     );
@@ -762,7 +763,7 @@ step "early" { at 2s, run "true", warn { before 500ms, message "early" } }
         lasts,
     };
     assert_eq!(notifications.next(), shown("own", "late", 3_599_000));
-    assert_eq!(notifications.next(), shown("stasis", "early", 500));
+    assert_eq!(notifications.next(), shown("all", "early", 500));
     assert_eq!(notifications.next(), Notice::Closed(8));
     sleep(ms(300));
     assert!(notifications.is_quiet());
@@ -795,10 +796,10 @@ fn a_config_mistake_shows_until_a_reload_works() {
             panic!("closed too early");
         };
         assert_eq!((&*shown, &*icon, lasts), (title, "stasis", 0));
-        assert!(text.contains("att"), "{text}");
+        assert!(text.contains("att") && text.contains("hint: "), "{text}");
         assert!(text.contains(&format!("stasis.kugi:{line}")), "{text}");
         assert!(
-            !text.contains(['<', '>']) && text.lines().count() == 2,
+            !text.contains(['<', '>']) && text.lines().count() == 3,
             "{text}"
         );
     };
@@ -809,9 +810,7 @@ fn a_config_mistake_shows_until_a_reload_works() {
     sleep(ms(300));
     assert!(notifications.is_quiet(), "it didn't stay open");
 
-    stasis
-        .folder
-        .write_config("\nlock { at 5m, run \"x\", att 1 }");
+    stasis.folder.write_config("\nstep \"a\\n<b>&\" { at 5m }");
     assert!(!stasis.ask(&["reload"]).status.success());
     let next = [notifications.next(), notifications.next()];
     assert!(next.contains(&Notice::Closed(7)), "{next:?}");
@@ -823,10 +822,15 @@ fn a_config_mistake_shows_until_a_reload_works() {
     };
     assert_eq!(title, "Not reloaded, so nothing changed");
     assert!(text.contains("stasis.kugi:3"), "{text}");
+    assert!(text.contains("&lt;b&gt;&amp;"), "{text}");
 
+    // Another service knows nothing of it, so it shows there again.
+    drop(notifications);
+    let notifications = Notifications::start(&bus);
+    assert!(matches!(notifications.next(), Notice::Shown { title: again, .. } if again == *title));
     stasis.folder.write_config("suspend { at 5m }");
     stasis.tell(&["reload"]);
-    assert_eq!(notifications.next(), Notice::Closed(8));
+    assert_eq!(notifications.next(), Notice::Closed(7));
 }
 
 #[test]
@@ -853,4 +857,113 @@ fn only_a_pause_that_runs_out_says_so() {
         lasts: 5000,
     };
     assert_eq!(notifications.next(), over);
+    // Not every service does so by itself.
+    sleep(ms(2000));
+    assert!(notifications.is_quiet());
+    assert_eq!(notifications.next(), Notice::Closed(7));
+}
+
+/// Lets the bus start a notification service, which adds a line to a file and
+/// then runs this. Returns the file.
+fn startable_service(folder: &Folder, then: &str) -> PathBuf {
+    let services = folder.0.join("bus-services");
+    std::fs::create_dir(&services).unwrap();
+    let (starts, program) = (folder.0.join("starts"), folder.0.join("service"));
+    let script = format!(
+        "#!/bin/sh\necho start >> {}\nexec {then}\n",
+        starts.display()
+    );
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, Permissions::from_mode(0o755)).unwrap();
+    let service = format!(
+        "[D-BUS Service]\nName=org.freedesktop.Notifications\nExec={}\n",
+        program.display()
+    );
+    std::fs::write(services.join("test.service"), service).unwrap();
+    starts
+}
+
+#[test]
+fn a_mistake_shows_once_in_a_service_that_starts_for_it() {
+    let folder = first_start("starts", &["swaylock"]);
+    let starts = startable_service(&folder, "/bin/sleep 5");
+    let bus = Bus::start(&folder.0.join("bus"));
+    folder.write_config("lok { at 5m }");
+    let _stasis = Stasis::launch_in(folder);
+    wait_for("the service to start", || starts.exists());
+    // It takes the name on behalf of the program that the bus started.
+    let notifications = Notifications::start(&bus);
+    assert!(matches!(notifications.next(), Notice::Shown { .. }));
+    sleep(ms(500));
+    assert!(notifications.is_quiet(), "it showed twice");
+}
+
+#[test]
+fn a_notification_service_that_crashes_is_not_started_again() {
+    let folder = first_start("crash", &["swaylock"]);
+    // It takes its name and is gone before it answers.
+    let crash = "/usr/bin/dbus-send --bus=\"$DBUS_STARTER_ADDRESS\" --print-reply \
+                 --dest=org.freedesktop.DBus /org/freedesktop/DBus \
+                 org.freedesktop.DBus.RequestName string:org.freedesktop.Notifications uint32:0";
+    let starts = startable_service(&folder, crash);
+    let bus = Bus::start(&folder.0.join("bus"));
+    folder.write_config("lok { at 5m }");
+    let stasis = Stasis::launch_in(folder);
+    wait_for("the first try", || {
+        let messages = stasis.folder.messages();
+        messages.contains("can't show a notification yet")
+    });
+    sleep(ms(1000));
+    assert_eq!(std::fs::read_to_string(&starts).unwrap(), "start\n");
+
+    // One that works is still noticed.
+    let notifications = Notifications::start(&bus);
+    assert!(matches!(notifications.next(), Notice::Shown { .. }));
+}
+
+#[test]
+fn a_mistake_that_is_fixed_before_it_shows_never_does() {
+    let folder = Folder::new("fixed");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let mut stasis = Stasis::start_in(folder, "suspend { at 1h }\nnotifications { icon \"own\" }");
+    stasis.folder.write_config("lok { at 5m }");
+    stasis.restart();
+    wait_for("the first try", || {
+        let messages = stasis.folder.messages();
+        messages.contains("can't show a notification yet")
+    });
+    let notifications = Notifications::start(&bus);
+    let Notice::Shown { title, icon, .. } = notifications.next() else {
+        panic!("nothing showed");
+    };
+    let expected = "Your config can't be used, so Stasis uses the last one that worked";
+    assert_eq!((&*title, &*icon), (expected, "own"));
+
+    drop(notifications);
+    stasis.folder.write_config("suspend { at 1h }");
+    stasis.tell(&["reload"]);
+    let notifications = Notifications::start(&bus);
+    sleep(ms(500));
+    assert!(notifications.is_quiet());
+}
+
+#[test]
+fn a_loose_plug_does_not_put_off_a_step_for_an_icon() {
+    let folder = Folder::new("plug");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let upower = UPower::start(&bus);
+    let stasis = Stasis::start_in(
+        folder,
+        r#"
+step "dim" { at 1500ms, run "echo dim >> $LOG" }
+on-battery { notifications { icon "battery" } }
+"#,
+    );
+    let started = Instant::now();
+    for on_battery in [true, false, true, false, true] {
+        upower.order(Order::Battery(on_battery));
+        sleep(ms(300));
+    }
+    stasis.wait_for_log(&["dim"]);
+    assert!(started.elapsed() < ms(2500), "the plug put it off");
 }

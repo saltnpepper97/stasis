@@ -116,6 +116,8 @@ pub struct Settings {
     /// In file order.
     pub steps: Vec<StepConfig>,
     pub sleep: Sleep,
+    /// Copies from before this setting don't have it.
+    #[serde(default)]
     pub notifications: Notifications,
 }
 

@@ -20,10 +20,12 @@ const NOTIFICATIONS: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/UPower";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
-/// Nothing on this bus can start or reach a real service.
+/// Nothing on this bus can start or reach a real service. A test can put pretend
+/// ones in the folder.
 const CONFIG: &str = r#"<busconfig>
   <type>session</type>
   <listen>unix:path=ADDRESS</listen>
+  <servicedir>ADDRESS-services</servicedir>
   <auth>EXTERNAL</auth>
   <policy context="default">
     <allow send_destination="*"/>
@@ -144,7 +146,7 @@ pub struct Notifications {
 }
 
 impl Notifications {
-    /// Numbers what it shows from 7.
+    /// Numbers what it shows from 7. Stops once it is dropped.
     pub fn start(bus: &Bus) -> Self {
         let (notices, received) = std::sync::mpsc::channel();
         let (answers, may_answer) = watch::channel(true);
@@ -191,8 +193,12 @@ async fn serve_notifications(
         i32,
     );
     let mut last = 6_u32;
-    while let Some(message) = poll_fn(|cx| Pin::new(&mut messages).poll_next(cx)).await {
-        let message = message?;
+    loop {
+        let message = tokio::select! {
+            Some(message) = poll_fn(|cx| Pin::new(&mut messages).poll_next(cx)) => message?,
+            Err(_) = may_answer.changed() => return Ok(()),
+            else => return Ok(()),
+        };
         let header = message.header();
         let member = header.member().map(|member| member.to_string());
         let body = message.body();
@@ -218,7 +224,6 @@ async fn serve_notifications(
             _ => {}
         }
     }
-    Ok(())
 }
 
 async fn serve_power(

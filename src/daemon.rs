@@ -57,8 +57,8 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
         allow_sleep,
         states,
     };
-    if let Some(Problem { error, instead }) = problem {
-        daemon.show_mistake(&format!("Your config can't be used, so {instead}"), &error);
+    if let Some(Problem { error, title }) = problem {
+        daemon.show_mistake(title, &error);
         daemon.config_error = Some(error);
     }
     daemon.publish();
@@ -68,10 +68,11 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
     daemon.run(events, power, requests).await
 }
 
-/// Why Stasis doesn't use the config in the file, and what it does instead.
+/// Why Stasis doesn't use the config in the file.
 struct Problem {
     error: String,
-    instead: &'static str,
+    /// What it does instead.
+    title: &'static str,
 }
 
 /// Finds a config to start with, whatever state the file is in. With anything
@@ -86,8 +87,8 @@ fn first_load() -> (Config, Option<Problem>) {
     };
     if let Some(config) = saved::load() {
         eprintln!("config: using the last one that worked, as this one can't be used\n{error}");
-        let instead = "Stasis uses the last one that worked";
-        return (config, Some(Problem { error, instead }));
+        let title = "Your config can't be used, so Stasis uses the last one that worked";
+        return (config, Some(Problem { error, title }));
     }
 
     let locker = first::locker();
@@ -109,23 +110,23 @@ fn first_load() -> (Config, Option<Problem>) {
         Ok(None) => {}
         Err(problem) => error = format!("{error}\nStasis couldn't write a first one: {problem}"),
     }
-    let instead = match locker {
+    let title = match locker {
         Some(locker) => {
             eprintln!(
                 "config: only locking the screen, with {locker}, as your config can't be used\n\
                  {error}"
             );
-            "Stasis only locks the screen"
+            "Your config can't be used, so Stasis only locks the screen"
         }
         None => {
             eprintln!(
                 "config: yours can't be used\n{error}\n{}",
                 first::no_locker()
             );
-            "the screen won't lock"
+            "Your config can't be used and there is no locker, so the screen won't lock"
         }
     };
-    (first::config(locker), Some(Problem { error, instead }))
+    (first::config(locker), Some(Problem { error, title }))
 }
 
 fn load() -> Result<Config, String> {
@@ -345,8 +346,10 @@ impl Daemon {
             power: Some(power),
             ..self.mode.clone()
         };
-        // Without anything to change, a loose plug shouldn't restart the clock.
-        if self.config.settings(&mode) == self.settings() {
+        // Without a change to what runs, a loose plug shouldn't restart the
+        // clock.
+        let (new, old) = (self.config.settings(&mode), self.settings());
+        if new.steps == old.steps && new.sleep == old.sleep {
             self.mode = mode;
             self.publish();
             return;
@@ -389,12 +392,18 @@ impl Daemon {
     /// Shows a config mistake until you close it or a reload works. Nobody reads
     /// the log of a program that starts by itself.
     fn show_mistake(&mut self, title: &str, error: &str) {
-        // The message and the place. The lines after those only line up in a
-        // terminal.
-        let lines = error.lines().take(2);
-        let lines: Vec<_> = lines
-            .map(|line| line.trim_start_matches([' ', '-', '>']))
-            .collect();
+        // The rest only lines up in a terminal.
+        let mut lines = Vec::new();
+        let mut has_place = false;
+        for line in error.lines().map(str::trim) {
+            if let Some(hint) = line.strip_prefix("= ") {
+                lines.push(hint);
+            } else if !has_place {
+                let place = line.strip_prefix("--> ");
+                has_place = place.is_some();
+                lines.push(place.unwrap_or(line));
+            }
+        }
         let notification = Notification {
             title: title.into(),
             body: lines.join("\n"),
