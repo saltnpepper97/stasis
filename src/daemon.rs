@@ -13,7 +13,7 @@ use crate::notify::{Lasts, Notification, Notifier};
 use crate::protocol::{Info, Reply, Request};
 use crate::saved;
 use crate::socket::{self, Asked, OpenError};
-use crate::sources::wayland::{IdleWatch, When};
+use crate::sources::idle::{IdleWatch, When};
 use crate::sources::{apps, inhibitors, logind, upower};
 use crate::step::{Step, StepName};
 use tokio::net::UnixListener;

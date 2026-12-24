@@ -2,7 +2,8 @@
 
 pub mod apps;
 pub mod bus;
+pub mod idle;
 pub mod inhibitors;
 pub mod logind;
 pub mod upower;
-pub mod wayland;
+mod wayland;
