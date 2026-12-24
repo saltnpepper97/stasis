@@ -49,8 +49,6 @@ pub struct IdleWatch {
     /// The same but only for input, to notice when an app makes the difference.
     /// Needs version 2 of the protocol.
     input: Option<ExtIdleNotificationV1>,
-    /// Whether apps can keep the computer awake.
-    inhibitors: bool,
     link: Link<State>,
     state: State,
 }
@@ -126,7 +124,6 @@ impl IdleWatch {
             seat,
             usual,
             input,
-            inhibitors: when.inhibitors,
             link,
             state,
         })
@@ -148,7 +145,6 @@ impl IdleWatch {
         });
         self.state.usual_idle = false;
         self.state.input_idle = false;
-        self.inhibitors = when.inhibitors;
         let handle = self.link.queue.handle();
         (self.usual, self.input) = timers(&self.notifier, &self.seat, &handle, when);
     }
@@ -160,11 +156,11 @@ impl IdleWatch {
             after: SOON,
             signal: Signal::Once,
         };
-        // An app that doesn't count must not look like input either.
-        let ask = if self.inhibitors || !can_ignore(&self.notifier) {
-            want
-        } else {
+        // Apps make no difference to whether the user is back.
+        let ask = if can_ignore(&self.notifier) {
             want_input
+        } else {
+            want
         };
         ask(
             &self.notifier,
@@ -260,6 +256,8 @@ impl Dispatch<ExtIdleNotificationV1, Wanted> for State {
         let idle = matches!(event, Event::Idled);
         match wanted.signal {
             Signal::Usual => state.usual_idle = idle,
+            // Only the return matters. The usual timer says when to count.
+            Signal::Once if idle => return,
             Signal::Once => {}
             Signal::Input => {
                 state.input_idle = idle;

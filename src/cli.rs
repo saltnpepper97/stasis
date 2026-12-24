@@ -71,10 +71,19 @@ pub fn parse(args: &[&str]) -> Result<Command, String> {
         ["resume"] => Ok(Command::Resume),
         // The second names are from 1.7, for keys that are already set up.
         ["toggle" | "toggle-inhibit"] => Ok(Command::Toggle),
-        ["run" | "trigger", step] => Ok(Command::Run {
+        ["run", step] => Ok(Command::Run {
             step: (*step).into(),
         }),
-        ["log"] => Ok(Command::Log),
+        // Shortcuts made for 1.7 use its names.
+        ["trigger", step] => Ok(Command::Run {
+            step: match *step {
+                "dpms" => "screen-off",
+                "lock_screen" => "lock",
+                step => step,
+            }
+            .into(),
+        }),
+        ["log"] | ["dump", ..] => Ok(Command::Log),
         ["watch"] => Ok(Command::Watch { waybar: false }),
         ["watch", "--waybar"] => Ok(Command::Watch { waybar: true }),
         ["profile"] => Ok(Command::Profile { name: None }),
@@ -504,7 +513,21 @@ mod tests {
                     step: "lock".into(),
                 },
             ),
+            (
+                &["trigger", "dpms"],
+                Command::Run {
+                    step: "screen-off".into(),
+                },
+            ),
+            (
+                &["trigger", "lock_screen"],
+                Command::Run {
+                    step: "lock".into(),
+                },
+            ),
             (&["log"], Command::Log),
+            (&["dump"], Command::Log),
+            (&["dump", "20"], Command::Log),
             (&["watch"], Command::Watch { waybar: false }),
             (&["watch", "--waybar"], Command::Watch { waybar: true }),
             (&["profile"], Command::Profile { name: None }),

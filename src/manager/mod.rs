@@ -396,6 +396,7 @@ impl Manager {
             if !self.lock.is_locked()
                 && let Some(lock) = self.clock.lock_now(now)
             {
+                preparing.lock_ran = true;
                 actions.push(self.run(lock, now));
             }
         }
@@ -426,7 +427,14 @@ impl Manager {
                 }
                 resume(self.clock.restart(false, now))
             }
-            Some(Change::Failed) => resume(self.clock.lock_failed(now)),
+            Some(Change::Failed) => {
+                if let Sleep::Preparing(preparing) = &mut self.sleep
+                    && !preparing.lock_ran
+                {
+                    preparing.lock_done = !self.rules.lock_first;
+                }
+                resume(self.clock.lock_failed(now))
+            }
             None => Vec::new(),
         }
     }
@@ -1103,6 +1111,23 @@ mod tests {
         assert_eq!(wait(&[(Lock, 300), (ScreenOff, 302)]), Some(2));
         assert_eq!(wait(&[(Lock, 300), (ScreenOff, 300)]), Some(300));
         assert_eq!(wait(&[(Lock, 3), (ScreenOff, 300)]), Some(3));
+    }
+
+    #[test]
+    fn a_lock_that_never_came_gets_another_try_before_sleep() {
+        let mut desk = spec_desk();
+        // The command only asked for a lock, 4 seconds before the sleep.
+        desk.wait_until(301).lock_exits(true);
+        desk.wait_until(305).send(SLEEP);
+        desk.done();
+        assert_eq!(
+            desk.wait_until(320).done(),
+            [
+                (306, ExplainUnconfirmedLock),
+                (306, Run(Lock)),
+                (307, ALLOW)
+            ]
+        );
     }
 
     #[test]

@@ -270,13 +270,17 @@ keep-awake { games false }
     assert_eq!(stasis.tell(&["run", "screen-off"]), "Running screen-off");
     stasis.wait_for_log(&["off"]);
     let asked = Instant::now();
-    wait_for("an idle signal", || stasis.compositor.idle_timers() > 0);
+    wait_for("an idle signal", || {
+        stasis.compositor.idle_input_timers() > 0
+    });
     // The usual one takes 5 seconds.
     assert!(asked.elapsed() < ms(4000), "the signal came late");
     stasis.compositor.input();
     stasis.wait_for_log(&["off", "on"]);
     assert_eq!(stasis.compositor.connections(), 1);
-    wait_for("the extra timer to go", || stasis.compositor.timers() == 1);
+    wait_for("the extra timer to go", || {
+        stasis.compositor.input_timers() == 1
+    });
 }
 
 fn with_screens(folder: Folder, config: &str) -> Stasis {
@@ -2631,4 +2635,60 @@ suspend { at 1h, run "true" }
         stasis.tell(&["blame"]).contains("Two (Steam)")
     });
     assert!(started.elapsed() < ms(3000));
+}
+
+#[test]
+fn coming_back_calls_off_a_suspend_that_still_waits() {
+    let stasis = Stasis::start(
+        "called-off",
+        r#"
+step "dim" { at 500ms, run "echo dim >> $LOG; sleep 1", resume "echo back >> $LOG" }
+suspend { at 700ms, run "echo suspend >> $LOG" }
+keep-awake { games false }
+"#,
+    );
+    stasis.wait_for_log(&["dim"]);
+    // Late enough for the suspend to be next in line.
+    sleep(ms(500));
+    stasis.compositor.input();
+    wait_for("the end of the dimming", || {
+        stasis.log().contains(&"back".to_owned())
+    });
+    assert_eq!(stasis.log()[..2], ["dim", "back"]);
+}
+
+#[test]
+fn a_screen_turned_off_by_hand_comes_back_during_a_film() {
+    let stasis = Stasis::start(
+        "film-by-hand",
+        r#"
+screen-off { at 1h, run "echo off >> $LOG", resume "echo on >> $LOG" }
+step "never" { at 2s, run "echo never >> $LOG" }
+keep-awake { games false }
+"#,
+    );
+    stasis.compositor.inhibit(true);
+    stasis.tell(&["run", "screen-off"]);
+    stasis.wait_for_log(&["off"]);
+    sleep(ms(1500));
+    stasis.compositor.input();
+    stasis.wait_for_log(&["off", "on"]);
+    sleep(ms(2500));
+    assert_eq!(stasis.log(), ["off", "on"]);
+}
+
+#[test]
+fn a_compositor_that_hangs_does_not_hang_stasis() {
+    let stasis = Stasis::start(
+        "hangs",
+        r#"
+step "test" { at 1h, run "echo test >> $LOG" }
+keep-awake { games false }
+profile "apps" { keep-awake { apps ["mpv"] } }
+"#,
+    );
+    stasis.compositor.stop_answering_sync();
+    stasis.tell(&["profile", "apps"]);
+    stasis.tell(&["run", "test"]);
+    stasis.wait_for_log(&["test"]);
 }

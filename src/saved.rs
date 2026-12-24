@@ -155,6 +155,9 @@ profile "tv" { inherit false, sleep { before "h" } }
             fs::write(&path, &without_games).unwrap();
             let config = read(&path).unwrap().unwrap();
             assert!(config.settings(&Default::default()).keep_awake.games);
+            // Empty commands weren't mistakes yet.
+            fs::write(&path, now.replace(r#""start":"true""#, r#""start":"""#)).unwrap();
+            assert!(read(&path).unwrap().is_some());
             let before = without_games
                 .replace(r#","log":"debug""#, "")
                 .replace(r#","log":"info""#, "")

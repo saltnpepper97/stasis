@@ -6,7 +6,10 @@ use std::error::Error;
 use tokio::sync::mpsc::UnboundedSender;
 use wayland_client::backend::ObjectId;
 use wayland_client::globals::GlobalListContents;
-use wayland_client::protocol::wl_registry::WlRegistry;
+use wayland_client::protocol::{
+    wl_callback::{self, WlCallback},
+    wl_registry::WlRegistry,
+};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, event_created_child};
 use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
     ext_foreign_toplevel_handle_v1::{self as ext_window, ExtForeignToplevelHandleV1},
@@ -39,6 +42,8 @@ pub async fn watch(apps: UnboundedSender<Option<Vec<String>>>) {
 struct State {
     windows: HashMap<ObjectId, Window>,
     stopped: bool,
+    /// Whether all windows open at the start are known.
+    complete: bool,
     changed: bool,
 }
 
@@ -65,7 +70,7 @@ impl Window {
 }
 
 async fn listen(apps: &UnboundedSender<Option<Vec<String>>>) -> Result<(), Box<dyn Error>> {
-    let (globals, mut link) = Link::<State>::connect()?;
+    let (globals, mut link) = Link::<State>::connect_soon()?;
     let handle = link.queue.handle();
     // The first one says less that doesn't matter here, so it wakes Stasis less.
     let ext = globals.bind::<ExtForeignToplevelListV1, _, _>(&handle, 1..=1, ());
@@ -75,9 +80,9 @@ async fn listen(apps: &UnboundedSender<Option<Vec<String>>>) -> Result<(), Box<d
             .map_err(|_| "this compositor doesn't say which windows are open")?;
     }
     let mut state = State::default();
-    // Everything that is open now comes with this, so the first list is complete.
-    link.queue.roundtrip(&mut state)?;
-    state.changed = true;
+    // Everything that is open now comes before the answer, so the first list is
+    // complete.
+    link.display.sync(&handle, ());
     loop {
         link.queue.dispatch_pending(&mut state)?;
         if state.stopped {
@@ -85,7 +90,7 @@ async fn listen(apps: &UnboundedSender<Option<Vec<String>>>) -> Result<(), Box<d
         }
         // Even a second window of the same app can be a new game. Titles
         // and focus changes say nothing about that.
-        if std::mem::take(&mut state.changed) {
+        if state.complete && std::mem::take(&mut state.changed) {
             let mut open: Vec<_> = state
                 .windows
                 .values()
@@ -96,6 +101,20 @@ async fn listen(apps: &UnboundedSender<Option<Vec<String>>>) -> Result<(), Box<d
             let _ = apps.send(Some(open));
         }
         link.read().await?;
+    }
+}
+
+impl Dispatch<WlCallback, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &WlCallback,
+        _: wl_callback::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.complete = true;
+        state.changed = true;
     }
 }
 

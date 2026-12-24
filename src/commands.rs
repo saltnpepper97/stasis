@@ -2,6 +2,8 @@
 
 use std::future::pending;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
 
 use tokio::process::Command;
@@ -20,6 +22,8 @@ pub struct Job {
     /// What to call it in the log.
     pub label: String,
     pub work: Work,
+    /// Whether it's pointless once the user is back.
+    pub only_away: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +39,8 @@ pub struct Runner {
     limit: Duration,
     /// Ends when every command given so far has had its turn.
     queue: Option<JoinHandle<()>>,
+    /// How often the user came back.
+    returns: Arc<AtomicU32>,
     pub lock: Watched,
     pub before_sleep: Watched,
 }
@@ -51,6 +57,7 @@ impl Default for Runner {
         Self {
             limit: LIMIT,
             queue: None,
+            returns: Arc::default(),
             lock: Watched::default(),
             before_sleep: Watched::default(),
         }
@@ -66,11 +73,23 @@ impl Runner {
             return;
         }
         let limit = self.limit;
+        let returns = self.returns.clone();
+        let before = returns.load(Relaxed);
         self.queue(async move {
             for job in jobs {
+                if job.only_away && returns.load(Relaxed) != before {
+                    log!(Debug, "{}: called off, as you're back", job.label);
+                    continue;
+                }
                 let _ = timeout(limit, tokio::spawn(run(job))).await;
             }
         });
+    }
+
+    /// Calls off what only makes sense while the user is away, unless it already
+    /// started.
+    pub fn user_is_back(&mut self) {
+        self.returns.fetch_add(1, Relaxed);
     }
 
     /// Starts the command to run before sleep at once, as there is no time to
@@ -168,6 +187,7 @@ mod tests {
         let job = |command: &&str| Job {
             label: "test".into(),
             work: Work::Command(command.to_string()),
+            only_away: false,
         };
         commands.iter().map(job).collect()
     }
