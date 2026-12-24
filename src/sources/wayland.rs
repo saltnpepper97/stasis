@@ -77,6 +77,8 @@ impl IdleWatch {
     /// counts from now, too.
     pub fn change(&mut self, after: Duration) {
         self.usual.destroy();
+        // An idle signal from the old timer would never be followed by input.
+        self.state.events.clear();
         self.usual = self.want(Wanted { after, once: false });
     }
 

@@ -1147,14 +1147,15 @@ mod tests {
 
     impl Desk {
         fn reload(&mut self, steps: &[(StepName, u64)]) {
+            self.reload_with(steps, true, false);
+        }
+
+        fn reload_with(&mut self, steps: &[(StepName, u64)], lock_first: bool, before: bool) {
             let steps = steps.iter().map(|(name, at)| Step {
                 name: name.clone(),
                 at: Duration::from_secs(*at),
             });
-            let rules = SleepRules {
-                lock_first: true,
-                before: false,
-            };
+            let rules = SleepRules { lock_first, before };
             let actions = self
                 .manager
                 .reconfigure(steps.collect(), rules, self.at(self.now));
@@ -1222,5 +1223,22 @@ mod tests {
             desk.wait_until(110).done(),
             [(100, Run(Lock)), (101, ALLOW)]
         );
+    }
+
+    #[test]
+    fn a_reload_brings_the_new_sleep_rules() {
+        let mut desk = Desk::with_sleep(&[(Lock, 300)], false, false);
+        desk.reload_with(&[(Lock, 300)], true, true);
+        desk.send(SLEEP);
+        desk.send(Event::BeforeSleepExited);
+        assert_eq!(desk.done(), [(0, RunBeforeSleep), (0, Run(Lock))]);
+    }
+
+    #[test]
+    fn a_reload_does_not_make_up_a_lock_that_ran() {
+        let mut desk = spec_desk();
+        desk.wait_until(100).hint(true);
+        desk.reload(&[(Lock, 60)]);
+        assert_eq!(desk.hint(false).done(), []);
     }
 }
