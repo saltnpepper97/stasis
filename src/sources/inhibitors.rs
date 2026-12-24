@@ -5,7 +5,7 @@ use zbus::Connection;
 
 use super::bus::{self, Heard};
 use super::logind::{LOGIND, LOGIND_PATH, MANAGER};
-use crate::manager::{Event, Holder, Source};
+use crate::manager::{Blocks, Event, Holder, Source};
 
 /// As logind lists them: what, who, why, mode, user and process.
 type Inhibitor = (String, String, String, String, u32, u32);
@@ -65,7 +65,7 @@ async fn list(bus: Connection) -> zbus::Result<Vec<Holder>> {
 fn holder((what, who, why, mode, _, _): Inhibitor) -> Option<Holder> {
     let blocks_idle =
         what.split(':').any(|what| what == "idle") && matches!(&*mode, "block" | "block-weak");
-    blocks_idle.then(|| Holder::new(&who, &why))
+    blocks_idle.then(|| Holder::new(&who, &why, Blocks::Suspend))
 }
 
 #[cfg(test)]
@@ -81,6 +81,7 @@ mod tests {
         let app = Some(Holder {
             name: Some("app".into()),
             reason: None,
+            blocks: Blocks::Suspend,
         });
         assert_eq!(named("idle", "block"), app);
         assert_eq!(named("sleep:idle", "block-weak"), app);

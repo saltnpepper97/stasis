@@ -3,7 +3,7 @@
 use zbus::message::{Flags, Type};
 use zbus::{Connection, Message};
 
-use crate::manager::Holder;
+use crate::manager::{Blocks, Holder};
 use crate::sources::bus::BUS;
 
 pub const SERVICE: &str = "org.freedesktop.ScreenSaver";
@@ -12,13 +12,21 @@ pub const SERVICE: &str = "org.freedesktop.ScreenSaver";
 /// as Stasis would forget something that still counts.
 pub const MOST: usize = 100;
 
+/// What an app ends its request with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Id {
+    Number(u32),
+    Path(String),
+}
+
 pub struct Request {
-    /// What the app ends it with.
-    pub cookie: u32,
+    pub id: Id,
+    /// What the app asked it from.
+    pub service: &'static str,
     /// Its name on the bus, which it has as long as it is connected.
     pub client: String,
     pub holder: Holder,
-    /// The bus name of the program that gave the number.
+    /// The bus name of the program that gave the id.
     pub answered_by: String,
     /// Counts up with every request that another program answered.
     pub number: u64,
@@ -87,24 +95,39 @@ impl Requests {
     }
 
     /// An app told another program that it is done.
-    pub fn end_elsewhere(&mut self, client: &str, cookie: u32, told: &str) -> bool {
+    pub fn end_elsewhere(&mut self, client: &str, id: &Id, told: &str) -> bool {
         let me = self.me.clone();
         self.end(|request| {
             request.answered_by != me
-                && (told == SERVICE || told == request.answered_by)
+                && (told == request.service || told == request.answered_by)
                 && request.client == client
-                && request.cookie == cookie
+                && request.id == *id
         })
     }
 
-    /// Ends what programs answered that no longer have the service, up to the
+    /// Ends what programs answered that no longer have this service, up to the
     /// request with this number. Nobody has it if `owner` is empty. Stasis hears
     /// first-hand when it loses the service itself.
-    pub fn answered_only_by(&mut self, owner: &str, number: u64) -> bool {
+    pub fn answered_only_by(&mut self, service: &str, owner: &str, number: u64) -> bool {
         let me = self.me.clone();
         self.end(|request| {
-            request.answered_by != me && request.answered_by != owner && request.number <= number
+            request.answered_by != me
+                && request.service == service
+                && request.answered_by != owner
+                && request.number <= number
         })
+    }
+
+    /// Fills in the name of an app that didn't give one.
+    pub fn name(&mut self, client: &str, name: &str) -> bool {
+        let mut found = false;
+        for request in &mut self.list {
+            if request.client == client && request.holder.name.is_none() {
+                request.holder.name = Holder::new(name, "", Blocks::default()).name;
+                found = true;
+            }
+        }
+        found
     }
 
     fn answer(&mut self, call: &Message) -> Result<Answer, (&'static str, &'static str)> {
@@ -137,9 +160,10 @@ impl Requests {
                 }
                 self.last_cookie = self.last_cookie.checked_add(1).unwrap_or(1);
                 self.list.push(Request {
-                    cookie: self.last_cookie,
+                    id: Id::Number(self.last_cookie),
+                    service: SERVICE,
                     client: client.to_owned(),
-                    holder: Holder::new(&name, &reason),
+                    holder: Holder::new(&name, &reason, Blocks::Everything),
                     answered_by: self.me.clone(),
                     number: 0,
                 });
@@ -152,7 +176,7 @@ impl Requests {
                 let me = self.me.clone();
                 if self.end(|request| {
                     request.answered_by == me
-                        && request.cookie == cookie
+                        && request.id == Id::Number(cookie)
                         && request.client == client
                 }) {
                     Ok(Answer::Ended)
@@ -184,7 +208,8 @@ mod tests {
     /// The same app asked Stasis and a desktop, and got the same number.
     fn requests() -> Requests {
         let request = |answered_by: &str| Request {
-            cookie: 1,
+            id: Id::Number(1),
+            service: SERVICE,
             client: ":1.5".into(),
             holder: Holder::default(),
             answered_by: answered_by.into(),
@@ -202,8 +227,8 @@ mod tests {
     #[test]
     fn a_new_owner_ends_only_what_others_answered() {
         let mut requests = requests();
-        assert!(!requests.answered_only_by("desktop", 0));
-        assert!(requests.answered_only_by("", 0));
+        assert!(!requests.answered_only_by(SERVICE, "desktop", 0));
+        assert!(requests.answered_only_by(SERVICE, "", 0));
         assert_eq!(requests.list.len(), 1);
         assert_eq!(requests.list[0].answered_by, "me");
     }
@@ -215,19 +240,40 @@ mod tests {
         newer.answered_by = "newer".into();
         assert!(requests.add(newer));
         // This was asked before the newer desktop answered anything.
-        assert!(!requests.answered_only_by("desktop", 0));
-        assert!(!requests.answered_only_by("newer", 1));
-        assert!(requests.answered_only_by("desktop", 1));
+        assert!(!requests.answered_only_by(SERVICE, "desktop", 0));
+        assert!(!requests.answered_only_by(SERVICE, "newer", 1));
+        assert!(requests.answered_only_by(SERVICE, "desktop", 1));
     }
 
     #[test]
     fn an_app_ends_only_its_own_where_it_asked() {
         let mut requests = requests();
-        assert!(!requests.end_elsewhere(":1.5", 1, ":1.9"));
-        assert!(!requests.end_elsewhere(":1.6", 1, SERVICE));
-        assert!(!requests.end_elsewhere(":1.5", 2, SERVICE));
-        assert!(requests.end_elsewhere(":1.5", 1, "desktop"));
-        assert!(!requests.end_elsewhere(":1.5", 1, SERVICE));
+        assert!(!requests.end_elsewhere(":1.5", &Id::Number(1), ":1.9"));
+        assert!(!requests.end_elsewhere(":1.6", &Id::Number(1), SERVICE));
+        assert!(!requests.end_elsewhere(":1.5", &Id::Number(2), SERVICE));
+        assert!(requests.end_elsewhere(":1.5", &Id::Number(1), "desktop"));
+        assert!(!requests.end_elsewhere(":1.5", &Id::Number(1), SERVICE));
         assert_eq!(requests.list[0].answered_by, "me");
+    }
+
+    #[test]
+    fn the_portal_and_the_screensaver_have_nothing_to_do_with_each_other() {
+        let mut requests = requests();
+        requests.list[1].service = "portal";
+        assert!(!requests.end_elsewhere(":1.5", &Id::Number(1), SERVICE));
+        assert!(!requests.answered_only_by(SERVICE, "", 1));
+        assert!(requests.answered_only_by("portal", "", 1));
+    }
+
+    #[test]
+    fn only_apps_without_a_name_get_one() {
+        let mut requests = requests();
+        requests.list[0].holder.name = Some("mpv".into());
+        assert!(!requests.name(":1.9", "other"));
+        assert!(requests.name(":1.5", "firefox"));
+        assert!(!requests.name(":1.5", "again"));
+        let names = requests.list.iter().map(|request| &request.holder.name);
+        let expected = [Some("mpv".to_owned()), Some("firefox".to_owned())];
+        assert!(names.eq(&expected));
     }
 }

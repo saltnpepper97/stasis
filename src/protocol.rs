@@ -195,7 +195,7 @@ impl Info {
             kind: Kind::App,
             name: hold.holder.name,
             source: Some(hold.source),
-            blocks: hold.source.blocks(),
+            blocks: hold.holder.blocks,
             reason: hold.holder.reason,
             since_ms: on_clock(hold.since),
         };

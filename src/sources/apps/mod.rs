@@ -1,8 +1,10 @@
 //! Lets apps ask Stasis itself to keep the computer awake, with
 //! `org.freedesktop.ScreenSaver`. If another program offers that already,
-//! Stasis stands in line for it, and listens to what apps ask there.
+//! Stasis stands in line for it, and listens to what apps ask there. It also
+//! listens to what they ask the desktop portal, as many Flatpak apps do.
 
 mod overheard;
+mod program;
 mod requests;
 
 use std::collections::HashMap;
@@ -12,7 +14,7 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use zbus::{Connection, MessageStream};
 
-use self::overheard::{Listener, Overheard};
+use self::overheard::{Listener, Overheard, PORTAL};
 use self::requests::{MOST, Request, Requests, SERVICE};
 use super::bus::{self, BUS, BUS_PATH};
 use crate::manager::{Event, Holder, Source};
@@ -38,8 +40,11 @@ pub async fn watch(events: UnboundedSender<Event>) {
 /// What the bus was asked in the background.
 enum Later {
     Gone(String),
-    /// The program that answers, asked after the request with this number.
-    Owner(String, u64),
+    /// An app and its name.
+    Name(String, String),
+    /// The program that offers a service, asked after the request with this
+    /// number.
+    Owner(&'static str, String, u64),
 }
 
 async fn serve(send: &impl Fn(Vec<Holder>)) -> zbus::Result<()> {
@@ -58,16 +63,17 @@ async fn serve(send: &impl Fn(Vec<Holder>)) -> zbus::Result<()> {
         .await?;
 
     let mut owners = bus::owners(&bus, SERVICE).await?;
+    let mut portals = bus::owners(&bus, PORTAL).await?;
 
     let (sender, mut later) = unbounded_channel();
     let me = bus.unique_name().map(ToString::to_string);
     let mut requests = Requests::new(me.unwrap_or_default());
-    let ask_owner = |requests: &Requests| {
+    let ask_owner = |service, requests: &Requests| {
         let (bus, sender, number) = (bus.clone(), sender.clone(), requests.last_number);
         tokio::spawn(async move {
             // It is an error if there is none.
-            let owner = owner(&bus).await.unwrap_or_default();
-            let _ = sender.send(Later::Owner(owner, number));
+            let owner = owner(&bus, service).await.unwrap_or_default();
+            let _ = sender.send(Later::Owner(service, owner, number));
         });
     };
     // Dropping the sender ends the wait for an app to leave.
@@ -85,31 +91,50 @@ async fn serve(send: &impl Fn(Vec<Holder>)) -> zbus::Result<()> {
             message = bus::next(&mut messages) => requests.hear(&bus, &message?).await?,
             news = overheard => match news {
                 Ok(Overheard::Added(request)) => {
+                    let (service, client) = (request.service, request.client.clone());
+                    let is_nameless = request.holder.name.is_none();
                     let is_new = requests.add(request);
-                    // Its program may have lost the service by now.
                     if is_new {
-                        ask_owner(&requests);
+                        // Its program may have lost the service by now.
+                        ask_owner(service, &requests);
+                    }
+                    if is_new && is_nameless {
+                        let (bus, sender) = (bus.clone(), sender.clone());
+                        tokio::spawn(async move {
+                            if let Some(name) = program::name(&bus, &client).await {
+                                let _ = sender.send(Later::Name(client, name));
+                            }
+                        });
                     }
                     is_new
                 }
-                Ok(Overheard::Ended { client, cookie, told }) => {
-                    requests.end_elsewhere(&client, cookie, &told)
+                Ok(Overheard::Ended { client, id, told }) => {
+                    requests.end_elsewhere(&client, &id, &told)
                 }
                 Err(error) => {
                     log!("apps: no longer hears what apps ask of other programs: {error}");
                     listener = None;
-                    requests.answered_only_by("", u64::MAX)
+                    let saver = requests.answered_only_by(SERVICE, "", u64::MAX);
+                    requests.answered_only_by(PORTAL, "", u64::MAX) || saver
                 }
             },
             // This may be old news, and the listener ahead of it.
             change = bus::next(&mut owners) => {
                 change?;
-                ask_owner(&requests);
+                ask_owner(SERVICE, &requests);
+                false
+            }
+            change = bus::next(&mut portals) => {
+                change?;
+                ask_owner(PORTAL, &requests);
                 false
             }
             Some(news) = later.recv() => match news {
                 Later::Gone(client) => requests.end(|request| request.client == client),
-                Later::Owner(owner, number) => requests.answered_only_by(&owner, number),
+                Later::Name(client, name) => requests.name(&client, &name),
+                Later::Owner(service, owner, number) => {
+                    requests.answered_only_by(service, &owner, number)
+                }
             },
         };
         if !changed {
@@ -146,9 +171,9 @@ async fn serve(send: &impl Fn(Vec<Holder>)) -> zbus::Result<()> {
     }
 }
 
-/// The program that answers now.
-async fn owner(bus: &Connection) -> zbus::Result<String> {
-    let ask = (SERVICE,);
+/// The program that offers a service now.
+async fn owner(bus: &Connection, service: &str) -> zbus::Result<String> {
+    let ask = (service,);
     let reply = bus
         .call_method(Some(BUS), BUS_PATH, Some(BUS), "GetNameOwner", &ask)
         .await?;

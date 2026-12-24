@@ -40,3 +40,4 @@ Bad:  "Refactored SleepManager::prepare()." -->
 - A program that asks logind not to go idle now holds off `suspend`, but nothing else. The time it takes doesn't count, so the computer doesn't suspend as soon as it is done.
 - `keep-awake { inhibitors false }` ignores what other programs ask for.
 - Apps can ask Stasis to keep the computer awake through `org.freedesktop.ScreenSaver`, as some browsers and video players do. When the app is done, or is gone, a full countdown follows. If your desktop already offers this, Stasis listens to what apps ask there.
+- Apps that ask the desktop portal, as many Flatpak apps do, keep the computer awake too. If one only asks not to suspend, only `suspend` waits. If one only asks not to log out, nothing does.

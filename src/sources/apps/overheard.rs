@@ -1,21 +1,22 @@
-//! Hears what apps ask of another program that offers
-//! `org.freedesktop.ScreenSaver`, and what it answers. `dbus-broker` doesn't
+//! Hears what apps ask of the desktop portal, and of another program that offers
+//! `org.freedesktop.ScreenSaver`, and what they answer. `dbus-broker` doesn't
 //! tell a connection like this when a service stops, so that isn't known here.
 
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 
 use zbus::message::{Flags, Type};
-use zbus::{Connection, Message, MessageStream};
+use zbus::{Connection, Message, MessageStream, OwnedObjectPath, OwnedVariant};
 
-use super::requests::{Request, SERVICE};
-use crate::manager::Holder;
+use super::requests::{Id, Request, SERVICE};
+use crate::manager::{Blocks, Holder};
 use crate::sources::bus::{self, BUS, BUS_PATH};
 
 pub enum Overheard {
     Added(Request),
     Ended {
         client: String,
-        cookie: u32,
+        id: Id,
         /// The program it told. `dbus-broker` also passes on what others are told.
         told: String,
     },
@@ -23,6 +24,15 @@ pub enum Overheard {
 
 /// Where the service has its requests. Some programs use the short one.
 const PATHS: [&str; 2] = ["/org/freedesktop/ScreenSaver", "/ScreenSaver"];
+
+pub const PORTAL: &str = "org.freedesktop.portal.Desktop";
+const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+/// Each request to the portal has a path of its own in here.
+const PORTAL_REQUESTS: &str = "/org/freedesktop/portal/desktop/request/";
+
+/// What an app can ask the portal to hold off, as far as it matters here.
+const SUSPEND: u32 = 4;
+const IDLE: u32 = 8;
 
 /// A desktop that never answers must not fill the memory.
 const MOST_UNANSWERED: usize = 1000;
@@ -40,7 +50,13 @@ struct Unanswered(Vec<Asked>);
 struct Asked {
     client: String,
     serial: NonZeroU32,
+    service: &'static str,
     holder: Holder,
+}
+
+enum Call {
+    Asks(&'static str, Holder),
+    Ends(Id),
 }
 
 impl Listener {
@@ -54,6 +70,12 @@ impl Listener {
             format!("type='method_call',destination='{SERVICE}',member='UnInhibit'"),
             format!("type='method_return',sender='{SERVICE}'"),
             format!("type='error',sender='{SERVICE}'"),
+            format!("type='method_call',path='{PORTAL_PATH}',member='Inhibit'"),
+            format!("type='method_call',path_namespace='{PORTAL_PATH}/request',member='Close'"),
+            // The portal also answers private things, such as chosen files. This
+            // only lets through the paths of requests.
+            format!("type='method_return',sender='{PORTAL}',arg0path='{PORTAL_REQUESTS}'"),
+            format!("type='error',sender='{PORTAL}'"),
         ];
         let monitoring = Some("org.freedesktop.DBus.Monitoring");
         bus.call_method(
@@ -84,39 +106,30 @@ impl Unanswered {
     fn hear(&mut self, message: &Message) -> Option<Overheard> {
         let header = message.header();
         let sender = header.sender()?.to_string();
-        let body = message.body();
-        // The same program can offer other things with the same names.
-        let is_ours = match header.interface() {
-            Some(name) => name == SERVICE,
-            None => header
-                .path()
-                .is_none_or(|path| PATHS.contains(&path.as_str())),
-        };
-        if !is_ours {
-            return None;
-        }
         match header.message_type() {
-            Type::MethodCall if header.member()? == "Inhibit" => {
-                // Without an answer there is no number to end it with.
-                if header.primary().flags().contains(Flags::NO_REPLY_EXPECTED) {
-                    return None;
+            Type::MethodCall => match call(message)? {
+                // Without an answer the app can't end it.
+                Call::Asks(..) if header.primary().flags().contains(Flags::NO_REPLY_EXPECTED) => {
+                    None
                 }
-                let (name, reason) = body.deserialize::<(String, String)>().ok()?;
-                if self.0.len() >= MOST_UNANSWERED {
-                    self.0.remove(0);
+                Call::Asks(service, holder) => {
+                    if self.0.len() >= MOST_UNANSWERED {
+                        self.0.remove(0);
+                    }
+                    self.0.push(Asked {
+                        client: sender,
+                        serial: header.primary().serial_num(),
+                        service,
+                        holder,
+                    });
+                    None
                 }
-                self.0.push(Asked {
+                Call::Ends(id) => Some(Overheard::Ended {
                     client: sender,
-                    serial: header.primary().serial_num(),
-                    holder: Holder::new(&name, &reason),
-                });
-                None
-            }
-            Type::MethodCall => Some(Overheard::Ended {
-                client: sender,
-                cookie: body.deserialize().ok()?,
-                told: header.destination()?.to_string(),
-            }),
+                    id,
+                    told: header.destination()?.to_string(),
+                }),
+            },
             kind @ (Type::MethodReturn | Type::Error) => {
                 let (client, serial) = (header.destination()?, header.reply_serial()?);
                 let is_it = |asked: &Asked| asked.serial == serial && client == &*asked.client;
@@ -124,8 +137,15 @@ impl Unanswered {
                 if kind == Type::Error {
                     return None;
                 }
+                let body = message.body();
+                let id = if asked.service == PORTAL {
+                    Id::Path(body.deserialize::<OwnedObjectPath>().ok()?.to_string())
+                } else {
+                    Id::Number(body.deserialize().ok()?)
+                };
                 Some(Overheard::Added(Request {
-                    cookie: body.deserialize().ok()?,
+                    id,
+                    service: asked.service,
                     client: asked.client,
                     holder: asked.holder,
                     answered_by: sender,
@@ -134,6 +154,53 @@ impl Unanswered {
             }
             Type::Signal => None,
         }
+    }
+}
+
+/// What a call means, if it is about keeping the computer awake.
+fn call(message: &Message) -> Option<Call> {
+    let (header, body) = (message.header(), message.body());
+    let path = header.path()?.as_str();
+    // The same program can offer other things with the same names, and callers
+    // may leave out the interface.
+    let is_for = |interface: &str, is_path: bool| match header.interface() {
+        Some(name) => name == interface,
+        None => is_path,
+    };
+    let is_saver = is_for(SERVICE, PATHS.contains(&path));
+    match header.member()?.as_str() {
+        "Inhibit" if is_saver => {
+            let (name, reason): (String, String) = body.deserialize().ok()?;
+            let holder = Holder::new(&name, &reason, Blocks::Everything);
+            Some(Call::Asks(SERVICE, holder))
+        }
+        "UnInhibit" if is_saver => Some(Call::Ends(Id::Number(body.deserialize().ok()?))),
+        "Inhibit" if is_for("org.freedesktop.portal.Inhibit", path == PORTAL_PATH) => {
+            let (_window, what, options): (String, u32, HashMap<String, OwnedVariant>) =
+                body.deserialize().ok()?;
+            let blocks = match what {
+                _ if what & IDLE != 0 => Blocks::Everything,
+                _ if what & SUSPEND != 0 => Blocks::Suspend,
+                // Such as logging out.
+                _ => return None,
+            };
+            let reason = options
+                .get("reason")
+                .and_then(|reason| reason.downcast_ref::<&str>().ok());
+            Some(Call::Asks(
+                PORTAL,
+                Holder::new("", reason.unwrap_or_default(), blocks),
+            ))
+        }
+        "Close"
+            if is_for(
+                "org.freedesktop.portal.Request",
+                path.starts_with(PORTAL_REQUESTS),
+            ) =>
+        {
+            Some(Call::Ends(Id::Path(path.to_owned())))
+        }
+        _ => None,
     }
 }
 
@@ -164,12 +231,18 @@ mod tests {
         assert!(asked.hear(&answer(&music, ":1.5", 8)).is_none());
 
         let mut added = |call, client, cookie| match asked.hear(&answer(call, client, cookie)) {
-            Some(Overheard::Added(request)) => (request.holder.name, request.cookie),
-            _ => (None, 0),
+            Some(Overheard::Added(request)) => (request.holder.name, Some(request.id)),
+            _ => (None, None),
         };
-        assert_eq!(added(&music, ":1.6", 7), (Some("music".into()), 7));
-        assert_eq!(added(&film, ":1.5", 9), (Some("film".into()), 9));
-        assert_eq!(added(&film, ":1.5", 9), (None, 0), "it was answered");
+        assert_eq!(
+            added(&music, ":1.6", 7),
+            (Some("music".into()), Some(Id::Number(7)))
+        );
+        assert_eq!(
+            added(&film, ":1.5", 9),
+            (Some("film".into()), Some(Id::Number(9)))
+        );
+        assert_eq!(added(&film, ":1.5", 9), (None, None), "it was answered");
     }
 
     #[test]
@@ -190,6 +263,28 @@ mod tests {
         assert!(!asks("/org/freedesktop/PowerManagement/Inhibit", None));
         let other = "org.freedesktop.PowerManagement.Inhibit";
         assert!(!asks("/ScreenSaver", Some(other)));
+    }
+
+    #[test]
+    fn the_portal_says_what_a_request_is_for() {
+        let blocks = |what: u32| {
+            let call = Message::method_call(PORTAL_PATH, "Inhibit")
+                .sender(":1.5")
+                .interface("org.freedesktop.portal.Inhibit");
+            let options = HashMap::from([("reason", zbus::Variant::from("Playing"))]);
+            let mut asked = Unanswered::default();
+            asked.hear(&call.build(&("", what, options)).unwrap());
+            asked
+                .0
+                .pop()
+                .map(|asked| (asked.holder.reason, asked.holder.blocks))
+        };
+        let reason = || Some("Playing".to_owned());
+        assert_eq!(blocks(IDLE), Some((reason(), Blocks::Everything)));
+        assert_eq!(blocks(IDLE | SUSPEND), Some((reason(), Blocks::Everything)));
+        assert_eq!(blocks(SUSPEND), Some((reason(), Blocks::Suspend)));
+        // Logging out and switching users.
+        assert_eq!(blocks(1 | 2), None);
     }
 
     #[test]
