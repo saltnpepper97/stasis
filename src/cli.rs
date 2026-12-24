@@ -278,6 +278,12 @@ fn describe(info: &Info, now_ms: u64) -> String {
         lines.push("On battery".into());
     }
     lines.push(steps_line(info));
+    if let Some(error) = &info.config_error {
+        lines.push(format!(
+            "\nThis is the last config that worked, as yours can't be used. Fix it and run: \
+             stasis reload\n{error}"
+        ));
+    }
     lines.join("\n")
 }
 
@@ -373,6 +379,7 @@ mod tests {
             }),
             paused_until_ms: None,
             holds: Vec::new(),
+            config_error: None,
             steps: vec![
                 StepInfo {
                     step: "dim".into(),
