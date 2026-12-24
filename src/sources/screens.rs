@@ -69,7 +69,7 @@ impl Screens {
     }
 
     fn connect(&mut self) -> Result<(), Box<dyn Error>> {
-        let (globals, link) = Link::<State>::connect()?;
+        let (globals, link) = Link::<State>::connect_soon()?;
         let handle = link.queue.handle();
         let Ok(manager) = globals.bind(&handle, 1..=1, ()) else {
             self.unsupported = true;
