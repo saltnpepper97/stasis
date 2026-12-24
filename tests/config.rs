@@ -802,3 +802,16 @@ profile "off" { keep-awake { games false, extra-games [] }, ignore { games ["Ste
         assert!(load("empty-game", bad).is_err());
     }
 }
+
+#[test]
+fn the_move_from_1_7_adds_up_the_timeouts() {
+    let guide = std::fs::read_to_string("docs/moving-from-1.7.md").unwrap();
+    let (_, example) = guide.split_once("```kugi\n:: version 1\n").unwrap();
+    let (example, _) = example.split_once("```").unwrap();
+    let config = load("migration", example).unwrap();
+    assert!(config.warnings.is_empty());
+    assert_eq!(
+        config.settings(&Mode::default()).order(),
+        "dim at 5m → lock at 10m → suspend at 11m"
+    );
+}

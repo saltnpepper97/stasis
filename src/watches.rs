@@ -304,7 +304,10 @@ mod tests {
             news.send(Some(gamepad::Input { at, until })).unwrap();
             pending().await
         });
-        let on = settings(|s| s.keep_awake.media = false);
+        let on = settings(|s| {
+            s.keep_awake.media = false;
+            s.keep_awake.games = false;
+        });
         let wait = Duration::from_secs(1);
         watches.follow(&on, Some(wait));
         assert_eq!(*watches.delay.borrow(), wait / 2);
@@ -316,6 +319,7 @@ mod tests {
         assert!(watches.all(&on).contains(&input));
 
         let off = settings(|s| {
+            s.keep_awake.games = false;
             s.keep_awake.media = false;
             s.keep_awake.gamepad = false;
         });

@@ -1,0 +1,14 @@
+[Unit]
+Description=Stasis idle manager for Wayland
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/stasis
+ExecReload=%h/.local/bin/stasis reload
+Restart=on-failure
+RestartSec=2
+# Stopping Stasis must leave a running locker alone.
+KillMode=process
+
+[Install]
+WantedBy=graphical-session.target
