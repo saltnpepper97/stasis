@@ -6,12 +6,12 @@ use std::future::pending;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::commands::{Job, Runner, Work};
-use crate::config::{self, Config, NO_PROFILE, Settings, StepConfig};
+use crate::config::{self, Config, Mode, NO_PROFILE, Power, Settings, StepConfig};
 use crate::manager::{Action, Event, Manager, SleepRules, State, Status};
 use crate::protocol::{Info, Reply, Request};
 use crate::socket::{self, Asked, OpenError};
-use crate::sources::logind;
 use crate::sources::wayland::IdleWatch;
+use crate::sources::{logind, upower};
 use crate::step::{Step, StepName};
 use tokio::net::UnixListener;
 use tokio::sync::{mpsc, watch};
@@ -24,7 +24,8 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
     let (_claim, listener) = open_socket()?;
     let config = load()?;
     // A profile that was forgotten shouldn't outlive a restart.
-    let settings = config.settings(None);
+    let mode = Mode::default();
+    let settings = config.settings(&mode);
     let manager = Manager::new(steps(settings), sleep_rules(settings));
     let idle = IdleWatch::connect(signal_after(&manager))?;
     eprintln!("stasis: ready. Steps: {}", settings.order());
@@ -32,22 +33,24 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
     let (sender, events) = mpsc::unbounded_channel();
     let (allow_sleep, sleep_allowed) = mpsc::unbounded_channel();
     tokio::spawn(logind::watch(sender, sleep_allowed));
+    let (sender, power) = mpsc::unbounded_channel();
+    tokio::spawn(upower::watch(sender));
     let (asked, requests) = mpsc::unbounded_channel();
-    let (states, state) = watch::channel(state_line(&manager, None));
+    let (states, state) = watch::channel(state_line(&manager, &mode));
     if let Some(listener) = listener {
         tokio::spawn(socket::serve(listener, asked, state));
     }
     let daemon = Daemon {
         shown: manager.status(),
         config,
-        profile: None,
+        mode,
         manager,
         idle,
         runner: Runner::default(),
         allow_sleep,
         states,
     };
-    daemon.run(events, requests).await
+    daemon.run(events, power, requests).await
 }
 
 fn load() -> Result<Config, String> {
@@ -111,8 +114,8 @@ fn open_socket() -> Result<(Option<File>, Option<UnixListener>), &'static str> {
 /// Everything that changes while Stasis runs.
 struct Daemon {
     config: Config,
-    /// The profile in use, if any. Always one from the config.
-    profile: Option<String>,
+    /// A profile in here is always one from the config.
+    mode: Mode,
     manager: Manager,
     idle: IdleWatch,
     runner: Runner,
@@ -127,12 +130,17 @@ impl Daemon {
     async fn run(
         mut self,
         mut events: mpsc::UnboundedReceiver<Event>,
+        mut power: mpsc::UnboundedReceiver<Power>,
         mut requests: mpsc::UnboundedReceiver<Asked>,
     ) -> Result<(), Box<dyn Error>> {
         loop {
             let event = tokio::select! {
                 event = self.idle.next() => Some(event?),
                 Some(event) = events.recv() => Some(event),
+                Some(power) = power.recv() => {
+                    self.power(power);
+                    continue;
+                }
                 succeeded = self.runner.lock.exited() => {
                     Some(Event::LockCommandExited { succeeded })
                 }
@@ -150,9 +158,8 @@ impl Daemon {
                         let _ = reply.send(self.profile(name));
                         continue;
                     }
-                    let profile = self.profile.as_deref();
                     let (event, answer) =
-                        answer(request, &self.manager, profile, Instant::now());
+                        answer(request, &self.manager, &self.mode, Instant::now());
                     // An error means that the other program left.
                     let _ = reply.send(answer);
                     let Some(event) = event else { continue };
@@ -182,7 +189,7 @@ impl Daemon {
     fn publish(&mut self) {
         self.shown = self.manager.status();
         self.states
-            .send_replace(state_line(&self.manager, self.profile.as_deref()));
+            .send_replace(state_line(&self.manager, &self.mode));
     }
 
     /// Starts to use the config as it is now. With a mistake in it, nothing
@@ -197,14 +204,14 @@ impl Daemon {
             }
         };
         let mut warnings = new.warnings.clone();
-        let mut profile = self.profile.clone();
-        if let Some(gone) = profile.take_if(|name| !new.has_profile(name)) {
+        let mut mode = self.mode.clone();
+        if let Some(gone) = mode.profile.take_if(|name| !new.has_profile(name)) {
             let warning =
                 format!("the profile \"{gone}\" is gone, so your main settings are in use");
             eprintln!("config: {warning}");
             warnings.push(warning);
         }
-        self.change_settings(Some(new), profile);
+        self.change_settings(Some(new), mode);
         eprintln!("stasis: reloaded. Steps: {}", self.settings().order());
         Reply {
             warnings,
@@ -224,9 +231,13 @@ impl Daemon {
             }
             // A script that keeps asking for the same one mustn't keep
             // restarting the clock, or the screen would never lock.
-            if profile != self.profile {
-                self.change_settings(None, profile);
-                let name = self.profile.as_deref().unwrap_or(NO_PROFILE);
+            if profile != self.mode.profile {
+                let mode = Mode {
+                    profile,
+                    ..self.mode
+                };
+                self.change_settings(None, mode);
+                let name = self.mode.profile.as_deref().unwrap_or(NO_PROFILE);
                 let order = self.settings().order();
                 eprintln!("stasis: switched to profile {name}. Steps: {order}");
             }
@@ -237,10 +248,29 @@ impl Daemon {
         }
     }
 
-    /// Follows another config, profile or both from now on.
-    fn change_settings(&mut self, config: Option<Config>, profile: Option<String>) {
+    fn power(&mut self, power: Power) {
+        let mode = Mode {
+            power: Some(power),
+            ..self.mode.clone()
+        };
+        // Without anything to change, a loose plug shouldn't restart the clock.
+        if self.config.settings(&mode) == self.settings() {
+            self.mode = mode;
+            self.publish();
+            return;
+        }
+        self.change_settings(None, mode);
+        let source = match power {
+            Power::Ac => "plugged in",
+            Power::Battery => "on battery",
+        };
+        eprintln!("stasis: {source}. Steps: {}", self.settings().order());
+    }
+
+    /// Follows another config, mode or both from now on.
+    fn change_settings(&mut self, config: Option<Config>, mode: Mode) {
         let new = config.as_ref().unwrap_or(&self.config);
-        let new = new.settings(profile.as_deref());
+        let new = new.settings(&mode);
         let actions = self
             .manager
             .reconfigure(steps(new), sleep_rules(new), Instant::now());
@@ -249,22 +279,21 @@ impl Daemon {
         if let Some(config) = config {
             self.config = config;
         }
-        self.profile = profile;
+        self.mode = mode;
         self.idle.change(signal_after(&self.manager));
         self.publish();
     }
 
     fn settings(&self) -> &Settings {
-        self.config.settings(self.profile.as_deref())
+        self.config.settings(&self.mode)
     }
 
     fn info(&self) -> Info {
-        let profile = self.profile.as_deref();
-        Info::new(&self.manager, profile, Instant::now(), SystemTime::now())
+        Info::new(&self.manager, &self.mode, Instant::now(), SystemTime::now())
     }
 
     fn carry_out(&mut self, actions: Vec<Action>) {
-        let settings = self.config.settings(self.profile.as_deref());
+        let settings = self.config.settings(&self.mode);
         let step = |name: &StepName| settings.steps.iter().find(|step| step.name == *name);
         let mut jobs = Vec::new();
         for action in actions {
@@ -326,8 +355,8 @@ impl Daemon {
 }
 
 /// The state as subscribers get it.
-fn state_line(manager: &Manager, profile: Option<&str>) -> String {
-    let info = Info::new(manager, profile, Instant::now(), SystemTime::now());
+fn state_line(manager: &Manager, mode: &Mode) -> String {
+    let info = Info::new(manager, mode, Instant::now(), SystemTime::now());
     // Plain numbers and text always fit into JSON.
     let line = serde_json::to_string(&info).unwrap_or_default();
     line + "\n"
@@ -337,12 +366,12 @@ fn state_line(manager: &Manager, profile: Option<&str>) -> String {
 fn answer(
     request: Request,
     manager: &Manager,
-    profile: Option<&str>,
+    mode: &Mode,
     now: Instant,
 ) -> (Option<Event>, Reply) {
     match request {
         Request::Info {} => {
-            let info = Info::new(manager, profile, now, SystemTime::now());
+            let info = Info::new(manager, mode, now, SystemTime::now());
             (None, Reply::info(info))
         }
         Request::Pause { for_ms: None } => (Some(Event::Paused { until: None }), Reply::done()),
@@ -428,7 +457,7 @@ mod tests {
         };
         let mut manager = Manager::new(vec![lock], rules);
         let now = Instant::now();
-        let pause = |for_ms| answer(Request::Pause { for_ms }, &manager, None, now);
+        let pause = |for_ms| answer(Request::Pause { for_ms }, &manager, &Mode::default(), now);
 
         let until = Some(now + Duration::from_secs(5));
         assert_eq!(
@@ -442,27 +471,34 @@ mod tests {
         let (event, reply) = pause(Some(0));
         assert_eq!((event, reply.ok), (None, false));
         assert_eq!(
-            answer(Request::Resume {}, &manager, None, now),
+            answer(Request::Resume {}, &manager, &Mode::default(), now),
             (Some(Event::Unpaused), Reply::done())
         );
         assert!(
-            answer(Request::Info {}, &manager, None, now)
+            answer(Request::Info {}, &manager, &Mode::default(), now)
                 .1
                 .info
                 .is_some()
         );
 
-        let run = |step: &str| answer(Request::Run { step: step.into() }, &manager, None, now);
+        let run = |step: &str| {
+            answer(
+                Request::Run { step: step.into() },
+                &manager,
+                &Mode::default(),
+                now,
+            )
+        };
         let requested = Event::StepRequested(StepName::Lock);
         assert_eq!(run("lock"), (Some(requested), Reply::done()));
         let (event, reply) = run("dim");
         assert_eq!((event, reply.ok), (None, false));
 
-        let (event, reply) = answer(Request::Toggle {}, &manager, None, now);
+        let (event, reply) = answer(Request::Toggle {}, &manager, &Mode::default(), now);
         assert_eq!(reply, Reply::paused(true));
         manager.handle(event.unwrap(), now);
         assert_eq!(
-            answer(Request::Toggle {}, &manager, None, now),
+            answer(Request::Toggle {}, &manager, &Mode::default(), now),
             (Some(Event::Unpaused), Reply::paused(false))
         );
 
@@ -473,7 +509,7 @@ mod tests {
                 step: "lock".into(),
             },
             &manager,
-            None,
+            &Mode::default(),
             now,
         );
         assert_eq!((event, reply.ok), (None, false));

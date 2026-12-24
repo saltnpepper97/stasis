@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::config::{self, Config, NO_PROFILE, Settings};
+use crate::config::{self, Config, Mode, NO_PROFILE, Power, Settings};
 use crate::manager::State;
 use crate::protocol::{Info, Request, ms};
 use crate::socket;
@@ -137,13 +137,34 @@ pub fn check(file: Option<&str>) -> Result<String, String> {
     })
 }
 
-/// What the main settings and each profile come down to.
+/// What the main settings and each profile come down to, and what a battery
+/// changes about them.
 fn summary(config: &Config) -> String {
-    let mut parts = vec![settings_summary(config.settings(None))];
-    parts.extend(config.profiles().map(|name| {
-        let settings = settings_summary(config.settings(Some(name)));
-        format!("Profile {name}\n{settings}")
-    }));
+    let mut parts = Vec::new();
+    for profile in std::iter::once(None).chain(config.profiles().map(Some)) {
+        let settings = |power| {
+            config.settings(&Mode {
+                profile: profile.map(Into::into),
+                power: Some(power),
+            })
+        };
+        let (ac, battery) = (settings(Power::Ac), settings(Power::Battery));
+        let (title, on_battery) = match profile {
+            None => (String::new(), "On battery\n".into()),
+            Some(name) => (
+                format!("Profile {name}\n"),
+                format!("Profile {name} on battery\n"),
+            ),
+        };
+        let (ac_summary, battery_summary) = (settings_summary(ac), settings_summary(battery));
+        let same_times = battery_summary == ac_summary;
+        parts.push(title + &ac_summary);
+        if !same_times {
+            parts.push(on_battery + &battery_summary);
+        } else if battery != ac {
+            parts.push(on_battery + "The same times, but other commands");
+        }
+    }
     parts.join("\n\n")
 }
 
@@ -253,6 +274,9 @@ fn describe(info: &Info, now_ms: u64) -> String {
     if let Some(profile) = &info.profile {
         lines.push(format!("Profile: {profile}"));
     }
+    if info.power == Some(Power::Battery) {
+        lines.push("On battery".into());
+    }
     lines.push(steps_line(info));
     lines.join("\n")
 }
@@ -342,6 +366,7 @@ mod tests {
             v: 1,
             state: State::Counting,
             profile: None,
+            power: Some(Power::Ac),
             next: Some(Next {
                 step: "lock".into(),
                 at_ms: 300_000,
@@ -375,9 +400,10 @@ mod tests {
         });
         info.paused_until_ms = Some(110_500);
         info.profile = Some("tv".into());
+        info.power = Some(Power::Battery);
         assert_eq!(
             shown(&info),
-            format!("Locked\nPaused for another 10s\nProfile: tv\n{steps}")
+            format!("Locked\nPaused for another 10s\nProfile: tv\nOn battery\n{steps}")
         );
     }
 

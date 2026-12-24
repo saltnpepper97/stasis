@@ -2,6 +2,7 @@
 //! Nothing here touches the session it runs in.
 
 mod compositor;
+mod upower;
 
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -11,6 +12,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use compositor::Compositor;
+use upower::{Order, UPower};
 
 /// How long to wait for something that should happen right away. Only a slow
 /// computer or a bug takes this long.
@@ -59,7 +61,10 @@ struct Stasis {
 impl Stasis {
     /// Commands in the config can write to `$LOG`.
     fn start(name: &str, config: &str) -> Self {
-        let folder = Folder::new(name);
+        Self::start_in(Folder::new(name), config)
+    }
+
+    fn start_in(folder: Folder, config: &str) -> Self {
         folder.write_config(config);
         let compositor = Compositor::start(&folder.0.join("wayland"));
         let messages = std::fs::File::create(folder.0.join("messages")).unwrap();
@@ -136,10 +141,10 @@ fn command(folder: &Folder, args: &[&str]) -> Command {
         .env("XDG_RUNTIME_DIR", folder)
         .env("WAYLAND_DISPLAY", folder.join("wayland"))
         .env_remove("WAYLAND_SOCKET")
-        // Nothing is there, so the real logind never hears from these tests.
+        // Never the real one. Nothing is there unless the test starts it.
         .env(
             "DBUS_SYSTEM_BUS_ADDRESS",
-            format!("unix:path={}/no-bus", folder.display()),
+            format!("unix:path={}/bus", folder.display()),
         )
         .stderr(Stdio::piped());
     command
@@ -393,4 +398,70 @@ profile "tv" {
     assert!(answer.contains("\"tv\" is gone"), "{answer}");
     assert!(!stasis.tell(&["info"]).contains("Profile"));
     stasis.wait_for_log(&["dim", "undim", "new", "dim"]);
+}
+
+#[test]
+fn a_power_change_counts_only_if_it_changes_a_setting() {
+    let folder = Folder::new("power");
+    let upower = UPower::start(&folder.0.join("bus"));
+    let stasis = Stasis::start_in(
+        folder,
+        r#"
+step "dim" { at 500ms, run "echo dim >> $LOG", resume "echo undim >> $LOG" }
+on-battery { step "dim" { at 600ms, resume "echo low >> $LOG" } }
+profile "same" {
+  inherit false
+  step "dim" { at 500ms, run "echo same >> $LOG", resume "echo back >> $LOG" }
+}
+"#,
+    );
+    let on_battery = || stasis.tell(&["info"]).contains("On battery");
+    wait_for("the power source", || {
+        stasis.tell(&["info", "--json"]).contains(r#""power":"ac""#)
+    });
+    stasis.wait_for_log(&["dim"]);
+
+    upower.order(Order::Battery(true));
+    stasis.wait_for_log(&["dim", "undim", "dim"]);
+    assert!(on_battery());
+
+    // Neither a profile nor a reload forgets the battery.
+    stasis.tell(&["profile", "same"]);
+    stasis.wait_for_log(&["dim", "undim", "dim", "low", "same"]);
+    assert!(on_battery());
+    upower.order(Order::Battery(false));
+    wait_for("the plug", || !on_battery());
+    upower.order(Order::Battery(true));
+    wait_for("the battery", on_battery);
+    // Long enough for another countdown.
+    sleep(ms(800));
+    assert_eq!(stasis.log().len(), 5, "nothing changed for this profile");
+    for command in [&["profile", "none"] as &[&str], &["reload"]] {
+        stasis.tell(command);
+        let info = stasis.tell(&["info", "--json"]);
+        assert!(info.contains(r#""after_ms":600"#), "{info}");
+    }
+}
+
+#[test]
+fn trouble_with_upower_passes() {
+    let folder = Folder::new("upower");
+    let upower = UPower::start(&folder.0.join("bus"));
+    let stasis = Stasis::start_in(folder, "");
+    let on_battery = || stasis.tell(&["info"]).contains("On battery");
+
+    upower.order(Order::Fail);
+    wait_for("the message", || {
+        stasis.folder.messages().contains("couldn't ask UPower")
+    });
+    upower.order(Order::Battery(true));
+    wait_for("the battery after an error", on_battery);
+
+    upower.order(Order::Repeat(1000));
+    upower.order(Order::Battery(false));
+    wait_for("the plug after many signals", || !on_battery());
+
+    upower.order(Order::Stop);
+    upower.order(Order::Start(true));
+    wait_for("the battery after a restart", on_battery);
 }
