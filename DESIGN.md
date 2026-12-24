@@ -32,6 +32,7 @@ If a section is blank, ask. Don't invent a look. Delete sections that don't appl
 - **When logind is gone**, picked by an agent: "logind: not available, so Stasis can't lock before sleep". The compositor may still report locks.
 - **Clock times**, picked by an agent: "Paused until 7:05", keeping the time as typed. Mistakes show "Write it like 7:05 or 17:00". If `date` fails, say so.
 - **Gamepad messages**, picked by an agent: "gamepad: no permission to read some controllers in /dev/input" and "gamepad: couldn't listen for controllers: …".
+- **Games**, picked by an agent: "Extra games" for games you added, "umu" when only the runner is known and the app id until a Steam game has a name. Without a window list, "games and the apps in your config don't keep the computer awake".
 
 ## Feel (open)
 

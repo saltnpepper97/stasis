@@ -3,6 +3,7 @@
 pub mod apps;
 pub mod bus;
 pub(crate) mod gamepad;
+pub(crate) mod games;
 mod hyprland;
 pub mod idle;
 pub mod inhibitors;

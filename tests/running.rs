@@ -183,6 +183,7 @@ fn command(folder: &Folder, args: &[&str]) -> Command {
     command
         .args(args)
         .env("LOG", folder.join("log"))
+        .env("STASIS_TEST_GAME_DIR", folder.join("games"))
         .env("PATH", path)
         .env("XDG_RUNTIME_DIR", folder)
         .env("HOME", folder)
@@ -257,7 +258,10 @@ lock { at 4s, run "echo lock >> $LOG; sleep 1" }
 fn a_screen_turned_off_by_hand_comes_back_on_input() {
     let stasis = Stasis::start(
         "by-hand",
-        r#"screen-off { at 1h, run "echo off >> $LOG", resume "echo on >> $LOG" }"#,
+        r#"
+screen-off { at 1h, run "echo off >> $LOG", resume "echo on >> $LOG" }
+keep-awake { games false }
+"#,
     );
     assert_eq!(stasis.tell(&["run", "screen-off"]), "Running screen-off");
     stasis.wait_for_log(&["off"]);
@@ -370,6 +374,7 @@ fn only_the_settings_without_commands_need_screen_controls() {
         folder,
         r#"
 screen-off { at 1h }
+keep-awake { games false }
 on-battery { screen-off { run "echo off >> $LOG", resume "echo on >> $LOG" } }
 "#,
     );
@@ -1655,7 +1660,7 @@ fn stasis_hears_what_apps_ask_the_portal() {
 fn an_app_in_the_config_counts_while_it_has_a_window() {
     let config = r#"
 step "dim" { at 1s, run "echo dim >> $LOG" }
-keep-awake { inhibitors false, apps ["mpv"] }
+keep-awake { inhibitors false, games false, apps ["mpv"] }
 no-suspend { apps ["*handbrake*"] }
 profile "quiet" {
   keep-awake { apps [] }
@@ -2164,7 +2169,7 @@ lock { at 1h, run "true" }
 
 #[test]
 fn hyprland_reports_a_lock_that_stasis_did_not_start() {
-    let folder = Folder::new("hypr");
+    let folder = Folder::new("hyprland");
     folder.write_config(r#"lock { at 5m, run "false", resume "echo back >> $LOG" }"#);
     let compositor = Compositor::locked(&folder.0.join("wayland"));
     let stasis = Stasis::launch_with(folder, compositor);
@@ -2294,4 +2299,246 @@ suspend { at 1h, run "true" }
     stasis.wait_for_log(&["dim", "back", "dim"]);
     stasis.compositor.input();
     stasis.wait_for_log(&["dim", "back", "dim", "back"]);
+}
+
+struct Game(Child);
+
+impl Game {
+    fn start(folder: &Folder, name: &str, env: &[(&str, &str)]) -> Self {
+        let exe = folder.0.join("games").join(name);
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        if !exe.exists() {
+            std::fs::copy("/usr/bin/sleep", &exe).unwrap();
+        }
+        let mut play = Command::new(exe);
+        play.env_clear().envs(env.iter().copied()).arg("40");
+        // A concurrent fork can briefly inherit the copy's writing end.
+        let start = Instant::now();
+        loop {
+            match play.spawn() {
+                Ok(child) => return Self(child),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && start.elapsed() < PATIENCE =>
+                {
+                    sleep(ms(10))
+                }
+                Err(error) => panic!("couldn't start the game: {error}"),
+            }
+        }
+    }
+}
+
+impl Drop for Game {
+    fn drop(&mut self) {
+        self.0.kill().unwrap();
+        self.0.wait().unwrap();
+    }
+}
+
+#[test]
+fn a_game_lasts_until_its_last_process_exits() {
+    let folder = Folder::new("games");
+    let _bus = Bus::start(&folder.0.join("bus"));
+    let env = &[("LUTRIS_GAME_UUID", "123"), ("GAME_NAME", "Hades II")];
+    let first = Game::start(&folder, "one", env);
+    let browser = Game::start(&folder, "firefox", env);
+    let stasis = Stasis::start_in(
+        folder,
+        r#"
+keep-awake { inhibitors false, apps ["video"] }
+profile "off" { keep-awake { games false } }
+profile "quiet" { ignore { games ["12?"] } }
+suspend { at 1h, run "true" }
+"#,
+    );
+    let blame = || stasis.tell(&["blame"]);
+    let playing = || blame().matches("Hades II (Lutris)").count() == 1;
+    wait_for("the game at startup", playing);
+    stasis.compositor.open("launcher");
+    sleep(ms(450));
+    stasis.compositor.open("launcher");
+    sleep(ms(60));
+    let second = Game::start(&stasis.folder, "two", env);
+    sleep(ms(500));
+    drop(first);
+    sleep(ms(250));
+    assert!(playing(), "{}", blame());
+    stasis.tell(&["profile", "quiet"]);
+    assert!(blame().starts_with("Nothing"));
+    stasis.tell(&["profile", "none"]);
+    wait_for("the same game", playing);
+    drop(second);
+    wait_for("the game to end despite the browser", || {
+        blame().starts_with("Nothing")
+    });
+    drop(browser);
+    stasis.tell(&["profile", "off"]);
+    let _third = Game::start(&stasis.folder, "three", env);
+    stasis.compositor.open("video");
+    wait_for("the video", || blame().contains("video"));
+    sleep(ms(500));
+    assert!(!playing());
+    assert_eq!(stasis.compositor.window_lists(), 1);
+    stasis.tell(&["profile", "none"]);
+    wait_for("games to count again", playing);
+}
+
+#[test]
+fn a_window_can_be_the_only_sign_of_a_game() {
+    let stasis = Stasis::start(
+        "game-id",
+        r#"
+keep-awake { extra-games ["org.?.Game"] }
+suspend { at 1h, run "true" }
+"#,
+    );
+    let blame = || stasis.tell(&["blame"]);
+    stasis.compositor.open("steam_app_0");
+    let game = stasis.compositor.open("steam_app_42");
+    wait_for("Steam", || blame().contains("steam_app_42 (Steam)"));
+    let player = Game::start(&stasis.folder, "Hades II/play", &[("SteamAppId", "42")]);
+    stasis.compositor.open("other");
+    wait_for("the folder name", || blame().contains("Hades II (Steam)"));
+    assert_eq!(blame().matches("(Steam)").count(), 1);
+    stasis.compositor.close(game);
+    sleep(ms(350));
+    assert!(blame().contains("Hades II (Steam)"));
+    drop(player);
+    wait_for("the game to end", || blame().starts_with("Nothing"));
+    let extra = stasis.compositor.open("org.X.game");
+    wait_for("an extra game", || blame().contains("org.X.game"));
+    stasis.compositor.close(extra);
+    wait_for("the last window", || blame().starts_with("Nothing"));
+}
+
+fn itch(folder: &Folder, name: &str, kind: &str) -> Game {
+    let install = folder.0.join("games").join(name);
+    let dir = install.join(".itch");
+    std::fs::create_dir_all(&dir).unwrap();
+    let receipt = format!(r#"{{"game":{{"classification":"{kind}","title":"{name}"}}}}"#);
+    let mut gzip = Command::new("gzip")
+        .arg("-c")
+        .stdin(Stdio::piped())
+        .stdout(std::fs::File::create(dir.join("receipt.json.gz")).unwrap())
+        .spawn()
+        .unwrap();
+    gzip.stdin
+        .take()
+        .unwrap()
+        .write_all(receipt.as_bytes())
+        .unwrap();
+    assert!(gzip.wait().unwrap().success());
+    Game::start(
+        folder,
+        &format!("{name}/bin/play"),
+        &[("ITCHIO_APP", "1"), ("UMU_ID", "test")],
+    )
+}
+
+#[test]
+fn games_off_never_looks_even_when_apps_need_the_list() {
+    let folder = Folder::new("scans");
+    write_program(&folder, "gzip", "echo scan >> \"$LOG\"; exec gzip -dc");
+    let _game = itch(&folder, "Custom", "game");
+    let stasis = Stasis::start_in(
+        folder,
+        r#"
+keep-awake { apps ["video"], games false, media false }
+profile "play" { keep-awake { games true } }
+suspend { at 1h, run "true" }
+"#,
+    );
+    stasis.compositor.open("video");
+    wait_for("the video", || stasis.tell(&["blame"]).contains("video"));
+    sleep(ms(600));
+    assert!(stasis.log().is_empty());
+    stasis.tell(&["profile", "play"]);
+    wait_for("the Itch game", || {
+        stasis.tell(&["blame"]).contains("Custom (Itch)")
+    });
+    let _tool = itch(&stasis.folder, "Tool", "tool");
+    sleep(ms(1200));
+    assert_eq!(stasis.log(), ["scan"]);
+    stasis.compositor.open("video");
+    stasis.wait_for_log(&["scan", "scan", "scan"]);
+    sleep(ms(350));
+    assert_eq!(stasis.log().len(), 3);
+    let blame = stasis.tell(&["blame"]);
+    assert!(
+        blame.contains("Custom (Itch)") && !blame.contains("Tool") && !blame.contains("umu"),
+        "{blame}"
+    );
+}
+
+#[test]
+fn games_need_a_window_list() {
+    let folder = Folder::new("no-games");
+    folder.write_config(r#"suspend { at 1h, run "true" }"#);
+    let _game = Game::start(&folder, "One/play", &[("SteamAppId", "42")]);
+    let compositor = Compositor::with(&folder.0.join("wayland"), 2, None);
+    let stasis = Stasis::launch_with(folder, compositor);
+    stasis.wait_until_ready();
+    wait_for("the message", || {
+        stasis.folder.messages().contains("windows: games")
+    });
+    stasis.tell(&["reload"]);
+    sleep(ms(500));
+    assert_eq!(
+        stasis
+            .folder
+            .messages()
+            .matches("doesn't say which windows are open")
+            .count(),
+        1
+    );
+    assert!(stasis.tell(&["blame"]).starts_with("Nothing"));
+}
+
+#[test]
+fn one_game_can_match_its_program_folder_and_window() {
+    let folder = Folder::new("extra");
+    let _game = Game::start(&folder, "Bottle/Example", &[]);
+    let _other = Game::start(&folder, "Bottle/other", &[]);
+    let path = folder.0.join("games/Bottle");
+    let config = format!(
+        r#"
+keep-awake {{ extra-games ["{}", "example"] }}
+profile "quiet" {{ ignore {{ games ["{}"] }} }}
+suspend {{ at 1h, run "true" }}
+"#,
+        path.display(),
+        path.display()
+    );
+    let stasis = Stasis::start_in(folder, &config);
+    let blame = || stasis.tell(&["blame"]);
+    wait_for("the extra game", || {
+        blame().contains("Example (Extra games)")
+    });
+    stasis.compositor.open("example");
+    sleep(ms(450));
+    assert_eq!(blame().matches("Extra games").count(), 1, "{}", blame());
+    stasis.tell(&["profile", "quiet"]);
+    assert!(blame().starts_with("Nothing"), "{}", blame());
+}
+
+#[test]
+fn a_stuck_gzip_cannot_hold_up_other_games() {
+    let folder = Folder::new("slow-itch");
+    write_program(&folder, "gzip", "echo reading >> \"$LOG\"; exec sleep 4");
+    let _itch = itch(&folder, "One", "game");
+    let _steam = Game::start(&folder, "Two/play", &[("SteamAppId", "42")]);
+    let stasis = Stasis::start_in(
+        folder,
+        r#"
+keep-awake { media false }
+suspend { at 1h, run "true" }
+"#,
+    );
+    stasis.wait_for_log(&["reading"]);
+    let started = Instant::now();
+    wait_for("the other game", || {
+        stasis.tell(&["blame"]).contains("Two (Steam)")
+    });
+    assert!(started.elapsed() < ms(3000));
 }

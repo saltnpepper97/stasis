@@ -776,3 +776,29 @@ profile "play" { keep-awake { gamepad true } }
     assert!(!counts(&on_battery(None)));
     assert!(counts(&on_battery(Some("play"))));
 }
+
+#[test]
+fn games_count_by_default_and_profiles_replace_both_lists() {
+    let config = load(
+        "games",
+        r#"
+keep-awake { extra-games ["Foo?", "/games/bar"] }
+ignore { games ["aseprite"] }
+profile "off" { keep-awake { games false, extra-games [] }, ignore { games ["Steam"] } }
+"#,
+    )
+    .unwrap();
+    let main = config.settings(&Mode::default());
+    assert!(main.keep_awake.games);
+    assert_eq!(main.keep_awake.extra_games, ["Foo?", "/games/bar"]);
+    assert_eq!(main.ignore.games, ["aseprite"]);
+    let off = config.settings(&with_profile("off"));
+    assert!(!off.keep_awake.games && off.keep_awake.extra_games.is_empty());
+    assert_eq!(off.ignore.games, ["Steam"]);
+    for bad in [
+        r#"ignore { games [" "] }"#,
+        r#"keep-awake { extra-games [""] }"#,
+    ] {
+        assert!(load("empty-game", bad).is_err());
+    }
+}

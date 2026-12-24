@@ -8,15 +8,20 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 
 use crate::config::Settings;
+use crate::game::{self, Game};
 use crate::manager::{Blocks, Event, Holder, Source};
 use crate::pattern;
 use crate::sources::media::{self, Sound, Stream};
-use crate::sources::{gamepad, windows};
+use crate::sources::{gamepad, games, windows};
 
 #[derive(Default)]
 pub struct Watches {
     /// The apps with a window open.
-    windows: Watch<Vec<String>>,
+    windows: Watch<Option<Vec<String>>>,
+    games: Watch<Vec<Game>>,
+    scan: Option<mpsc::Sender<()>>,
+    extra: Option<Vec<String>>,
+    games_changed: bool,
     media: Watch<Vec<Stream>>,
     gamepad: Watch<Option<gamepad::Input>>,
     delay: tokio::sync::watch::Sender<Duration>,
@@ -28,7 +33,13 @@ impl Watches {
     pub fn follow(&mut self, settings: &Settings, shortest: Option<Duration>) {
         let (keep_awake, no_suspend) = (&settings.keep_awake, &settings.no_suspend);
         let apps = !keep_awake.apps.is_empty() || !no_suspend.apps.is_empty();
-        self.windows.follow(apps, windows::watch);
+        self.windows
+            .follow(apps || keep_awake.games, windows::watch);
+        let extra = keep_awake.games.then(|| keep_awake.extra_games.clone());
+        if extra != self.extra {
+            self.extra = extra;
+            self.follow_games();
+        }
         let media = keep_awake.media || !no_suspend.media.is_empty();
         self.media.follow(media, media::watch);
         // Read queued input well before even the earliest warning.
@@ -40,9 +51,45 @@ impl Watches {
         });
     }
 
+    fn follow_games(&mut self) {
+        self.games.stop();
+        self.scan = None;
+        if let Some(extra) = &self.extra
+            && self.windows.now.is_some()
+        {
+            let (scan, news) = mpsc::channel(1);
+            self.games
+                .follow(true, |sender| games::watch(news, sender, extra.clone()));
+            self.scan = Some(scan);
+            self.look();
+        }
+    }
+
+    fn look(&self) {
+        if let Some(scan) = &self.scan {
+            // One look covers all the windows that opened together.
+            let _ = scan.try_send(());
+        }
+    }
+
+    /// Waits for news, and says what it means with some settings.
     pub async fn changed(&mut self, settings: &Settings) -> Event {
+        if std::mem::take(&mut self.games_changed) {
+            return self.held(Source::Game, settings);
+        }
         tokio::select! {
-            () = self.windows.changed() => self.held(Source::Window, settings),
+            () = self.windows.changed() => {
+                if self.extra.is_some() {
+                    if self.windows.now.is_none() || self.scan.is_none() {
+                        self.follow_games();
+                    } else {
+                        self.look();
+                    }
+                    self.games_changed = true;
+                }
+                self.held(Source::Window, settings)
+            }
+            () = self.games.changed() => self.held(Source::Game, settings),
             () = self.media.changed() => self.held(Source::Media, settings),
             () = self.gamepad.changed() => self.input().unwrap(),
         }
@@ -60,9 +107,36 @@ impl Watches {
         let mut events = vec![
             self.held(Source::Window, settings),
             self.held(Source::Media, settings),
+            self.held(Source::Game, settings),
         ];
         events.extend(self.input());
         events
+    }
+
+    fn playing(&self, settings: &Settings) -> Vec<Holder> {
+        let extra = &settings.keep_awake.extra_games;
+        let windows = self
+            .windows
+            .now
+            .iter()
+            .flatten()
+            .filter_map(|app| game::window(app, extra));
+        // Prefer the game's own name to its window id. Ignoring its folder
+        // must also rule out a second process or a window with the same id.
+        let mut found = self.games.now.clone();
+        found.extend(windows);
+        let mut holders = Vec::new();
+        for (i, game) in found.iter().enumerate() {
+            if found[..i].iter().any(|other| game.same(other))
+                || found[i..]
+                    .iter()
+                    .any(|other| game.same(other) && other.matches(&settings.ignore.games))
+            {
+                continue;
+            }
+            holders.push(Holder::new(&game.name, game.launcher, Blocks::Everything));
+        }
+        holders
     }
 
     /// What one source holds off.
@@ -70,9 +144,10 @@ impl Watches {
         let mut holders = Vec::new();
         let found: Vec<_> = match source {
             Source::Window => {
-                let apps = self.windows.now.iter();
+                let apps = self.windows.now.iter().flatten();
                 apps.filter_map(|app| window(app, settings)).collect()
             }
+            Source::Game if settings.keep_awake.games => self.playing(settings),
             Source::Media => {
                 let streams = self.media.now.iter();
                 streams
@@ -141,15 +216,19 @@ impl<T: Default> Default for Watch<T> {
 }
 
 impl<T: Default> Watch<T> {
+    fn stop(&mut self) {
+        if let Some((task, _)) = self.task.take() {
+            task.abort();
+        }
+        self.now = T::default();
+    }
+
     fn follow<F>(&mut self, is_needed: bool, watch: impl FnOnce(UnboundedSender<T>) -> F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
         if !is_needed {
-            if let Some((task, _)) = self.task.take() {
-                task.abort();
-            }
-            self.now = T::default();
+            self.stop();
         } else if self
             .task
             .as_ref()

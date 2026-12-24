@@ -51,6 +51,11 @@ keep-awake {
   media true
   // Using a controller counts as input. Remove the "!" to ignore it.
   ! gamepad false
+  // Games count by default if your compositor lists open windows. Set this
+  // to false to stop looking for games.
+  ! games true
+  // For a game Stasis misses, give its program name, app id or folder.
+  ! extra-games ["my-game", "/home/me/Games/My Bottle"]
 }
 
 // These only hold off suspend, for work that shouldn't be cut short.
@@ -64,6 +69,8 @@ keep-awake {
 // shows.
 ignore {
   ! media ["cava"]
+  // A game name, id, launcher or folder. Steam also sells tools.
+  ! games ["aseprite"]
   // Sound that comes from another device, such as with AirPlay.
   remote-media true
 }
