@@ -88,6 +88,14 @@ pub fn window(app: &str, extra: &[String]) -> Option<Game> {
     })
 }
 
+#[derive(serde::Deserialize)]
+pub struct Receipt {
+    classification: String,
+    title: String,
+    #[serde(default)]
+    id: u64,
+}
+
 /// Only borrowed for the decision. Neither file goes into the watch.
 pub struct Process<'a> {
     pub exe: &'a Path,
@@ -107,7 +115,11 @@ impl Process<'_> {
         fields(self.env).find_map(|pair| pair.strip_prefix(key)?.strip_prefix('='))
     }
 
-    pub fn game(&self, extra: &[String]) -> Option<Game> {
+    pub fn game(
+        &self,
+        extra: &[String],
+        receipt: impl FnOnce(&Path) -> Option<Receipt>,
+    ) -> Option<Game> {
         let mut args = fields(self.args);
         let first = args.next()?;
         let exe = basename(self.exe).to_ascii_lowercase();
@@ -153,7 +165,14 @@ impl Process<'_> {
         };
         // Itch also runs tools through umu.
         if self.value("ITCHIO_APP").is_some() {
-            return None;
+            let game = receipt(&program)?;
+            let id = if game.id == 0 {
+                String::new()
+            } else {
+                game.id.to_string()
+            };
+            return (game.classification == "game" && !game.title.is_empty())
+                .then(|| make("Itch", &id, &game.title));
         }
         if matches!(exe.as_str(), "java" | "javaw" | "java.exe" | "javaw.exe") {
             if args
@@ -293,7 +312,7 @@ mod tests {
             args: line.as_bytes(),
             env: env.as_bytes(),
         }
-        .game(&[])
+        .game(&[], |_| None)
     }
 
     #[test]
@@ -411,20 +430,42 @@ mod tests {
             args: b"sh\0./play",
             env: b"",
         };
-        assert_eq!(process.game(extra).unwrap().name, "play");
+        assert_eq!(process.game(extra, |_| None).unwrap().name, "play");
         let other = Process {
             exe: Path::new("/games/Older/play"),
             args: b"play",
             ..process
         };
-        assert!(other.game(extra).is_none());
-        assert!(other.game(&["pl?Y".into()]).is_some());
+        assert!(other.game(extra, |_| None).is_none());
+        assert!(other.game(&["pl?Y".into()], |_| None).is_some());
         let wine = Process {
             exe: Path::new("/bin/wine64"),
             args: br"C:\play.exe",
             env: b"WINEPREFIX=/games/Old",
             ..process
         };
-        assert!(wine.game(extra).is_some());
+        assert!(wine.game(extra, |_| None).is_some());
+    }
+
+    #[test]
+    fn itch_decides_alone_even_through_umu() {
+        let process = Process {
+            exe: Path::new("/bin/wine"),
+            cwd: Path::new("/custom"),
+            args: b"wine\0Tool.exe",
+            env: b"ITCHIO_APP=1\0UMU_ID=x\0SteamAppId=1",
+        };
+        assert!(process.game(&["*".into()], |_| None).is_none());
+        for kind in ["tool", "game"] {
+            let game = process.game(&[], |path| {
+                assert_eq!(path, Path::new("/custom/Tool.exe"));
+                Some(Receipt {
+                    classification: kind.into(),
+                    title: "One".into(),
+                    id: 123,
+                })
+            });
+            assert_eq!(game.map(|g| g.name), (kind == "game").then(|| "One".into()));
+        }
     }
 }

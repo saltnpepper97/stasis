@@ -4,19 +4,21 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
-
+use std::path::Path;
+use std::process::Stdio;
 use std::time::Duration;
 
+use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
 use rustix::process::{Pid, PidfdFlags, getuid, pidfd_open};
-use tokio::io::{Interest, unix::AsyncFd};
-
+use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest, unix::AsyncFd};
+use tokio::process::Command;
 use tokio::sync::mpsc::{Receiver, UnboundedSender};
 use tokio::task::{JoinSet, spawn_blocking};
 use tokio::time::timeout;
 
-use crate::game::{Game, Process};
+use crate::game::{Game, Process, Receipt};
 
 pub async fn watch(
     mut windows: Receiver<()>,
@@ -26,7 +28,7 @@ pub async fn watch(
     let mut running = BTreeMap::new();
     let mut exits = JoinSet::new();
     loop {
-        // An exit mustn't cancel a scan, or have to wait for it.
+        // An exit mustn't cancel a scan, or have to wait for gzip.
         let next = next_scan(&mut windows, &games, &extra);
         tokio::pin!(next);
         let found = loop {
@@ -120,7 +122,7 @@ fn scan(extra: &[String], games: &UnboundedSender<Vec<Game>>) -> Vec<(Pid, Owned
                 args: &read(File::open(dir.join("cmdline")).ok()?)?,
                 env: &read(File::open(dir.join("environ")).ok()?)?,
             };
-            let game = process.game(extra)?;
+            let game = process.game(extra, receipt)?;
             Some((pid, fd, game))
         })
         .collect()
@@ -136,4 +138,88 @@ fn read(file: File) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
     (bytes.len() as u64 <= LIMIT).then_some(bytes)
+}
+
+fn receipt(program: &Path) -> Option<Receipt> {
+    // A working folder alone isn't evidence. A script or a Wine target can
+    // point outside it, even through a symlink.
+    let program = program.canonicalize().ok()?;
+    let file = program.ancestors().skip(1).find_map(|folder| {
+        let path = folder.join(".itch/receipt.json.gz");
+        openat2(
+            CWD,
+            path,
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )
+        .ok()
+    })?;
+    // Open only the regular file we checked, even if the path changes.
+    let file = File::from(file);
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let bytes = read(File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?)?;
+    tokio::runtime::Handle::current()
+        .block_on(async { timeout(Duration::from_secs(1), unpack(bytes)).await.ok()? })
+}
+
+async fn unpack(bytes: Vec<u8>) -> Option<Receipt> {
+    #[derive(serde::Deserialize)]
+    struct Install {
+        game: Receipt,
+    }
+
+    let mut gzip = Command::new("gzip")
+        .arg("-dc")
+        .env_remove("GZIP")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let mut input = gzip.stdin.take()?;
+    let mut output = gzip.stdout.take()?.take(LIMIT + 1);
+    let mut json = Vec::new();
+    let write = async move { input.write_all(&bytes).await };
+    let read = async {
+        if output.read_to_end(&mut json).await? as u64 > LIMIT {
+            return Err(std::io::Error::other("receipt too big"));
+        }
+        Ok(())
+    };
+    let (_, _, status) = tokio::try_join!(write, read, gzip.wait()).ok()?;
+    if !status.success() {
+        return None;
+    }
+    Some(serde_json::from_slice::<Install>(&json).ok()?.game)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn a_receipt_cannot_lead_elsewhere_or_be_too_large() {
+        let folder = std::env::temp_dir().join(format!("stasis-{}-itch", std::process::id()));
+        let install = folder.join("install");
+        let program = install.join("game");
+        let receipt_path = install.join(".itch/receipt.json.gz");
+        fs::create_dir_all(install.join(".itch")).unwrap();
+        fs::write(&program, "").unwrap();
+        let other = folder.join("other");
+        fs::write(&other, "wrong").unwrap();
+        symlink(&other, &receipt_path).unwrap();
+        assert!(receipt(&program).is_none());
+        fs::remove_file(&receipt_path).unwrap();
+        File::create(&receipt_path)
+            .unwrap()
+            .set_len(LIMIT + 1)
+            .unwrap();
+        assert!(receipt(&program).is_none());
+        fs::remove_dir_all(folder).unwrap();
+    }
 }
