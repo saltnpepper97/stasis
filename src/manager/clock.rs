@@ -57,9 +57,12 @@ impl Clock {
             .min()
     }
 
-    /// There has been no input since `last_input`.
+    /// There has been no input since `last_input`. The earliest time stands
+    /// until there is input, as some signals only count from when Stasis asked
+    /// for them.
     pub fn idle(&mut self, last_input: Instant) {
-        self.idle_since = Some(last_input);
+        let earliest = self.idle_since.map_or(last_input, |at| at.min(last_input));
+        self.idle_since = Some(earliest);
     }
 
     /// There was input. Returns the steps to resume. On the lock screen that
@@ -106,8 +109,8 @@ impl Clock {
         Some(self.run(lock))
     }
 
-    /// Runs a step ahead of its time, if there is one with this name. Its turn
-    /// in the countdown is then skipped.
+    /// Runs a step ahead of its time, if there is one with this name. A custom
+    /// step then skips its turn in the countdown.
     pub fn run_now(&mut self, name: &StepName) -> Option<StepName> {
         let step = self.steps.iter().position(|s| s.name == *name)?;
         Some(self.run(step))
@@ -148,12 +151,17 @@ impl Clock {
     fn upcoming(&self) -> Option<(usize, Instant)> {
         // `None` is less than any time, so `max` ignores a missing `not_before`.
         let start = Some(self.idle_since?).max(self.not_before)?;
-        // Running a step twice without a resume in between could, for one, save
-        // the dimmed brightness as the usual one.
         let due = self.plan().iter().skip(self.done);
-        let place = self.done + due.take_while(|due| self.ran.contains(&due.step)).count();
+        let place = self.done + due.take_while(|due| self.is_spent(due.step)).count();
         // A time too far away to represent never comes.
         Some((place, start.checked_add(self.plan().get(place)?.after)?))
+    }
+
+    /// Whether a step must not run again before its resume. A custom one could
+    /// save the dimmed brightness as the usual one. The built-in ones are safe
+    /// to repeat, and the compositor may have turned the screen back on.
+    fn is_spent(&self, step: usize) -> bool {
+        self.ran.contains(&step) && matches!(self.steps[step].name, StepName::Custom(_))
     }
 
     pub fn is_counting(&self) -> bool {

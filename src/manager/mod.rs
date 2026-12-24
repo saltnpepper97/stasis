@@ -1096,4 +1096,40 @@ mod tests {
         assert_eq!(desk.done(), []);
         assert_eq!(desk.manager.state(), State::Counting);
     }
+
+    // A new idle signal counts from when Stasis asked for it, not from input.
+    #[test]
+    fn a_second_idle_signal_does_not_put_off_the_lock() {
+        let mut desk = spec_desk();
+        desk.wait_until(200).send(Event::StepRequested(dim()));
+        let last_input = desk.at(200);
+        desk.wait_until(201).send(Event::Idle { last_input });
+        assert_eq!(
+            desk.wait_until(300).done(),
+            [(200, Run(dim())), (300, Run(Lock))]
+        );
+    }
+
+    #[test]
+    fn the_earliest_idle_time_counts_whichever_signal_comes_first() {
+        let mut desk = spec_desk();
+        desk.wait_until(100).send(Event::Active);
+        for second in [102, 100] {
+            let last_input = desk.at(second);
+            desk.wait_until(105).send(Event::Idle { last_input });
+        }
+        assert_eq!(desk.wait_until(340).done(), [(340, Run(dim()))]);
+    }
+
+    // The compositor may have turned it back on without Stasis noticing.
+    #[test]
+    fn a_screen_turned_off_by_hand_is_turned_off_again_at_its_time() {
+        let mut desk = Desk::new(&[(ScreenOff, 60)]);
+        desk.send(Event::StepRequested(ScreenOff));
+        assert_eq!(
+            desk.wait_until(90).done(),
+            [(0, Run(ScreenOff)), (60, Run(ScreenOff))]
+        );
+        assert_eq!(desk.input().done(), [(90, Resume(ScreenOff))]);
+    }
 }

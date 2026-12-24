@@ -154,8 +154,9 @@ async fn talk(
             Ok(request) => {
                 let stop = request == Request::Stop {};
                 if stop {
-                    // Afterwards there is nobody left to say it.
-                    say(&mut to, &Reply::done()).await?;
+                    // Afterwards there is nobody left to say it. Whoever asked
+                    // may be gone already, and still wants Stasis to stop.
+                    let _ = say(&mut to, &Reply::done()).await;
                 }
                 let (sender, reply) = oneshot::channel();
                 let _ = asked.send((request, sender));
@@ -430,5 +431,22 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let read = stream.try_read(&mut [0; 10]);
         assert_eq!(read.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[tokio::test]
+    async fn stop_works_even_if_nobody_waits_for_the_answer() {
+        let folder = Folder::new("stop");
+        std::fs::create_dir(&folder.0).unwrap();
+        let (sender, mut asked) = mpsc::unbounded_channel::<Asked>();
+        let (_states, state) = watch::channel(String::new());
+        let mut stream = BlockingStream::connect({
+            tokio::spawn(super::serve(listen(&folder.0).unwrap(), sender, state));
+            path_in(&folder.0)
+        })
+        .unwrap();
+        stream.write_all(b"{\"cmd\":\"stop\"}\n").unwrap();
+        drop(stream);
+        let request = tokio::time::timeout(Duration::from_secs(1), asked.recv()).await;
+        assert_eq!(request.unwrap().unwrap().0, Request::Stop {});
     }
 }

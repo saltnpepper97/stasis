@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::commands::{Job, Runner, Work};
 use crate::config::{self, Config, StepConfig};
-use crate::manager::{Action, Event, Manager, SleepRules};
+use crate::manager::{Action, Event, Manager, SleepRules, State};
 use crate::protocol::{Info, Reply, Request};
 use crate::socket::{self, OpenError};
 use crate::sources::logind;
@@ -161,6 +161,11 @@ fn answer(request: Request, manager: &Manager, now: Instant) -> (Option<Event>, 
             (Some(Event::Unpaused), Reply::paused(false))
         }
         Request::Toggle {} => (Some(Event::Paused { until: None }), Reply::paused(true)),
+        Request::Run { step }
+            if step == StepName::Lock.as_str() && manager.state() == State::Locked =>
+        {
+            (None, Reply::error("the screen is already locked"))
+        }
         Request::Run { step } => match manager.steps().iter().find(|s| s.name.as_str() == step) {
             Some(step) => (Some(Event::StepRequested(step.name.clone())), Reply::done()),
             None => (
@@ -321,5 +326,16 @@ mod tests {
             answer(Request::Toggle {}, &manager, now),
             (Some(Event::Unpaused), Reply::paused(false))
         );
+
+        // Saying that it runs would be wrong, as a second locker never starts.
+        manager.handle(Event::LockedHint { locked: true }, now);
+        let (event, reply) = answer(
+            Request::Run {
+                step: "lock".into(),
+            },
+            &manager,
+            now,
+        );
+        assert_eq!((event, reply.ok), (None, false));
     }
 }

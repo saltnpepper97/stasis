@@ -28,7 +28,7 @@ pub enum Request {
         step: String,
     },
     /// After the reply comes the state, and then the new state whenever it
-    /// changes.
+    /// changes, until the other side closes its half of the connection.
     Subscribe {},
     Stop {},
 }

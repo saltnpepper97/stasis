@@ -15,9 +15,10 @@ When a decision changes, add a new entry and mark the old one "Replaced by" with
 
 -->
 
-## 2026-12-24: A step that already ran is skipped until you are back
+## 2026-12-24: A custom step that already ran is skipped until you are back
 
 - **Why:** `stasis run dim` followed by the countdown would dim twice. `brightnessctl -s` would then save the dimmed brightness as the usual one. The spec says the same: steps that already ran don't run again until you come back
+- **Except:** `screen-off` and `suspend` run again at their time after `stasis run`. They are safe to repeat, and the compositor may have turned the screen back on by itself
 - **Also:** `stasis run lock` is a real lock. After `stasis run`, Stasis looks for input after 1 second instead of 5, so a screen turned off by hand comes back
 - **Cost:** `stasis run screen-off` while you keep moving the mouse without a 1-second break leaves the screen off until there is one
 - **Decided by:** agent, except that `stasis run lock` is a real lock, which the owner agreed to
