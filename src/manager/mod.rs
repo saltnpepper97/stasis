@@ -1459,7 +1459,7 @@ mod tests {
 
     #[test]
     fn a_step_that_ran_does_not_warn_again() {
-        let mut desk = Desk::new(&[(ScreenOff, 60)]);
+        let mut desk = Desk::new(&[(ScreenOff, 60), (Suspend, 600)]);
         let mut steps = desk.manager.steps().to_vec();
         steps[0].warn = Some(Duration::from_secs(10));
         let rules = SleepRules {

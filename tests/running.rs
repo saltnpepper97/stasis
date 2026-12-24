@@ -734,7 +734,9 @@ fn a_slow_notification_service_holds_up_nothing() {
     assert!(warned.elapsed() < ms(1500), "the step waited");
     assert!(stasis.tell(&["info"]).contains("Idle"));
 
-    // It answers only after the step ran, and must not stay open.
+    // It answers long after the step ran, and must not stay open.
+    sleep(ms(5200));
+    assert!(stasis.folder.messages().contains("doesn't answer"));
     assert!(notifications.is_quiet());
     notifications.answers(true);
     assert_eq!(notifications.next(), Notice::Closed(7));
@@ -760,6 +762,7 @@ step "early" { at 2s, run "true", warn { before 500ms, message "early" } }
     assert_eq!(notifications.next(), shown("own", "late", 3_599_000));
     assert_eq!(notifications.next(), shown("stasis", "early", 500));
     assert_eq!(notifications.next(), Notice::Closed(8));
+    sleep(ms(300));
     assert!(notifications.is_quiet());
     stasis.tell(&["stop"]);
     assert_eq!(notifications.next(), Notice::Closed(7));
