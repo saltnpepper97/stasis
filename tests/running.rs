@@ -358,3 +358,39 @@ step "new" { at 1s, run "echo new >> $LOG", resume "echo back >> $LOG" }
     stasis.wait_for_log(&["dim", "undim", "new", "back"]);
     stasis.wait_for_log(&["dim", "undim", "new", "back", "new"]);
 }
+
+#[test]
+fn a_profile_changes_the_steps_until_it_is_gone() {
+    let main = r#"step "dim" { at 500ms, run "echo dim >> $LOG", resume "echo undim >> $LOG" }"#;
+    let profile = r#"
+profile "tv" {
+  step "dim" { enabled false }
+  step "new" { at 1s, run "echo new >> $LOG" }
+}
+"#;
+    let stasis = Stasis::start("profile", &format!("{main}{profile}"));
+    let lines = stasis.watch();
+    stasis.wait_for_log(&["dim"]);
+    while lines.recv_timeout(ms(300)).is_ok() {}
+
+    assert!(!stasis.ask(&["profile", "gone"]).status.success());
+    assert_eq!(stasis.tell(&["profile"]).trim(), "none (in use)\ntv");
+    assert!(lines.recv_timeout(ms(300)).is_err(), "nothing changed");
+
+    let answer = stasis.tell(&["profile", "tv"]);
+    assert!(answer.contains("Steps: new at 1s"), "{answer}");
+    let line = lines.recv_timeout(PATIENCE).unwrap();
+    assert!(line.contains(r#""profile":"tv""#), "{line}");
+    stasis.wait_for_log(&["dim", "undim", "new"]);
+    while lines.recv_timeout(ms(300)).is_ok() {}
+
+    // Asking for the same one again doesn't start another countdown.
+    stasis.tell(&["profile", "tv"]);
+    assert!(lines.recv_timeout(ms(300)).is_err(), "nothing changed");
+
+    stasis.folder.write_config(main);
+    let answer = stasis.tell(&["reload"]);
+    assert!(answer.contains("\"tv\" is gone"), "{answer}");
+    assert!(!stasis.tell(&["info"]).contains("Profile"));
+    stasis.wait_for_log(&["dim", "undim", "new", "dim"]);
+}

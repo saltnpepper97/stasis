@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use kugi::{Code, Data, Item, Label, Span, Style};
+use kugi::{Code, Data, Item, Label, Span, Style, Table};
 use serde::{Deserialize, Deserializer, de::Error};
 
 use crate::step::StepName;
@@ -11,14 +11,40 @@ use crate::text::show_steps;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Config {
-    /// In file order.
-    pub steps: Vec<StepConfig>,
-    pub sleep: Sleep,
+    /// What applies without a profile.
+    main: Settings,
+    /// What applies with each profile, main settings included.
+    profiles: Vec<(String, Settings)>,
     /// Problems that didn't stop the config from loading.
     pub warnings: Vec<String>,
 }
 
 impl Config {
+    /// The settings with a profile. Without one, or if it doesn't exist, the
+    /// main ones.
+    pub fn settings(&self, profile: Option<&str>) -> &Settings {
+        let mut profiles = self.profiles.iter();
+        let found = profiles.find(|(name, _)| Some(name.as_str()) == profile);
+        found.map_or(&self.main, |(_, settings)| settings)
+    }
+
+    pub fn has_profile(&self, name: &str) -> bool {
+        self.profiles().any(|profile| profile == name)
+    }
+
+    pub fn profiles(&self) -> impl Iterator<Item = &str> {
+        self.profiles.iter().map(|(name, _)| name.as_str())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Settings {
+    /// In file order.
+    pub steps: Vec<StepConfig>,
+    pub sleep: Sleep,
+}
+
+impl Settings {
     /// The steps that run by themselves in one line, in that order.
     pub fn order(&self) -> String {
         let mut steps: Vec<_> = self.steps.iter().filter(|step| step.enabled).collect();
@@ -28,22 +54,11 @@ impl Config {
 }
 
 /// What to do around any sleep, whoever started it.
-#[derive(Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields, default)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Sleep {
     pub lock_first: bool,
     pub before: Option<String>,
     pub after: Option<String>,
-}
-
-impl Default for Sleep {
-    fn default() -> Self {
-        Self {
-            lock_first: true,
-            before: None,
-            after: None,
-        }
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -57,42 +72,81 @@ pub struct StepConfig {
     pub enabled: bool,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-struct File {
+/// Settings as written, in the file itself or in a profile. Later layers
+/// change only what they mention.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields, default)]
+struct Layer {
     lock: Option<Block>,
     screen_off: Option<Block>,
-    suspend: Option<Block<Option<String>>>,
-    #[serde(default)]
+    suspend: Option<Block>,
     step: Vec<(String, Block)>,
-    #[serde(default)]
-    sleep: Sleep,
+    sleep: SleepBlock,
+    /// Only in the file itself.
+    profile: Vec<(String, Layer)>,
+    /// Only in a profile.
+    inherit: Option<bool>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Block<R = String> {
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct Block {
     #[serde(deserialize_with = "some_time")]
-    at: Duration,
-    run: R,
+    at: Option<Duration>,
+    run: Option<String>,
     resume: Option<String>,
-    #[serde(default = "yes")]
-    enabled: bool,
+    enabled: Option<bool>,
 }
 
-fn yes() -> bool {
-    true
+#[derive(Clone, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields, default)]
+struct SleepBlock {
+    lock_first: Option<bool>,
+    before: Option<String>,
+    after: Option<String>,
 }
 
-impl<R: Into<Option<String>>> Block<R> {
-    fn named(self, name: StepName) -> StepConfig {
-        StepConfig {
-            name,
-            at: self.at,
-            run: self.run.into(),
-            resume: self.resume,
-            enabled: self.enabled,
+/// A step as one layer has it, and where that is.
+#[derive(Clone)]
+struct Written {
+    name: StepName,
+    place: Span,
+    block: Block,
+}
+
+impl Written {
+    /// Changes what a later layer mentions.
+    fn change(&mut self, later: Written) {
+        let Block {
+            at,
+            run,
+            resume,
+            enabled,
+        } = later.block;
+        let block = &mut self.block;
+        block.at = at.or(block.at);
+        block.run = run.or(block.run.take());
+        block.resume = resume.or(block.resume.take());
+        block.enabled = enabled.or(block.enabled);
+    }
+
+    fn finish(self) -> Result<StepConfig, kugi::Error> {
+        let Self { name, place, block } = self;
+        let missing = |setting: &str, example: &str| {
+            let message = format!("{name} needs {setting}");
+            mistake(message, place).with_hint(format!("add something like {setting} {example}"))
+        };
+        let at = block.at.ok_or_else(|| missing("at", "5m"))?;
+        if block.run.is_none() && name != StepName::Suspend {
+            return Err(missing("run", "\"a command\""));
         }
+        Ok(StepConfig {
+            name,
+            at,
+            run: block.run,
+            resume: block.resume,
+            enabled: block.enabled.unwrap_or(true),
+        })
     }
 }
 
@@ -100,73 +154,186 @@ impl<R: Into<Option<String>>> Block<R> {
 /// lock, for one.
 const RESERVED: [StepName; 3] = [StepName::Lock, StepName::ScreenOff, StepName::Suspend];
 
+/// What `stasis profile` calls the main settings.
+pub const NO_PROFILE: &str = "none";
+
 fn reserved(name: &str, place: Span) -> kugi::Error {
     let message = format!("the name \"{name}\" is reserved for the built-in step");
-    kugi::Error::new(Code::BadValue, message, Label::new(place)).with_hint(format!(
-        "write {name} {{ … }} without step, or change the name"
-    ))
+    let hint = format!("write {name} {{ … }} without step, or change the name");
+    mistake(message, place).with_hint(hint)
+}
+
+fn mistake(message: impl Into<String>, place: Span) -> kugi::Error {
+    kugi::Error::new(Code::BadValue, message, Label::new(place))
 }
 
 /// Reads a time that has to be more than zero.
-fn some_time<'de, D: Deserializer<'de>>(value: D) -> Result<Duration, D::Error> {
+fn some_time<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Duration>, D::Error> {
     let time = Duration::deserialize(value)?;
     if time.is_zero() {
         return Err(D::Error::custom("the time must be more than zero"));
     }
-    Ok(time)
+    Ok(Some(time))
 }
 
 pub fn load(path: &str) -> Result<Config, kugi::LoadError> {
     let loaded = kugi::load_file(path)?;
-    let mut file: File = loaded.deserialize()?;
-    // Steps at the same time run in file order. Kugi keeps named steps
-    // together, so the order comes from where each one was written.
-    let mut steps = Vec::new();
-    let mut files = Vec::new();
-    let mut add = |item: &Item, step: StepConfig| {
-        let from = item.origin.file;
-        let file = files.iter().position(|f| *f == from).unwrap_or_else(|| {
-            files.push(from);
-            files.len() - 1
-        });
-        steps.push(((file, item.origin.start), step));
+    let file: Layer = loaded.deserialize()?;
+    let (main, profiles) =
+        resolve(file, &loaded.config.settings).map_err(|error| kugi::LoadError {
+            error,
+            sources: loaded.sources.clone(),
+        })?;
+    let show = |warning: &kugi::Error| {
+        let report = warning.report(&loaded.sources, Style::Plain);
+        report.trim_end().to_owned()
     };
-    for (key, item) in loaded.config.settings.iter() {
-        let built_in = match key {
-            "lock" => file.lock.take().map(|b| b.named(StepName::Lock)),
-            "screen-off" => file.screen_off.take().map(|b| b.named(StepName::ScreenOff)),
-            "suspend" => file.suspend.take().map(|b| b.named(StepName::Suspend)),
-            _ => None,
-        };
-        if let Some(step) = built_in {
-            add(item, step);
+    Ok(Config {
+        main,
+        profiles,
+        warnings: loaded.warnings.iter().map(show).collect(),
+    })
+}
+
+type Profiles = Vec<(String, Settings)>;
+
+/// Works out the main settings and those with each profile, so that a mistake
+/// in any of them shows on loading.
+fn resolve(mut file: Layer, table: &Table) -> Result<(Settings, Profiles), kugi::Error> {
+    if let Some(inherit) = table.get("inherit") {
+        let message = "inherit only works in a profile";
+        return Err(mistake(message, inherit.origin));
+    }
+    let profiles = std::mem::take(&mut file.profile);
+    let sleep = file.sleep.clone();
+    let steps = written(file, table)?;
+    let main = settings(steps.clone(), sleep.clone())?;
+
+    let mut resolved = Vec::new();
+    for ((name, profile), (_, item)) in profiles.into_iter().zip(labeled(table, "profile")?) {
+        if name.is_empty() {
+            return Err(unnamed("profile", item.origin));
         }
-        if let ("step", Data::Labeled(items)) = (key, &item.data) {
-            // Both lists hold the same steps in the same order.
-            for ((_, item), (name, block)) in items.iter().zip(file.step.drain(..)) {
-                if RESERVED.iter().any(|step| step.as_str() == name) {
-                    return Err(kugi::LoadError {
-                        error: reserved(&name, item.origin),
-                        sources: loaded.sources.clone(),
-                    });
-                }
-                add(item, block.named(StepName::Custom(name)));
+        if name == NO_PROFILE {
+            let message = format!("a profile can't be called \"{NO_PROFILE}\"");
+            let hint = format!("stasis profile {NO_PROFILE} goes back to the main settings");
+            return Err(mistake(message, item.origin).with_hint(hint));
+        }
+        let Data::Block(table) = &item.data else {
+            continue;
+        };
+        if let Some(nested) = table.get("profile") {
+            let message = "a profile can't be inside another one";
+            return Err(mistake(message, nested.origin));
+        }
+        let (mut steps, mut sleep) = match profile.inherit {
+            Some(false) => Default::default(),
+            _ => (steps.clone(), sleep.clone()),
+        };
+        let later = profile.sleep.clone();
+        sleep = SleepBlock {
+            lock_first: later.lock_first.or(sleep.lock_first),
+            before: later.before.or(sleep.before),
+            after: later.after.or(sleep.after),
+        };
+        for step in written(profile, table)? {
+            match steps.iter_mut().find(|earlier| earlier.name == step.name) {
+                Some(earlier) => earlier.change(step),
+                None => steps.push(step),
             }
         }
+        resolved.push((name, settings(steps, sleep)?));
     }
-    steps.sort_by_key(|(place, _)| *place);
-    Ok(Config {
-        steps: steps.into_iter().map(|(_, step)| step).collect(),
-        sleep: file.sleep,
-        warnings: loaded
-            .warnings
-            .iter()
-            .map(|warning| {
-                let report = warning.report(&loaded.sources, Style::Plain);
-                report.trim_end().to_owned()
-            })
-            .collect(),
+    Ok((main, resolved))
+}
+
+fn settings(steps: Vec<Written>, sleep: SleepBlock) -> Result<Settings, kugi::Error> {
+    Ok(Settings {
+        steps: steps
+            .into_iter()
+            .map(Written::finish)
+            .collect::<Result<_, _>>()?,
+        sleep: Sleep {
+            lock_first: sleep.lock_first.unwrap_or(true),
+            before: sleep.before,
+            after: sleep.after,
+        },
     })
+}
+
+/// The steps of one layer. Those at the same time run in file order, with
+/// includes in place.
+fn written(mut layer: Layer, table: &Table) -> Result<Vec<Written>, kugi::Error> {
+    let mut built_in = Vec::new();
+    for (key, item) in table.iter() {
+        let (name, block) = match key {
+            "lock" => (StepName::Lock, layer.lock.take()),
+            "screen-off" => (StepName::ScreenOff, layer.screen_off.take()),
+            "suspend" => (StepName::Suspend, layer.suspend.take()),
+            _ => continue,
+        };
+        built_in.extend(block.map(|block| Written {
+            name,
+            place: item.origin,
+            block,
+        }));
+    }
+    let mut named = Vec::new();
+    // Both lists hold the same steps in the same order.
+    for ((name, block), (_, item)) in layer.step.into_iter().zip(labeled(table, "step")?) {
+        if RESERVED.iter().any(|step| step.as_str() == name) {
+            return Err(reserved(&name, item.origin));
+        }
+        named.push(Written {
+            name: StepName::Custom(name),
+            place: item.origin,
+            block,
+        });
+    }
+
+    // Kugi keeps named steps together, so each of the two lists is in order,
+    // but nothing says how they mix. Within a file, the place does. Between
+    // files, the one that Kugi came across first is the best guess.
+    let mut files = Vec::new();
+    for (key, item) in table.iter() {
+        files.push(item.origin.file);
+        if key == "step" {
+            files.extend(named.iter().map(|step| step.place.file));
+        }
+    }
+    let comes_first = |a: &Written, b: &Written| {
+        let (a, b) = (a.place, b.place);
+        if a.file == b.file {
+            return a.start < b.start;
+        }
+        files.iter().find(|file| [a.file, b.file].contains(file)) == Some(&a.file)
+    };
+    let mut steps = Vec::new();
+    let mut named = named.into_iter().peekable();
+    for step in built_in {
+        while let Some(earlier) = named.next_if(|named| comes_first(named, &step)) {
+            steps.push(earlier);
+        }
+        steps.push(step);
+    }
+    steps.extend(named);
+    Ok(steps)
+}
+
+/// The entries of a key that takes a name, such as `step "dim"`.
+fn labeled<'a>(table: &'a Table, key: &str) -> Result<Vec<(&'a str, &'a Item)>, kugi::Error> {
+    let Some(item) = table.get(key) else {
+        return Ok(Vec::new());
+    };
+    match &item.data {
+        Data::Labeled(entries) => Ok(entries.iter().collect()),
+        _ => Err(unnamed(key, item.origin)),
+    }
+}
+
+fn unnamed(key: &str, place: Span) -> kugi::Error {
+    let hint = format!("write it in quotes, like {key} \"name\" {{ … }}");
+    mistake(format!("{key} needs a name"), place).with_hint(hint)
 }
 
 /// The config that Stasis uses, if there is one.

@@ -15,6 +15,13 @@ When a decision changes, add a new entry and mark the old one "Replaced by" with
 
 -->
 
+## 2026-12-24: Stasis always starts with the main settings, not the last profile
+
+- **Why:** a forgotten "presenting" profile could keep the screen from locking for weeks
+- **Instead of:** remembering the profile across restarts. The spec doesn't say
+- **Cost:** someone who always wants a profile has to switch to it after each start
+- **Decided by:** owner
+
 ## 2026-12-24: `enabled false` only stops a step from running by itself
 
 - **Why:** the spec's "presenting" profile turns `lock` off. Closing the laptop afterwards shouldn't let it sleep unlocked. Before sleep, on `loginctl lock-session` and with `stasis run`, the step still runs
