@@ -5,6 +5,10 @@ use std::time::{Duration, Instant};
 /// A command that runs longer than this was the locker itself.
 const LOCKER_RAN: Duration = Duration::from_secs(2);
 
+/// How long a locker needs to cover the screen after it starts. Only the locker
+/// hears from the compositor when that has happened.
+const COVER: Duration = Duration::from_secs(1);
+
 /// How long to wait for something else to confirm the lock.
 const CONFIRM: Duration = Duration::from_secs(5);
 
@@ -92,6 +96,19 @@ impl Lock {
     pub fn hint_lost(&mut self) -> Option<Change> {
         let had_hint = std::mem::take(&mut self.hint);
         (had_hint && !self.is_locked()).then_some(Change::Unlocked)
+    }
+
+    /// Whether the screen no longer shows what was on it.
+    pub fn is_covered(&self, now: Instant) -> bool {
+        self.hint || self.covered_at().is_some_and(|at| at <= now)
+    }
+
+    /// When a running locker should have covered the screen.
+    pub fn covered_at(&self) -> Option<Instant> {
+        match self.command {
+            Command::Running { since } => Some(since + COVER),
+            _ => None,
+        }
     }
 
     /// When to stop waiting for something to confirm the lock.

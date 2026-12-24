@@ -1,0 +1,67 @@
+//! Keeps track of a coming sleep, which logind holds back for a few seconds.
+
+use std::time::{Duration, Instant};
+
+/// How long the `lock` step waits for the `before` command.
+const BEFORE: Duration = Duration::from_secs(2);
+
+/// When to let the computer sleep whatever happens. logind stops waiting after
+/// 5 seconds by default.
+const LIMIT: Duration = Duration::from_secs(4);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SleepRules {
+    pub lock_first: bool,
+    /// Whether there is a command to run before sleep.
+    pub before: bool,
+}
+
+#[derive(Debug, Default)]
+pub enum Sleep {
+    #[default]
+    Awake,
+    Preparing(Preparing),
+    /// Stasis is ready, and the computer may sleep at any moment.
+    Allowed,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Preparing {
+    began: Instant,
+    pub before_runs: bool,
+    /// Whether locking had its turn.
+    pub lock_done: bool,
+}
+
+impl Preparing {
+    pub fn new(rules: SleepRules, now: Instant) -> Self {
+        Self {
+            began: now,
+            before_runs: rules.before,
+            lock_done: !rules.lock_first,
+        }
+    }
+
+    pub fn lock_is_due(&self, now: Instant) -> bool {
+        !self.lock_done && (!self.before_runs || self.began + BEFORE <= now)
+    }
+
+    pub fn out_of_time(&self, now: Instant) -> bool {
+        self.end() <= now
+    }
+
+    /// When to look again, given when the screen should be covered.
+    pub fn next_look(&self, covered_at: Option<Instant>) -> Instant {
+        if !self.lock_done {
+            self.began + BEFORE
+        } else if self.before_runs {
+            self.end()
+        } else {
+            covered_at.map_or(self.end(), |at| at.min(self.end()))
+        }
+    }
+
+    fn end(&self) -> Instant {
+        self.began + LIMIT
+    }
+}

@@ -15,6 +15,20 @@ When a decision changes, add a new entry and mark the old one "Replaced by" with
 
 -->
 
+## 2026-12-23: Before sleep, a locker counts as covering the screen after 1 second
+
+- **Why:** the compositor tells only the locker when the screen is covered, and `hyprlock` or `swaylock` keep running until you unlock. If logind says locked, there is no wait at all. Otherwise a locker still running after a second is taken as good
+- **Instead of:** always waiting the full 4 seconds, which slows down every sleep on setups that don't report to logind
+- **Cost:** with a locker that starts very slowly, the desktop may show for a moment after waking
+- **Decided by:** owner
+
+## 2026-12-23: Before sleep, `lock` waits 2 seconds at most for `before`
+
+- **Why:** logind gives Stasis about 5 seconds. A slow `before` could use them all, and the computer would sleep unlocked
+- **Instead of:** the spec, which runs `before` and then `lock` without a limit
+- **Cost:** a `before` that has to finish before locking has to be quick
+- **Decided by:** owner
+
 ## 2026-12-23: A step at the same time as `lock` waits its full time again on the lock screen
 
 - **Why:** it has no gap to `lock`, so it would run seconds after every touch. With `suspend` at the same time, that means suspending while you reach for the keyboard

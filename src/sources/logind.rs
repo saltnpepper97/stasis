@@ -1,36 +1,41 @@
-//! Listens to logind for the lock state of this session.
+//! Listens to logind for the lock state of this session and for sleep.
 
 use std::collections::HashMap;
 use std::future::poll_fn;
 use std::pin::Pin;
 
 use futures_core::Stream;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use zbus::message::Type;
-use zbus::{Connection, MatchRule, Message, MessageStream, OwnedObjectPath, OwnedVariant};
+use zbus::{Connection, MatchRule, Message, MessageStream, OwnedFd, OwnedObjectPath, OwnedVariant};
 
 use crate::manager::Event;
 
 const LOGIND: &str = "org.freedesktop.login1";
+const LOGIND_PATH: &str = "/org/freedesktop/login1";
 const MANAGER: &str = "org.freedesktop.login1.Manager";
 const SESSION: &str = "org.freedesktop.login1.Session";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const BUS: &str = "org.freedesktop.DBus";
 
 /// Sends events until logind or the bus is out of reach. Stasis works without
-/// them, only with less to go on, so that is logged and nothing more.
-pub async fn watch(events: UnboundedSender<Event>) {
-    if let Err(error) = listen(&events).await {
+/// them, only with less to go on, so that is logged and nothing more. After
+/// each `SleepComing`, `allow_sleep` says when Stasis is ready for it.
+pub async fn watch(events: UnboundedSender<Event>, mut allow_sleep: UnboundedReceiver<()>) {
+    if let Err(error) = listen(&events, &mut allow_sleep).await {
         eprintln!(
-            "logind: not available, so only the lock command shows whether the screen is \
-             locked: {error}"
+            "logind: not available, so Stasis can't lock before sleep, and only the lock \
+             command shows whether the screen is locked: {error}"
         );
     }
     // The receiver is only gone when Stasis stops.
     let _ = events.send(Event::LogindLost);
 }
 
-async fn listen(events: &UnboundedSender<Event>) -> zbus::Result<()> {
+async fn listen(
+    events: &UnboundedSender<Event>,
+    allow_sleep: &mut UnboundedReceiver<()>,
+) -> zbus::Result<()> {
     let bus = Connection::system().await?;
     let owners = MatchRule::builder()
         .msg_type(Type::Signal)
@@ -44,6 +49,7 @@ async fn listen(events: &UnboundedSender<Event>) -> zbus::Result<()> {
     // Once for each logind, as an update may restart it.
     loop {
         let mut session = Session::open(&bus).await?;
+        let mut sleep_coming = false;
         let _ = events.send(Event::LockedHint {
             locked: session.locked,
         });
@@ -54,6 +60,22 @@ async fn listen(events: &UnboundedSender<Event>) -> zbus::Result<()> {
                 signal = next(&mut session.signals) => {
                     if let Some(event) = event(&signal?) {
                         let _ = events.send(event);
+                    }
+                }
+                signal = next(&mut session.sleeps) => {
+                    sleep_coming = signal?.body().deserialize()?;
+                    if sleep_coming {
+                        let _ = events.send(Event::SleepComing);
+                    } else {
+                        session.delay = delay_sleep(&bus).await;
+                        let _ = events.send(Event::Woke);
+                    }
+                }
+                Some(()) = allow_sleep.recv() => {
+                    // An answer to a sleep that was called off comes too late,
+                    // and must not give up the delay for the next one.
+                    if sleep_coming {
+                        session.delay = None;
                     }
                 }
                 change = next(&mut owners) => {
@@ -73,6 +95,9 @@ async fn listen(events: &UnboundedSender<Event>) -> zbus::Result<()> {
 
 struct Session {
     signals: MessageStream,
+    sleeps: MessageStream,
+    /// While this is open, logind waits a few seconds before any sleep.
+    delay: Option<OwnedFd>,
     /// The bus name of the logind that this session came from.
     logind: String,
     locked: bool,
@@ -87,7 +112,7 @@ impl Session {
         let reply = bus
             .call_method(
                 Some(LOGIND),
-                "/org/freedesktop/login1",
+                LOGIND_PATH,
                 Some(MANAGER),
                 "GetSession",
                 &(id,),
@@ -99,21 +124,54 @@ impl Session {
 
         // Any program can send a signal straight to this one. zbus drops those
         // from other senders, but only when it knows the sender's unique name.
-        let rule = MatchRule::builder()
-            .msg_type(Type::Signal)
-            .sender(logind.clone())
-            .path(path.clone())
+        let from_logind = || {
+            MatchRule::builder()
+                .msg_type(Type::Signal)
+                .sender(logind.clone())
+        };
+        let session = from_logind().path(path.clone()).build()?;
+        let sleeps = from_logind()
+            .path(LOGIND_PATH)
+            .interface(MANAGER)
+            .member("PrepareForSleep")
             .build()?;
         // Listening comes first, so a change in between isn't missed.
-        let signals = MessageStream::for_match_rule(rule, bus, None).await?;
+        let signals = MessageStream::for_match_rule(session, bus, None).await?;
+        let sleeps = MessageStream::for_match_rule(sleeps, bus, None).await?;
         let locked = property(bus, path.as_str(), "LockedHint")
             .await?
             .try_into()?;
         Ok(Self {
             signals,
+            sleeps,
+            delay: delay_sleep(bus).await,
             logind: logind.to_string(),
             locked,
         })
+    }
+}
+
+/// Asks logind to wait for Stasis before any sleep.
+async fn delay_sleep(bus: &Connection) -> Option<OwnedFd> {
+    let request = ("sleep", "Stasis", "Lock the screen first", "delay");
+    let reply = bus
+        .call_method(
+            Some(LOGIND),
+            LOGIND_PATH,
+            Some(MANAGER),
+            "Inhibit",
+            &request,
+        )
+        .await;
+    match reply.and_then(|reply| reply.body().deserialize()) {
+        Ok(delay) => Some(delay),
+        Err(error) => {
+            eprintln!(
+                "logind: won't wait for Stasis before sleep, so the screen may lock too late: \
+                 {error}"
+            );
+            None
+        }
     }
 }
 

@@ -11,6 +11,26 @@ use crate::step::StepName;
 #[derive(Debug, PartialEq, Eq)]
 pub struct Config {
     pub steps: Vec<StepConfig>,
+    pub sleep: Sleep,
+}
+
+/// What to do around any sleep, whoever started it.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields, default)]
+pub struct Sleep {
+    pub lock_first: bool,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+impl Default for Sleep {
+    fn default() -> Self {
+        Self {
+            lock_first: true,
+            before: None,
+            after: None,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -29,6 +49,8 @@ struct File {
     suspend: Option<Block>,
     #[serde(default)]
     step: Vec<(String, Block)>,
+    #[serde(default)]
+    sleep: Sleep,
 }
 
 #[derive(Deserialize)]
@@ -95,6 +117,7 @@ pub fn load(path: &str) -> Result<Config, kugi::LoadError> {
     steps.sort_by_key(|(place, _)| *place);
     Ok(Config {
         steps: steps.into_iter().map(|(_, step)| step).collect(),
+        sleep: file.sleep,
     })
 }
 

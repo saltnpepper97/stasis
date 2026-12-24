@@ -72,3 +72,22 @@ fn the_example_loads() {
     let example = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/stasis.kugi");
     assert_eq!(config::load(example).unwrap().steps.len(), 3);
 }
+
+#[test]
+fn the_screen_locks_before_sleep_unless_told_otherwise() {
+    let sleep = |name, text| load(name, text).unwrap().sleep;
+
+    let usual = sleep("sleep-usual", "");
+    assert!(usual.lock_first);
+    assert_eq!((usual.before, usual.after), (None, None));
+
+    let set = sleep(
+        "sleep-set",
+        r#"sleep { lock-first false, before "a", after "b" }"#,
+    );
+    assert!(!set.lock_first);
+    assert_eq!(
+        (set.before, set.after),
+        (Some("a".into()), Some("b".into()))
+    );
+}

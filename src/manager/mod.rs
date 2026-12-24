@@ -4,6 +4,7 @@
 
 mod clock;
 mod lock;
+mod sleep;
 
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,8 @@ use crate::step::{Step, StepName};
 
 use clock::Clock;
 use lock::{Change, Lock};
+pub use sleep::SleepRules;
+use sleep::{Preparing, Sleep};
 
 /// Something that happened. Events say what is true, never what to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +31,12 @@ pub enum Event {
     /// Someone asked for the screen to be locked, as `loginctl lock-session`
     /// does.
     LockRequested,
+    /// The computer is about to sleep. logind waits for `AllowSleep`.
+    SleepComing,
+    /// The command to run before sleep ended.
+    BeforeSleepExited,
+    /// The computer woke up, or didn't sleep after all.
+    Woke,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,19 +45,29 @@ pub enum Action {
     Resume(StepName),
     /// Tell the user that nothing confirmed the lock.
     ExplainUnconfirmedLock,
+    RunBeforeSleep,
+    RunAfterSleep,
+    /// Let the computer sleep now.
+    AllowSleep,
+    /// Tell the user that the computer sleeps without a sure lock.
+    ExplainUnsureSleep,
 }
 
 #[derive(Debug)]
 pub struct Manager {
     clock: Clock,
     lock: Lock,
+    sleep: Sleep,
+    sleep_rules: SleepRules,
 }
 
 impl Manager {
-    pub fn new(steps: Vec<Step>) -> Self {
+    pub fn new(steps: Vec<Step>, sleep_rules: SleepRules) -> Self {
         Self {
             clock: Clock::new(steps),
             lock: Lock::default(),
+            sleep: Sleep::default(),
+            sleep_rules,
         }
     }
 
@@ -59,6 +78,12 @@ impl Manager {
     }
 
     pub fn handle(&mut self, event: Event, now: Instant) -> Vec<Action> {
+        let mut actions = self.react(event, now);
+        actions.extend(self.prepare_sleep(now));
+        actions
+    }
+
+    fn react(&mut self, event: Event, now: Instant) -> Vec<Action> {
         match event {
             Event::Idle { last_input } => {
                 self.clock.idle(last_input);
@@ -74,6 +99,8 @@ impl Manager {
                 self.lock_changed(change, now)
             }
             Event::LogindLost => {
+                // Nobody waits for Stasis any more, or tells it about waking.
+                self.sleep = Sleep::Awake;
                 let change = self.lock.hint_lost();
                 self.lock_changed(change, now)
             }
@@ -85,7 +112,55 @@ impl Manager {
                 let lock = self.clock.lock_now(now);
                 lock.map(|step| self.run(step, now)).into_iter().collect()
             }
+            Event::SleepComing => {
+                self.sleep = Sleep::Preparing(Preparing::new(self.sleep_rules, now));
+                let before = self.sleep_rules.before.then_some(Action::RunBeforeSleep);
+                before.into_iter().collect()
+            }
+            Event::BeforeSleepExited => {
+                if let Sleep::Preparing(preparing) = &mut self.sleep {
+                    preparing.before_runs = false;
+                }
+                Vec::new()
+            }
+            Event::Woke => {
+                self.sleep = Sleep::Awake;
+                let mut actions = vec![Action::RunAfterSleep];
+                actions.extend(resume(self.clock.restart(self.lock.is_locked(), now)));
+                actions
+            }
         }
+    }
+
+    /// Takes a coming sleep as far as it can go now.
+    fn prepare_sleep(&mut self, now: Instant) -> Vec<Action> {
+        let mut actions = Vec::new();
+        let Sleep::Preparing(mut preparing) = self.sleep else {
+            return actions;
+        };
+        if preparing.lock_is_due(now) {
+            preparing.lock_done = true;
+            if !self.lock.is_locked()
+                && let Some(lock) = self.clock.lock_now(now)
+            {
+                actions.push(self.run(lock, now));
+            }
+        }
+        self.sleep = Sleep::Preparing(preparing);
+
+        // Without a lock to wait for, or after a failed one, there is nothing
+        // left to cover the screen.
+        let sure =
+            !self.sleep_rules.lock_first || !self.lock.is_locked() || self.lock.is_covered(now);
+        let ready = preparing.lock_done && !preparing.before_runs && sure;
+        if ready || preparing.out_of_time(now) {
+            if !sure {
+                actions.push(Action::ExplainUnsureSleep);
+            }
+            actions.push(Action::AllowSleep);
+            self.sleep = Sleep::Allowed;
+        }
+        actions
     }
 
     fn lock_changed(&mut self, change: Option<Change>, now: Instant) -> Vec<Action> {
@@ -94,7 +169,7 @@ impl Manager {
                 self.clock.locked(now);
                 Vec::new()
             }
-            Some(Change::Unlocked) => resume(self.clock.restart(now)),
+            Some(Change::Unlocked) => resume(self.clock.restart(false, now)),
             Some(Change::Failed) => resume(self.clock.lock_failed(now)),
             None => Vec::new(),
         }
@@ -114,19 +189,24 @@ impl Manager {
             actions.push(Action::ExplainUnconfirmedLock);
             actions.extend(self.lock_changed(Some(change), now));
         }
-        for step in self.clock.advance(now) {
-            actions.push(self.run(step, now));
+        actions.extend(self.prepare_sleep(now));
+        // No step runs on the way into sleep.
+        if let Sleep::Awake = self.sleep {
+            for step in self.clock.advance(now) {
+                actions.push(self.run(step, now));
+            }
         }
         actions
     }
 
     /// When to call `wake` next. `None` means there is nothing to wait for.
     pub fn next_wake(&self) -> Option<Instant> {
-        self.clock
-            .next_due()
-            .into_iter()
-            .chain(self.lock.deadline())
-            .min()
+        let next = match &self.sleep {
+            Sleep::Awake => self.clock.next_due(),
+            Sleep::Preparing(preparing) => Some(preparing.next_look(self.lock.covered_at())),
+            Sleep::Allowed => None,
+        };
+        next.into_iter().chain(self.lock.deadline()).min()
     }
 }
 
@@ -137,7 +217,10 @@ fn resume(steps: Vec<StepName>) -> Vec<Action> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use Action::{ExplainUnconfirmedLock, Resume, Run};
+    use Action::{
+        AllowSleep, ExplainUnconfirmedLock, ExplainUnsureSleep, Resume, Run, RunAfterSleep,
+        RunBeforeSleep,
+    };
     use StepName::{Lock, ScreenOff, Suspend};
 
     fn dim() -> StepName {
@@ -156,13 +239,17 @@ mod tests {
     impl Desk {
         /// Nobody has touched the computer since second 0.
         fn new(steps: &[(StepName, u64)]) -> Self {
+            Self::with_sleep(steps, true, false)
+        }
+
+        fn with_sleep(steps: &[(StepName, u64)], lock_first: bool, before: bool) -> Self {
             let steps = steps.iter().map(|(name, at)| Step {
                 name: name.clone(),
                 at: Duration::from_secs(*at),
             });
             let start = Instant::now();
             let mut desk = Self {
-                manager: Manager::new(steps.collect()),
+                manager: Manager::new(steps.collect(), SleepRules { lock_first, before }),
                 start,
                 now: 0,
                 done: Vec::new(),
@@ -565,5 +652,148 @@ mod tests {
         assert_eq!(wait(&[(Lock, 300), (ScreenOff, 302)]), Some(2));
         assert_eq!(wait(&[(Lock, 300), (ScreenOff, 300)]), Some(300));
         assert_eq!(wait(&[(Lock, 3), (ScreenOff, 300)]), Some(3));
+    }
+
+    #[test]
+    fn sleep_waits_until_a_running_locker_has_covered_the_screen() {
+        let mut desk = spec_desk();
+        desk.wait_until(100).input().send(Event::SleepComing);
+        assert_eq!(
+            desk.wait_until(110).done(),
+            [(100, Run(Lock)), (101, AllowSleep)]
+        );
+    }
+
+    #[test]
+    fn sleep_follows_at_once_when_logind_says_locked() {
+        let mut desk = spec_desk();
+        desk.wait_until(100).input().send(Event::SleepComing);
+        desk.lock_exits(true).hint(true);
+        assert_eq!(desk.done(), [(100, Run(Lock)), (100, AllowSleep)]);
+    }
+
+    #[test]
+    fn a_locked_screen_is_not_locked_again_before_sleep() {
+        let mut desk = spec_desk();
+        desk.wait_until(320).done();
+        desk.send(Event::SleepComing);
+        assert_eq!(desk.done(), [(320, AllowSleep)]);
+    }
+
+    #[test]
+    fn sleep_does_not_wait_forever_for_an_unsure_lock() {
+        let mut desk = spec_desk();
+        desk.wait_until(100).input().send(Event::SleepComing);
+        desk.lock_exits(true);
+        assert_eq!(
+            desk.wait_until(104).done(),
+            [
+                (100, Run(Lock)),
+                (104, ExplainUnsureSleep),
+                (104, AllowSleep)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_lock_does_not_hold_up_sleep() {
+        let mut desk = spec_desk();
+        desk.wait_until(100).input().send(Event::SleepComing);
+        desk.done();
+        assert!(desk.lock_exits(false).done().contains(&(100, AllowSleep)));
+    }
+
+    #[test]
+    fn the_command_before_sleep_goes_first() {
+        let mut desk = Desk::with_sleep(&[(Lock, 300)], true, true);
+        desk.wait_until(100).input().send(Event::SleepComing);
+        assert_eq!(desk.wait_until(101).done(), [(100, RunBeforeSleep)]);
+        desk.send(Event::BeforeSleepExited);
+        assert_eq!(
+            desk.wait_until(110).done(),
+            [(101, Run(Lock)), (102, AllowSleep)]
+        );
+    }
+
+    #[test]
+    fn a_slow_command_before_sleep_does_not_stop_the_lock() {
+        let mut desk = Desk::with_sleep(&[(Lock, 300)], true, true);
+        desk.wait_until(100).input().send(Event::SleepComing);
+        assert_eq!(
+            desk.wait_until(110).done(),
+            [(100, RunBeforeSleep), (102, Run(Lock)), (104, AllowSleep)]
+        );
+    }
+
+    #[test]
+    fn without_locking_sleep_waits_only_for_the_command() {
+        for (steps, lock_first) in [(&[(Lock, 300)], false), (&[(ScreenOff, 300)], true)] {
+            let mut desk = Desk::with_sleep(steps, lock_first, true);
+            desk.wait_until(100).send(Event::SleepComing);
+            assert_eq!(desk.wait_until(103).done(), [(100, RunBeforeSleep)]);
+            desk.send(Event::BeforeSleepExited);
+            assert_eq!(desk.done(), [(103, AllowSleep)]);
+
+            let mut desk = Desk::with_sleep(steps, lock_first, false);
+            desk.send(Event::SleepComing);
+            assert_eq!(desk.done(), [(0, AllowSleep)]);
+        }
+    }
+
+    #[test]
+    fn no_step_runs_on_the_way_into_sleep() {
+        let mut desk = Desk::with_sleep(&[(dim(), 10)], true, false);
+        desk.wait_until(9).send(Event::SleepComing);
+        assert_eq!(desk.wait_until(50).done(), [(9, AllowSleep)]);
+    }
+
+    // 1.7 issue #9: nothing ran any more after a sleep.
+    #[test]
+    fn waking_up_locked_starts_the_lock_screen_countdown() {
+        let mut desk = spec_desk();
+        desk.wait_until(1800).done();
+        desk.send(Event::SleepComing);
+        desk.wait_until(5000).send(Event::Woke);
+        assert_eq!(
+            desk.done(),
+            [
+                (1800, AllowSleep),
+                (5000, RunAfterSleep),
+                (5000, Resume(Suspend)),
+                (5000, Resume(ScreenOff)),
+                (5000, Resume(dim())),
+            ]
+        );
+        assert_eq!(
+            desk.wait_until(6500).done(),
+            [(5060, Run(ScreenOff)), (6500, Run(Suspend))]
+        );
+    }
+
+    #[test]
+    fn a_sleep_that_was_called_off_leaves_nothing_behind() {
+        let mut desk = Desk::with_sleep(&[(Lock, 300)], false, true);
+        desk.wait_until(100).send(Event::SleepComing);
+        desk.wait_until(101).send(Event::Woke);
+        desk.send(Event::BeforeSleepExited);
+        assert_eq!(
+            desk.wait_until(401).done(),
+            [
+                (100, RunBeforeSleep),
+                (101, RunAfterSleep),
+                (401, Run(Lock))
+            ]
+        );
+    }
+
+    #[test]
+    fn losing_logind_on_the_way_into_sleep_brings_the_steps_back() {
+        let mut desk = Desk::new(&[(Lock, 300)]);
+        desk.wait_until(100).send(Event::SleepComing);
+        desk.wait_until(110)
+            .lock_exits(true)
+            .send(Event::LogindLost);
+        desk.done();
+        assert_eq!(desk.wait_until(410).done(), [(410, Run(Lock))]);
     }
 }

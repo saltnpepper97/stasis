@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use stasis::commands::{Job, Runner};
 use stasis::config::{self, Config};
-use stasis::manager::{Action, Event, Manager};
+use stasis::manager::{Action, Event, Manager, SleepRules};
 use stasis::sources::logind;
 use stasis::sources::wayland::IdleWatch;
 use stasis::step::{Step, StepName};
@@ -44,6 +44,10 @@ async fn start() -> Result<(), Box<dyn Error>> {
                 at: step.at,
             })
             .collect(),
+        SleepRules {
+            lock_first: config.sleep.lock_first,
+            before: config.sleep.before.is_some(),
+        },
     );
     // A step sooner than the usual signal needs the signal sooner too.
     let signal_after = manager
@@ -60,13 +64,15 @@ async fn run(
     mut idle: IdleWatch,
 ) -> Result<(), Box<dyn Error>> {
     let (sender, mut events) = mpsc::unbounded_channel();
-    tokio::spawn(logind::watch(sender));
+    let (allow_sleep, sleep_allowed) = mpsc::unbounded_channel();
+    tokio::spawn(logind::watch(sender, sleep_allowed));
     let mut runner = Runner::default();
     loop {
         let event = tokio::select! {
             event = idle.next() => Some(event?),
             Some(event) = events.recv() => Some(event),
-            succeeded = runner.lock_exited() => Some(Event::LockCommandExited { succeeded }),
+            succeeded = runner.lock.exited() => Some(Event::LockCommandExited { succeeded }),
+            _ = runner.before_sleep.exited() => Some(Event::BeforeSleepExited),
             () = until(manager.next_wake()) => None,
         };
         let now = Instant::now();
@@ -74,11 +80,16 @@ async fn run(
             Some(event) => manager.handle(event, now),
             None => manager.wake(now),
         };
-        carry_out(config, &mut runner, actions);
+        carry_out(config, &mut runner, &allow_sleep, actions);
     }
 }
 
-fn carry_out(config: &Config, runner: &mut Runner, actions: Vec<Action>) {
+fn carry_out(
+    config: &Config,
+    runner: &mut Runner,
+    allow_sleep: &mpsc::UnboundedSender<()>,
+    actions: Vec<Action>,
+) {
     let step = |name: &StepName| config.steps.iter().find(|step| step.name == *name);
     let mut jobs = Vec::new();
     for action in actions {
@@ -90,7 +101,7 @@ fn carry_out(config: &Config, runner: &mut Runner, actions: Vec<Action>) {
                     command: step.run.clone(),
                 };
                 if name == StepName::Lock {
-                    runner.lock(job);
+                    runner.lock.start(job);
                 } else {
                     jobs.push(job);
                 }
@@ -103,6 +114,30 @@ fn carry_out(config: &Config, runner: &mut Runner, actions: Vec<Action>) {
                     });
                 }
             }
+            Action::RunBeforeSleep => {
+                if let Some(command) = config.sleep.before.clone() {
+                    runner.before_sleep.start(Job {
+                        label: "sleep before".into(),
+                        command,
+                    });
+                }
+            }
+            Action::RunAfterSleep => {
+                if let Some(command) = config.sleep.after.clone() {
+                    jobs.push(Job {
+                        label: "sleep after".into(),
+                        command,
+                    });
+                }
+            }
+            Action::AllowSleep => {
+                // Without logind there is nobody to tell.
+                let _ = allow_sleep.send(());
+            }
+            Action::ExplainUnsureSleep => eprintln!(
+                "sleep: nothing confirmed the lock within 4 seconds, so your screen may show for \
+                 a moment after waking"
+            ),
             Action::ExplainUnconfirmedLock => eprintln!(
                 "lock: the command finished within 2 seconds and nothing confirmed the lock, so \
                  the screen counts as unlocked. If you didn't unlock it yourself, use a command \

@@ -24,8 +24,15 @@ pub struct Runner {
     limit: Duration,
     /// Ends when every command given so far has had its turn.
     queue: Option<JoinHandle<()>>,
-    /// Says whether the lock command succeeded, once it ends.
-    lock: Option<JoinHandle<bool>>,
+    pub lock: Watched,
+    pub before_sleep: Watched,
+}
+
+/// A command that runs beside the queue, and whose end matters.
+#[derive(Default)]
+pub struct Watched {
+    /// Says whether the command succeeded, once it ends.
+    command: Option<JoinHandle<bool>>,
 }
 
 impl Default for Runner {
@@ -33,7 +40,8 @@ impl Default for Runner {
         Self {
             limit: LIMIT,
             queue: None,
-            lock: None,
+            lock: Watched::default(),
+            before_sleep: Watched::default(),
         }
     }
 }
@@ -58,22 +66,24 @@ impl Runner {
             }
         }));
     }
+}
 
-    /// Starts the lock command at once. It never waits for other commands, nor
-    /// they for it.
-    pub fn lock(&mut self, job: Job) {
-        self.lock = Some(tokio::spawn(run(job)));
+impl Watched {
+    /// Starts the command at once. It never waits for others, nor they for it.
+    /// An earlier one still running carries on, but its end is no longer told.
+    pub fn start(&mut self, job: Job) {
+        self.command = Some(tokio::spawn(run(job)));
     }
 
-    /// Waits for the lock command to end and says whether it succeeded. Never
+    /// Waits for the command to end and says whether it succeeded. Never
     /// returns without one. Safe to cancel.
-    pub async fn lock_exited(&mut self) -> bool {
-        let Some(command) = &mut self.lock else {
+    pub async fn exited(&mut self) -> bool {
+        let Some(command) = &mut self.command else {
             return pending().await;
         };
-        // Only a panic makes this fail, and then nothing locked the screen.
+        // Only a panic makes this fail, and then it did nothing.
         let succeeded = command.await.unwrap_or(false);
-        self.lock = None;
+        self.command = None;
         succeeded
     }
 }
@@ -174,15 +184,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_lock_command_waits_for_nothing_and_reports_its_end() {
+    async fn a_watched_command_waits_for_nothing_and_reports_its_end() {
         let mut runner = runner(LIMIT);
         runner.start(jobs(&["sleep 5"]));
         for (command, succeeded) in [("true", true), ("exit 3", false)] {
-            runner.lock(jobs(&[command]).remove(0));
-            let end = timeout(Duration::from_secs(3), runner.lock_exited()).await;
+            runner.lock.start(jobs(&[command]).remove(0));
+            let end = timeout(Duration::from_secs(3), runner.lock.exited()).await;
             assert_eq!(end, Ok(succeeded));
         }
-        let again = timeout(Duration::from_millis(50), runner.lock_exited()).await;
+        let again = timeout(Duration::from_millis(50), runner.lock.exited()).await;
         assert!(again.is_err(), "one end was reported twice");
     }
 
