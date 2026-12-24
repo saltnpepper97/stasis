@@ -13,7 +13,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use bus::{App, Bus, Logind, Notice, Notifications, Order, UPower};
+use bus::{App, Bus, Desktop, Logind, Notice, Notifications, Order, UPower};
 use compositor::Compositor;
 
 /// How long to wait for something that should happen right away. Only a slow
@@ -1368,4 +1368,84 @@ fn what_an_app_could_never_end_holds_off_nothing() {
     // There is a limit, so a broken app can't fill the memory.
     let asked = (0..1000).take_while(|_| app.inhibit("many", "").is_ok());
     assert_eq!(asked.count(), 100);
+}
+
+#[test]
+fn stasis_hears_what_apps_ask_the_desktop() {
+    let folder = Folder::new("hears");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let desktop = Desktop::start(&bus);
+    let stasis = Stasis::start_in(folder, r#"suspend { at 1h, run "true" }"#);
+    let browser = App::start(&bus);
+    let blame = || stasis.tell(&["blame"]);
+    wait_for("Stasis to listen", || {
+        browser.inhibit("Firefox", "Playing video").unwrap();
+        blame().contains("  Firefox (Playing video), for")
+    });
+
+    let player = App::start(&bus);
+    assert!(player.inhibit("refused", "").is_err());
+    let film = player.inhibit("mpv", "film").unwrap();
+    let music = player.inhibit("mpv", "music").unwrap();
+    wait_for("both", || {
+        blame().contains("(film)") && blame().contains("(music)")
+    });
+    assert!(!blame().contains("refused"));
+
+    // Only the app itself can end it.
+    browser.uninhibit(film).unwrap();
+    player.uninhibit(music).unwrap();
+    wait_for("the end of the music", || !blame().contains("(music)"));
+    assert!(blame().contains("(film)"), "{}", blame());
+    drop(player);
+    wait_for("the end of the player", || !blame().contains("mpv"));
+    assert!(blame().contains("Firefox"));
+
+    // Now Stasis answers, and knows nothing of what the desktop was asked.
+    drop(desktop);
+    wait_for("the end of the desktop", || blame().starts_with("Nothing"));
+    let new = browser.inhibit("Firefox", "Again").unwrap();
+    wait_for("the hold", || blame().contains("(Again)"));
+    assert_eq!(blame().matches("Firefox").count(), 1, "{}", blame());
+    browser.uninhibit(new).unwrap();
+    wait_for("the end", || blame().starts_with("Nothing"));
+}
+
+#[test]
+fn stasis_keeps_what_the_desktop_keeps() {
+    let folder = Folder::new("keeps");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let _desktop = Desktop::start(&bus);
+    let stasis = Stasis::start_in(folder, r#"suspend { at 1h, run "true" }"#);
+    let app = App::start(&bus);
+    let blame = || stasis.tell(&["blame"]);
+    let mut asked = Vec::new();
+    wait_for("Stasis to listen", || {
+        asked.push(app.inhibit("early", "").unwrap());
+        blame().contains("early")
+    });
+
+    // Each app is still there, but wants nothing any more.
+    let apps: Vec<_> = (0..60).map(|_| App::start(&bus)).collect();
+    for app in &apps {
+        let film = app.inhibit("film", "").unwrap();
+        app.uninhibit(film).unwrap();
+    }
+    // However many there were, the last one still counts.
+    asked.extend((0..150).map(|_| app.inhibit("many", "").unwrap()));
+    let late = App::start(&bus);
+    let last = late.inhibit("last", "").unwrap();
+    for cookie in asked {
+        app.uninhibit_briefly("org.freedesktop.ScreenSaver", cookie)
+            .unwrap();
+    }
+    // This program is no desktop, so it says nothing about the film.
+    late.uninhibit_silently_at(&apps[1].name(), last);
+    wait_for("the others to end", || {
+        !blame().contains("many") && !blame().contains("early") && !blame().contains("film")
+    });
+    sleep(ms(200));
+    assert!(blame().contains("  last, for"), "{}", blame());
+    late.uninhibit(last).unwrap();
+    wait_for("the end", || blame().starts_with("Nothing"));
 }

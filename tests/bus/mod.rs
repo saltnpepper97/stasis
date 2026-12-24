@@ -349,6 +349,49 @@ async fn serve_logind(
     }
 }
 
+/// A desktop that answers what apps ask, so Stasis can only listen. It stops
+/// once dropped.
+pub struct Desktop {
+    _stops: UnboundedSender<()>,
+}
+
+impl Desktop {
+    pub fn start(bus: &Bus) -> Self {
+        let (stops, mut stopped) = unbounded_channel::<()>();
+        bus.serve(
+            "org.freedesktop.ScreenSaver",
+            |bus, mut messages| async move {
+                let mut cookie = 0_u32;
+                loop {
+                    let message = tokio::select! {
+                        message = poll_fn(|cx| Pin::new(&mut messages).poll_next(cx)) => message,
+                        _ = stopped.recv() => return Ok(()),
+                    };
+                    let Some(message) = message.transpose()? else {
+                        return Ok(());
+                    };
+                    let header = message.header();
+                    match header.member().map(|member| member.as_str()) {
+                        Some("Inhibit") => {
+                            let (name, _): (String, String) = message.body().deserialize()?;
+                            if name == "refused" {
+                                let error = "org.freedesktop.DBus.Error.Failed";
+                                bus.reply_error(&header, error, &"no").await?;
+                            } else {
+                                cookie += 1;
+                                bus.reply(&header, &cookie).await?;
+                            }
+                        }
+                        Some("UnInhibit") => bus.reply(&header, &()).await?,
+                        _ => {}
+                    }
+                }
+            },
+        );
+        Self { _stops: stops }
+    }
+}
+
 /// An app that asks for the computer to stay awake. It leaves once dropped.
 pub struct App {
     bus: Connection,
@@ -421,6 +464,31 @@ impl App {
             .bus
             .call_method(bus, "/org/freedesktop/DBus", bus, "RequestName", replace);
         self.runtime.block_on(call).unwrap();
+    }
+
+    /// Leaves out the interface, as D-Bus allows.
+    pub fn uninhibit_briefly(&self, program: &str, cookie: u32) -> zbus::Result<()> {
+        let path = "/org/freedesktop/ScreenSaver";
+        let body = &(cookie,);
+        let call = self
+            .bus
+            .call_method(Some(program), path, None::<&str>, "UnInhibit", body);
+        self.runtime.block_on(call).map(drop)
+    }
+
+    pub fn uninhibit_silently_at(&self, program: &str, cookie: u32) {
+        let call = zbus::Message::method_call("/org/freedesktop/ScreenSaver", "UnInhibit")
+            .with_flags(zbus::message::Flags::NO_REPLY_EXPECTED)
+            .destination(program)
+            .interface("org.freedesktop.ScreenSaver")
+            .build(&(cookie,))
+            .unwrap();
+        self.runtime.block_on(self.bus.send(&call)).unwrap();
+    }
+
+    /// Its own name on the bus.
+    pub fn name(&self) -> String {
+        self.bus.unique_name().unwrap().to_string()
     }
 
     pub fn uninhibit(&self, cookie: u32) -> zbus::Result<()> {

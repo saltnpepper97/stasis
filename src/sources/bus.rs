@@ -11,6 +11,7 @@ use zbus::{Connection, MatchRule, Message, MessageStream, OwnedVariant};
 
 pub const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 pub const BUS: &str = "org.freedesktop.DBus";
+pub const BUS_PATH: &str = "/org/freedesktop/DBus";
 
 pub async fn property(
     bus: &Connection,

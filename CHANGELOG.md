@@ -39,4 +39,4 @@ Bad:  "Refactored SleepManager::prepare()." -->
 - `stasis blame` shows what keeps the computer awake, such as a video player, and since when. `stasis info` and `stasis watch` say so too, with the new state `held`.
 - A program that asks logind not to go idle now holds off `suspend`, but nothing else. The time it takes doesn't count, so the computer doesn't suspend as soon as it is done.
 - `keep-awake { inhibitors false }` ignores what other programs ask for.
-- Apps can ask Stasis to keep the computer awake through `org.freedesktop.ScreenSaver`, as some browsers and video players do. When the app is done, or is gone, a full countdown follows. This needs that no other program offers the same service.
+- Apps can ask Stasis to keep the computer awake through `org.freedesktop.ScreenSaver`, as some browsers and video players do. When the app is done, or is gone, a full countdown follows. If your desktop already offers this, Stasis listens to what apps ask there.
