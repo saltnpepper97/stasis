@@ -1,0 +1,117 @@
+.TH STASIS 1 "December 2026" "Stasis 2" "User Commands"
+.SH NAME
+stasis \- an idle manager for Wayland
+.SH SYNOPSIS
+.B stasis
+.RI [ command ]
+.SH DESCRIPTION
+Stasis runs steps when you stop using the computer, such as dimming the screen,
+locking it and suspending. It can undo them when you come back.
+.PP
+Without a command,
+.B stasis
+starts and keeps running. Every other command except
+.B check
+and
+.B help
+talks to the Stasis that is already running.
+.PP
+The steps are in
+.BR stasis.kugi ,
+which
+.BR stasis (5)
+describes. On the first start, Stasis writes one that locks the screen after
+5 minutes, if it finds hyprlock, swaylock or gtklock.
+.SH COMMANDS
+.TP
+.B help
+List the commands.
+.TP
+.BR info " [" \-\-json ]
+Show what Stasis is doing, the next step and the order of the steps.
+.TP
+.BR blame " [" \-\-json ]
+Show what keeps the computer awake, and since when.
+.TP
+.B pause
+Pause the countdown until
+.BR "stasis resume" .
+The screen still locks before sleep.
+.TP
+.BI "pause for " time
+Pause for a while, such as
+.BR 30m ", " 1h30m " or " 45s .
+.TP
+.BI "pause until " clock
+Pause until the next time the clock shows this, such as
+.BR 7:05 " or " 17:00 .
+.TP
+.B resume
+End a pause.
+.TP
+.B toggle
+Pause, or end a pause.
+.TP
+.BI "run " step
+Run a step now, even one with
+.BR "enabled false" .
+.TP
+.BR profile " [" \fIname\fR ]
+Show the profiles, or switch to one.
+.B none
+switches back to the main settings. Stasis always starts with those.
+.TP
+.B reload
+Use the config as it is now, and start a fresh countdown. If there is a mistake
+in it, nothing changes.
+.TP
+.BR check " [" \fIfile\fR ]
+Look for mistakes in a config without using it, and show the order of the steps.
+Without a file, it checks the usual one.
+.TP
+.BR watch " [" \-\-waybar ]
+Print the state now and on every change, as one line of JSON each.
+.B \-\-waybar
+prints the fields that Waybar reads.
+.TP
+.B log
+Show the last 500 log lines, oldest first.
+.TP
+.B stop
+Stop Stasis. A running lock screen stays.
+.PP
+.BR toggle\-inhibit ", " trigger " and " dump
+from 1.7 still work for
+.BR toggle ", " run " and " log .
+.SH FILES
+.TP
+.I ~/.config/stasis/stasis.kugi
+The config.
+.B XDG_CONFIG_HOME
+changes the
+.I ~/.config
+part.
+.TP
+.I ~/.local/state/stasis/
+A copy of the last config that worked. Stasis uses it if the config has a
+mistake at startup.
+.B XDG_STATE_HOME
+changes the
+.I ~/.local/state
+part.
+.TP
+.I $XDG_RUNTIME_DIR/stasis/stasis.sock
+The socket that the commands and bars use.
+.SH EXAMPLES
+.TP
+Pause during a talk:
+.B stasis pause for 1h30m
+.TP
+Lock now:
+.B stasis run lock
+.TP
+Try a config before using it:
+.B stasis check ~/new.kugi
+.SH SEE ALSO
+.BR stasis (5),
+.BR loginctl (1)

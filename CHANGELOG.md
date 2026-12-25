@@ -11,6 +11,7 @@ Bad:  "Refactored SleepManager::prepare()." -->
 ### Added
 
 - The Nix flake is back, with a package and modules for NixOS and Home Manager. The modules no longer have `extraArgs` or the tray. Only the Home Manager one still has `extraConfig`, which now takes Kugi.
+- `man stasis` describes the commands and `man 5 stasis` the config.
 - A systemd user service starts Stasis with your graphical session and restarts it after a crash.
 - Use `stasis watch --waybar` for updates as they happen. `stasis info --json` keeps the bar fields from 1.7.
 - Closing the lid pauses the countdown. Set `when-closed "run"` in `lid` to start a fresh countdown instead. Use `on-close` and `on-open` to run commands.

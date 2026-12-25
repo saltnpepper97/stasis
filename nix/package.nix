@@ -2,6 +2,7 @@
   lib,
   rustPlatform,
   buildEnv,
+  installShellFiles,
   coreutils,
   dbus,
   gzip,
@@ -26,6 +27,7 @@ rustPlatform.buildRustPackage {
   src = ../.;
   cargoLock.lockFile = ../Cargo.lock;
 
+  nativeBuildInputs = [ installShellFiles ];
   nativeCheckInputs = [ testTools ];
 
   # The tests rename a copy of sleep. Nix's own only works under its real name,
@@ -44,6 +46,7 @@ rustPlatform.buildRustPackage {
   '';
 
   postInstall = ''
+    installManPage docs/man/stasis.1 docs/man/stasis.5
     install -Dm644 assets/stasis.png $out/share/pixmaps/stasis.png
   '';
 

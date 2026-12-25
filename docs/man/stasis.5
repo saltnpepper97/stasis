@@ -1,0 +1,216 @@
+.TH STASIS 5 "December 2026" "Stasis 2" "File Formats"
+.SH NAME
+stasis.kugi \- config of the Stasis idle manager
+.SH SYNOPSIS
+.I ~/.config/stasis/stasis.kugi
+.SH DESCRIPTION
+The config is written in Kugi. Each setting is a name followed by its value, and
+.B { }
+holds the settings of a block. Text goes in quotes. Lists look like
+.BR [\(dqmpv\(dq,\ \(dqfirefox*\(dq] .
+.B //
+starts a comment. A
+.B !
+in front of a setting or block switches it off.
+.PP
+Run
+.B stasis check
+after editing, then
+.BR "stasis reload" .
+An unknown setting is a mistake.
+.SH EXAMPLE
+.nf
+:: version 1
+
+step "dim" {
+  at 4m
+  run "brightnessctl \-s set 20%"
+  resume "brightnessctl \-r"
+}
+
+lock {
+  at 5m
+  run "swaylock"
+  warn { before 10s, message "Locking in 10 seconds" }
+}
+
+suspend { at 30m }
+
+on\-battery {
+  suspend { at 10m }
+}
+
+profile "presenting" {
+  step "dim" { enabled false }
+  lock { enabled false }
+  suspend { enabled false }
+}
+.fi
+.SH STEPS
+.BR lock ", " screen\-off " and " suspend
+are built in.
+.BI "step \(dq" name \(dq
+makes one of your own. A step that isn't in the config doesn't run. Steps at the
+same time run in the order they have in the file.
+.TP
+.B at
+How long after your last input the step runs, such as
+.BR 90s ", " 5m " or " 1h .
+Required, and more than zero.
+.TP
+.B run
+The shell command. Required for
+.B lock
+and your own steps. Without it,
+.B suspend
+asks logind to suspend, and
+.B screen\-off
+turns the screens off if the compositor supports that.
+.TP
+.B resume
+The command to run when you come back. For
+.BR lock ,
+that is after you unlock. With
+.BR resume ,
+.B screen\-off
+also needs
+.BR run .
+.TP
+.B enabled
+With
+.BR false ,
+the step doesn't run by itself.
+.B stasis run
+still runs it, and
+.B lock
+still locks before sleep and on
+.BR "loginctl lock\-session" .
+Default:
+.BR true .
+.TP
+.B warn { before \fItime\fB, message \fItext\fB, icon \fIname\fB }
+Show a notification this long before the step.
+.B before
+has to be shorter than
+.BR at .
+.B icon
+is optional.
+.PP
+For
+.BR lock ,
+use a locker that runs until you unlock. Leave out
+.B &
+and any option that makes it fork.
+.SH KEEP-AWAKE
+What stops the countdown. When it ends, a full countdown follows.
+.TP
+.B inhibitors
+Whether apps can ask for it, as video players and browsers do. Default:
+.BR true .
+Programs that ask logind only hold off
+.BR suspend .
+.TP
+.B media
+Whether apps that play sound do so. Needs
+.BR pw\-dump " or " pactl .
+Default:
+.BR true .
+.TP
+.B games
+Whether running games do so, if the compositor lists its windows. Default:
+.BR true .
+.TP
+.B extra\-games
+A list of games that Stasis misses, by program name, app id or folder.
+.TP
+.B gamepad
+Whether using a controller counts as input. Default:
+.BR true .
+.TP
+.B apps
+A list of app ids that do so while they have a window open.
+.SH NO-SUSPEND
+What only holds off
+.BR suspend .
+.BR apps " and " media
+are lists of names.
+.SH IGNORE
+What never keeps the computer awake.
+.TP
+.BR media ", " games
+Lists of names, as
+.B stasis blame
+shows them.
+.TP
+.B remote\-media
+Whether to ignore sound from another device. Default:
+.BR true .
+.SH LID
+.TP
+.BR on\-close ", " on\-open
+Commands to run.
+.TP
+.B when\-closed
+.B \(dqpause\(dq
+stops the countdown while the lid is closed.
+.B \(dqrun\(dq
+starts a fresh one. Default:
+.BR \(dqpause\(dq .
+.SH SLEEP
+These apply to any sleep, whoever started it.
+.TP
+.B lock\-first
+Run the
+.B lock
+step first. Default:
+.BR true .
+.TP
+.BR before ", " after
+Commands to run. The screen locks after 2 seconds even if
+.B before
+is still running.
+.SH RUN-ON
+.TP
+.B start
+A command to run once when Stasis starts.
+.TP
+.BR ac ", " battery
+Commands to run when UPower first reports the power source, and when it changes.
+.SH NOTIFICATIONS
+.TP
+.B resume
+Say when a timed pause ends. Default:
+.BR true .
+.TP
+.B icon
+An icon name or path for all notifications. Default:
+.BR \(dqstasis\(dq .
+.SH LOG
+.BI "log \(dq" level \(dq
+sets how much Stasis says:
+.BR error ", " warn ", " info " or " debug .
+Default:
+.BR \(dqinfo\(dq .
+.SH NAMES IN LISTS
+Case doesn't matter.
+.B *
+matches any text and
+.B ?
+one character. Otherwise the whole name has to match.
+.SH BATTERY AND PROFILES
+.B on\-battery { }
+and
+.BI "profile \(dq" name "\(dq { }"
+hold only the settings that differ. A profile wins over
+.BR on\-battery .
+Lists are replaced, not added to. With
+.BR "inherit false" ,
+a profile starts from nothing instead. A profile can't be called
+.BR none .
+.SH INCLUDES
+.B :: include \(dq\fIfile\fB\(dq
+loads another file at that place, and later settings win.
+.B :: include?
+skips a file that isn't there.
+.SH SEE ALSO
+.BR stasis (1)
