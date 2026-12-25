@@ -364,7 +364,13 @@ pub fn ask(command: &Command) -> Result<String, String> {
         Command::Reload => {
             let info = reply.info.ok_or("the answer from Stasis has no state")?;
             let mut lines = reply.warnings;
-            lines.push(format!("Reloaded. {}", steps_line(&info)));
+            let profile = info.profile.as_ref();
+            let using = profile.map(|name| format!(", using profile {name}"));
+            lines.push(format!(
+                "Reloaded{}. {}",
+                using.unwrap_or_default(),
+                steps_line(&info)
+            ));
             lines.join("\n\n")
         }
         Command::Log => reply

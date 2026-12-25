@@ -2701,3 +2701,18 @@ fn ending_a_pause_says_so() {
         assert_eq!(stasis.tell(&[end]), "Stasis is no longer paused");
     }
 }
+
+#[test]
+fn a_reload_names_the_profile_in_use() {
+    let stasis = Stasis::start(
+        "reload-profile",
+        r#"
+step "test" { at 1h, run "true" }
+profile "tv" { step "test" { at 2h } }
+"#,
+    );
+    let reload = || stasis.tell(&["reload"]);
+    assert_eq!(reload(), "Reloaded. Steps: test at 1h");
+    stasis.tell(&["profile", "tv"]);
+    assert_eq!(reload(), "Reloaded, using profile tv. Steps: test at 2h");
+}
