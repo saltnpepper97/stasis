@@ -2692,3 +2692,12 @@ profile "apps" { keep-awake { apps ["mpv"] } }
     stasis.tell(&["run", "test"]);
     stasis.wait_for_log(&["test"]);
 }
+
+#[test]
+fn ending_a_pause_says_so() {
+    let stasis = Stasis::start("unpause", r#"step "test" { at 1h, run "true" }"#);
+    for end in ["resume", "toggle"] {
+        stasis.tell(&["pause"]);
+        assert_eq!(stasis.tell(&[end]), "Stasis is no longer paused");
+    }
+}

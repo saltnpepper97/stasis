@@ -372,7 +372,7 @@ pub fn ask(command: &Command) -> Result<String, String> {
             .ok_or("the answer from Stasis has no log")?
             .join("\n"),
         Command::Stop => "Stopped".into(),
-        _ => "Not paused".into(),
+        _ => "Stasis is no longer paused".into(),
     })
 }
 
