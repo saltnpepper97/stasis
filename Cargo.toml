@@ -12,8 +12,8 @@ publish = false
 evdev = { version = "0.13.2", default-features = false }
 # The trait for reading zbus signals. zbus brings it in anyway.
 futures-core = { version = "0.3.34", default-features = false }
-# Local until Kugi is published.
-kugi = { path = "../kugi", features = ["serde"] }
+# Reads the config.
+kugi = { version = "0.1.1", features = ["serde"] }
 # Hears when a game ends and when a controller appears. Tokio brings it in anyway.
 rustix = { version = "1", features = ["process", "fs"] }
 serde = { version = "1.0.230", features = ["derive"] }

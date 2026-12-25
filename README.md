@@ -22,9 +22,8 @@ Stasis 2 reads `stasis.kugi` and leaves `stasis.rune` alone.
 
 ## Build and install
 
-Use Rust 1.89 or newer. Put the Kugi checkout in `../kugi`, next to
-this folder. Your compositor needs `ext-idle-notify`. From this folder,
-build and install for your user.
+Use Rust 1.89 or newer. Your compositor needs `ext-idle-notify`. From
+this folder, build and install for your user.
 
 ```sh
 cargo build --release
