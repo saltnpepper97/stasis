@@ -414,7 +414,7 @@ fn now_ms() -> u64 {
 
 fn blame(holds: &[Hold], now_ms: u64) -> String {
     if holds.is_empty() {
-        return "Nothing that Stasis knows of keeps the computer awake".into();
+        return "Nothing is keeping the computer awake".into();
     }
     let line = |hold: &Hold| {
         let time = show_time(Duration::from_millis(now_ms.saturating_sub(hold.since_ms)));

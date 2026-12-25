@@ -22,6 +22,11 @@ If a section is blank, ask. Don't invent a look. Delete sections that don't appl
 - **Wording:** "Stasis is no longer paused", after `stasis resume` or `stasis toggle`
 - **Why:** "Not paused" sounded funny
 
+## When nothing holds the computer awake (settled)
+
+- **Wording:** `stasis blame` says "Nothing is keeping the computer awake"
+- **Why:** the owner found "Nothing that Stasis knows of keeps the computer awake" clumsy
+
 ## Still open
 
 - **Waybar** (proposed). Help says "Print a line of JSON on every change". The tooltip shows "Profile", "State", "Manual Pause" and, when known, "Next" with the step name. When offline it says "Stasis not running".
