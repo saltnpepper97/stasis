@@ -38,6 +38,34 @@ Screen power and window matching need compositor support. You can supply
 your own screen commands. Stasis uses logind for sleep and lock signals,
 UPower for the battery and lid, and `pw-dump` or `pactl` for sound.
 
+### Nix
+
+The flake has a package, an overlay, and modules for NixOS and Home Manager.
+To build it from this folder, run `nix build`.
+
+Add this repo to the `inputs` of your own flake as `stasis`, then import one
+module: `stasis.nixosModules.default` or `stasis.homeModules.default`. Both
+run Stasis as a user service.
+
+```nix
+services.stasis = {
+  enable = true;
+  # The programs your config runs. Stasis can't find them otherwise, and the
+  # screen wouldn't lock.
+  extraPathPackages = with pkgs; [ swaylock brightnessctl ];
+};
+```
+
+With Home Manager, `extraConfig` can hold the text of your `stasis.kugi`. Run
+`stasis reload` after changing it. The NixOS module leaves the config to you.
+
+On NixOS, swaylock never accepts your password without this line in your
+system configuration:
+
+```nix
+security.pam.services.swaylock = {};
+```
+
 ## Config
 
 On first start Stasis writes `~/.config/stasis/stasis.kugi` or
