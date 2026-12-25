@@ -189,7 +189,9 @@ dependencies = [
 
 [[package]]
 name = "kugi"
-version = "0.1.0"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eba03a24eae3143cbe5a8442295e06d1601a49251ca960a910054e1e9d14b12f"
 dependencies = [
  "serde",
 ]

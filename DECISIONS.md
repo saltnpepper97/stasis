@@ -15,6 +15,12 @@ When a decision changes, add a new entry and mark the old one "Replaced by" with
 
 -->
 
+## 2026-12-25: Kugi comes from crates.io
+
+- **Why:** it is published now, so Stasis builds without a folder next to it. This replaces that part of "The config can be Kugi or TOML"
+- **Cost:** a change in Kugi has to be released before Stasis can use it
+- **Decided by:** owner
+
 ## 2026-12-24: Follow the compositor until logind says locked
 
 - **Why:** an initial false hint says nothing about a locker that never tells logind. After a true hint, a false one ends that lock even if the compositor is late
