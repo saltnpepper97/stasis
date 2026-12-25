@@ -28,6 +28,8 @@ this folder, build and install for your user.
 ```sh
 cargo build --release
 install -Dm755 target/release/stasis "$HOME/.local/bin/stasis"
+install -Dm644 docs/man/stasis.1 "$HOME/.local/share/man/man1/stasis.1"
+install -Dm644 docs/man/stasis.5 "$HOME/.local/share/man/man5/stasis.5"
 ```
 
 Put `~/.local/bin` on your PATH. Start `stasis` in a terminal in your
