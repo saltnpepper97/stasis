@@ -52,6 +52,7 @@ it from this folder with Rust 1.89 or newer:
 ```sh
 cargo build --release --locked
 install -Dm755 target/release/stasis "$HOME/.local/bin/stasis"
+install -Dm644 assets/stasis.png "$HOME/.local/share/icons/hicolor/256x256/apps/stasis.png"
 install -Dm644 docs/man/stasis.1 "$HOME/.local/share/man/man1/stasis.1"
 install -Dm644 docs/man/stasis.5 "$HOME/.local/share/man/man5/stasis.5"
 ```
