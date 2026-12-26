@@ -4,7 +4,8 @@ version = "2.0.0-dev"
 edition = "2024"
 rust-version = "1.89"
 description = "An idle manager for Wayland"
-# No licence has been chosen yet.
+license = "MIT"
+# Not on crates.io until the owner releases it there.
 publish = false
 
 [dependencies]

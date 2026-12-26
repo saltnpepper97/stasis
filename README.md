@@ -10,6 +10,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/status-active-brightgreen?style=for-the-badge" alt="Status: active"/>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blueviolet?style=for-the-badge" alt="License: MIT"/></a>
   <img src="https://img.shields.io/badge/display-Wayland-blue?style=for-the-badge&logo=wayland&logoColor=white" alt="Display: Wayland"/>
   <img src="https://img.shields.io/badge/Rust-1.89+-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.89 or newer"/>
   <a href="https://ko-fi.com/dustinpilgrim"><img src="https://img.shields.io/badge/Ko--fi-support-FF5E5B?style=for-the-badge&logo=kofi&logoColor=white" alt="Support Stasis on Ko-fi"/></a>
@@ -205,3 +206,9 @@ compositors can come as a pull request right away.
 If Stasis is useful to you, you can support it on
 [Ko-fi](https://ko-fi.com/dustinpilgrim) or
 [GitHub Sponsors](https://github.com/sponsors/saltnpepper97).
+
+## License
+
+Stasis 2 is under the [MIT license](LICENSE). Versions up to 1.7 are under
+GPL-3.0-only. `protocols/hyprland-lock-notify-v1.xml` comes from Hyprland and
+has its own BSD-3-Clause license at the top.

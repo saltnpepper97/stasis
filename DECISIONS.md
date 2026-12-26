@@ -15,6 +15,13 @@ When a decision changes, add a new entry and mark the old one "Replaced by" with
 
 -->
 
+## 2026-12-26: Stasis 2 is under the MIT license
+
+- **Why:** the game library that brought in the AGPL is gone, all crates have permissive licences, and Kugi is MIT too. By git blame, the lines taken over from 1.7 are the owner's own
+- **Instead of:** GPL-3.0-only, as 1.7 was and stays, or Apache-2.0
+- **Cost:** anyone can use Stasis in closed programs. Binaries have to come with the notices of the crates and of Hyprland's lock protocol
+- **Decided by:** owner
+
 ## 2026-12-26: No TOML for now
 
 - **Why:** a second format means more docs, tests and support questions. Adding it later breaks nobody, but removing it would

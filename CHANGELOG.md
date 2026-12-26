@@ -64,6 +64,10 @@ Bad:  "Refactored SleepManager::prepare()." -->
 - `stasis log` shows the last 500 log lines, oldest first. Stasis keeps them in memory only.
 - `run-on` runs a command at startup and one for the power source when UPower first answers and whenever it changes.
 
+### Changed
+
+- Stasis is now under the MIT license instead of GPL-3.0-only.
+
 ### Fixed
 
 - Stasis keeps following the power source if UPower restarts in the middle of a request.
