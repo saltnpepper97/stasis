@@ -93,12 +93,15 @@ for screen power, warnings and profiles.
 - Stasis tries to lock before sleep by default, even during a pause.
   This needs a lock step. Set `lock-first false` in `sleep` to turn it off.
 - Write `stasis pause for 30m` or `stasis pause until 17:00`. The old names `toggle-inhibit` and
-  `trigger` still work. Use `stasis info` or `stasis check` for settings.
+  `trigger` still work, also as `trigger all`.
+- Use `stasis info` instead of `list actions`, and `stasis profile` without a name instead of
+  `list profiles`. `stasis check` shows both.
 - [Waybar](bars.md) can keep using `info --json`. Plain `watch` sends
   the new socket state, including the next deadline.
 
 ## What's gone
 
+`notify_before_action` is gone, as a step only shows a notification if it has `warn`.
 GPU low-power mode, `stasis report`, the tray, automatic detection of
 Bottles games and `debounce_seconds` are gone. Replace regular expressions
 with wildcards. `*` matches any text and `?` matches one character. Names

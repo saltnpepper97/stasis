@@ -849,6 +849,83 @@ fn hyprlock_comes_first_only_with_a_config_of_its_own() {
 }
 
 #[test]
+fn another_config_can_be_given_at_the_start() {
+    let folder = first_start("given", &["swaylock"]);
+    folder.write_config("lock { at 7m, run \"true\" }");
+    let usual = std::fs::read_to_string(folder.config()).unwrap();
+    let given = folder.0.join("given.kugi");
+    let write = |config: &str| std::fs::write(&given, format!(":: version 1\n{config}")).unwrap();
+    write("lock { at 9m, run \"true\" }");
+
+    let start = |folder: &Folder| {
+        let compositor = Compositor::start(&folder.0.join("wayland"));
+        let messages = std::fs::File::create(folder.0.join("messages")).unwrap();
+        let file = given.to_str().unwrap();
+        let daemon = command(folder, &["--config", file])
+            .stderr(messages)
+            .spawn()
+            .unwrap();
+        (compositor, daemon)
+    };
+    let (compositor, daemon) = start(&folder);
+    let mut stasis = Stasis {
+        folder,
+        compositor,
+        daemon,
+    };
+    stasis.wait_until_ready();
+    assert!(stasis.tell(&["info"]).contains("lock at 9m"));
+    write("lock { at 8m, run \"true\" }");
+    assert!(stasis.tell(&["reload"]).contains("lock at 8m"));
+    // The copy is for the usual config, which this one mustn't replace.
+    assert!(!stasis.folder.0.join(".local/state").exists());
+
+    // With a mistake, or without the file, it still locks.
+    for is_there in [true, false] {
+        stasis.tell(&["stop"]);
+        stasis.daemon.wait().unwrap();
+        std::fs::remove_file(stasis.folder.0.join("wayland")).unwrap();
+        if is_there {
+            write("lok { at 5m }");
+        } else {
+            std::fs::remove_file(&given).unwrap();
+        }
+        (stasis.compositor, stasis.daemon) = start(&stasis.folder);
+        stasis.wait_until_ready();
+        let info = stasis.tell(&["info"]);
+        assert!(info.contains("lock at 5m"), "{info}");
+        assert!(info.contains("given.kugi"), "{info}");
+        assert!(!given.exists() || is_there);
+    }
+    assert_eq!(
+        std::fs::read_to_string(stasis.folder.config()).unwrap(),
+        usual
+    );
+}
+
+#[test]
+fn every_step_can_run_at_once() {
+    let stasis = Stasis::start(
+        "all",
+        r#"
+        suspend { at 3h, run "echo suspend >> $LOG" }
+        step "dim" { at 1h, run "echo dim >> $LOG" }
+        step "off" { at 2h, run "echo off >> $LOG", enabled false }
+        "#,
+    );
+    assert_eq!(stasis.tell(&["trigger", "all"]), "Running dim, suspend");
+    stasis.wait_for_log(&["dim", "suspend"]);
+
+    let own = r#"
+        step "dim" { at 1h, run "echo dim >> $LOG" }
+        step "all" { at 2h, run "echo own >> $LOG" }
+    "#;
+    let stasis = Stasis::start("own-all", own);
+    assert_eq!(stasis.tell(&["run", "all"]), "Running all");
+    stasis.wait_for_log(&["own"]);
+}
+
+#[test]
 fn a_mistake_at_the_first_start_still_locks_and_stays_as_it_is() {
     let folder = first_start("mistake", &["swaylock"]);
     folder.write_config("lok { at 5m }");

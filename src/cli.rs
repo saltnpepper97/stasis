@@ -13,6 +13,7 @@ use crate::text::{show_steps, show_time};
 pub const HELP: &str = "\
 Usage:
   stasis                  Start Stasis
+  stasis --config <file>  Start Stasis with another config
   stasis info [--json]    Show what Stasis is doing
   stasis blame [--json]   Show what keeps the computer awake
   stasis pause            Pause until you resume
@@ -20,20 +21,22 @@ Usage:
   stasis pause until 17:00  Pause until the next 17:00 on your clock
   stasis resume           End a pause
   stasis toggle           Pause, or end a pause
-  stasis run <step>       Run a step now, such as lock or dim
+  stasis run <step>       Run a step now, such as lock or dim. all runs every step
   stasis log              Show the last 500 log lines, oldest first
   stasis watch [--waybar] Print a line of JSON on every change
   stasis profile [name]   Show the profiles, or switch to one. none switches back
   stasis reload           Use the config as it is now
   stasis check [file]     Look for mistakes in a config without using it
-  stasis stop             Stop Stasis";
+  stasis stop             Stop Stasis
+  stasis --version        Show the version";
 
 const PAUSED: &str = "Paused until you run: stasis resume";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
-    Start,
+    Start { config: Option<String> },
     Help,
+    Version,
     Info { json: bool },
     Blame { json: bool },
     Pause { time: Option<Duration> },
@@ -41,6 +44,7 @@ pub enum Command {
     Resume,
     Toggle,
     Run { step: String },
+    RunAll,
     Log,
     Watch { waybar: bool },
     Profile { name: Option<String> },
@@ -51,7 +55,12 @@ pub enum Command {
 
 pub fn parse(args: &[&str]) -> Result<Command, String> {
     match args {
-        [] => Ok(Command::Start),
+        [] => Ok(Command::Start { config: None }),
+        ["--config" | "-c", file] if !file.is_empty() => Ok(Command::Start {
+            config: Some((*file).into()),
+        }),
+        ["--config" | "-c", ..] => Err("--config needs one file, and only starts Stasis".into()),
+        ["version" | "--version" | "-V"] => Ok(Command::Version),
         ["help" | "--help" | "-h"] => Ok(Command::Help),
         ["info"] => Ok(Command::Info { json: false }),
         ["info", "--json"] => Ok(Command::Info { json: true }),
@@ -61,16 +70,17 @@ pub fn parse(args: &[&str]) -> Result<Command, String> {
         ["pause", "for", time] => match parse_time(time) {
             Some(time) => Ok(Command::Pause { time: Some(time) }),
             None => Err(format!(
-                "\"{time}\" isn't a time. Write it like 30m or 1h30m"
+                "\"{time}\" isn't a time. Write it like 30m, 1h30m or 1d"
             )),
         },
         ["pause", "until", clock] => Ok(Command::PauseUntil {
             clock: (*clock).into(),
-            ms: until(clock)?,
+            ms: until(&parse_clock(clock)?)?,
         }),
         ["resume"] => Ok(Command::Resume),
         // The second names are from 1.7, for keys that are already set up.
         ["toggle" | "toggle-inhibit"] => Ok(Command::Toggle),
+        ["run" | "trigger", "all"] => Ok(Command::RunAll),
         ["run", step] => Ok(Command::Run {
             step: (*step).into(),
         }),
@@ -78,8 +88,8 @@ pub fn parse(args: &[&str]) -> Result<Command, String> {
         ["trigger", step] => Ok(Command::Run {
             step: match *step {
                 "dpms" => "screen-off",
-                "lock_screen" => "lock",
-                step => step,
+                "lock_screen" | "lock-screen" | "lockscreen" => "lock",
+                step => step.strip_prefix("custom:").unwrap_or(step),
             }
             .into(),
         }),
@@ -108,6 +118,7 @@ fn parse_time(text: &str) -> Option<Duration> {
         let digits = rest.find(|c: char| !c.is_ascii_digit())?;
         let number: u64 = rest[..digits].parse().ok()?;
         let unit = match rest.as_bytes()[digits] {
+            b'd' => 86400,
             b'h' => 3600,
             b'm' => 60,
             b's' => 1,
@@ -119,8 +130,15 @@ fn parse_time(text: &str) -> Option<Duration> {
     (seconds > 0).then(|| Duration::from_secs(seconds))
 }
 
-/// Milliseconds to the next occurrence on the local clock.
-fn until(clock: &str) -> Result<u64, String> {
+/// Reads a time such as `17:00` or `5:30pm`, and returns it with 24 hours.
+fn parse_clock(text: &str) -> Result<String, String> {
+    let mistake = || format!("\"{text}\" isn't a time of day. Write it like 7:05, 17:00 or 5:30pm");
+    let lower = text.to_ascii_lowercase();
+    let (clock, noon) = match (lower.strip_suffix("am"), lower.strip_suffix("pm")) {
+        (Some(clock), _) => (clock, Some(0)),
+        (_, Some(clock)) => (clock, Some(12)),
+        _ => (&*lower, None),
+    };
     let valid = matches!(
         clock.as_bytes(),
         [b'0'..=b'9', b':', b'0'..=b'5', b'0'..=b'9']
@@ -128,11 +146,21 @@ fn until(clock: &str) -> Result<u64, String> {
             | [b'2', b'0'..=b'3', b':', b'0'..=b'5', b'0'..=b'9']
     );
     if !valid {
-        return Err(format!(
-            "\"{clock}\" isn't a 24-hour time. Write it like 7:05 or 17:00"
-        ));
+        return Err(mistake());
     }
+    let Some(noon) = noon else {
+        return Ok(clock.into());
+    };
+    let (hour, minute) = clock.split_once(':').ok_or_else(mistake)?;
+    match hour.parse::<u32>() {
+        // 12:30am is half an hour after midnight, and 12:30pm after noon.
+        Ok(hour @ 1..=12) => Ok(format!("{}:{minute}", hour % 12 + noon)),
+        _ => Err(mistake()),
+    }
+}
 
+/// Milliseconds to the next occurrence on the local clock.
+fn until(clock: &str) -> Result<u64, String> {
     // A day can be an hour shorter or longer when the clocks change.
     for when in [clock.to_owned(), format!("tomorrow {clock}")] {
         let output = std::process::Command::new("date")
@@ -161,7 +189,9 @@ fn until(clock: &str) -> Result<u64, String> {
 /// What to ask Stasis, if the command needs it.
 fn request(command: &Command) -> Option<Request> {
     match command {
-        Command::Start | Command::Help | Command::Check { .. } => None,
+        Command::Start { .. } | Command::Help | Command::Version | Command::Check { .. } => None,
+        // It has to know the steps first.
+        Command::RunAll => None,
         Command::Info { .. } | Command::Blame { .. } => Some(Request::Info {}),
         Command::Pause { time } => Some(Request::Pause {
             for_ms: time.map(ms),
@@ -304,8 +334,39 @@ fn settings_summary(settings: &Settings) -> String {
     format!("Steps: {}\n{off}Lock: {lock}", settings.order())
 }
 
+/// Runs every step that isn't switched off, the soonest first.
+fn run_all() -> Result<String, String> {
+    let folder = socket::folder()?;
+    let info = socket::ask(&folder, &Request::Info {})?.info;
+    let info = info.ok_or("the answer from Stasis has no state")?;
+    let names = info.steps.iter().map(|step| step.step.as_str());
+    // Someone may have given a step of their own this name.
+    let own: Vec<_> = names.clone().filter(|name| *name == "all").collect();
+    let is_locked = info.state == State::Locked;
+    let steps = if own.is_empty() {
+        names
+            .filter(|name| !(is_locked && *name == StepName::Lock.as_str()))
+            .collect()
+    } else {
+        own
+    };
+    if steps.is_empty() {
+        return Err("there is no step to run".into());
+    }
+    for step in &steps {
+        let step = (*step).into();
+        socket::ask(&folder, &Request::Run { step })?;
+    }
+    Ok(format!("Running {}", steps.join(", ")))
+}
+
 /// Asks the running Stasis, and returns what to print.
 pub fn ask(command: &Command) -> Result<String, String> {
+    match command {
+        Command::RunAll => return run_all(),
+        Command::Version => return Ok(format!("stasis {}", env!("CARGO_PKG_VERSION"))),
+        _ => {}
+    }
     let Some(request) = request(command) else {
         return Ok(HELP.into());
     };
@@ -505,7 +566,34 @@ mod tests {
             time: Some(Duration::from_secs(seconds)),
         };
         for (args, command) in [
-            (&[] as &[&str], Command::Start),
+            (&[] as &[&str], Command::Start { config: None }),
+            (
+                &["--config", "a.kugi"],
+                Command::Start {
+                    config: Some("a.kugi".into()),
+                },
+            ),
+            (
+                &["-c", "a.kugi"],
+                Command::Start {
+                    config: Some("a.kugi".into()),
+                },
+            ),
+            (&["--version"], Command::Version),
+            (&["-V"], Command::Version),
+            (&["pause", "for", "1d2h"], pause(93_600)),
+            (&["run", "all"], Command::RunAll),
+            (&["trigger", "all"], Command::RunAll),
+            (
+                &["trigger", "custom:dim"],
+                Command::Run { step: "dim".into() },
+            ),
+            (
+                &["trigger", "lock-screen"],
+                Command::Run {
+                    step: "lock".into(),
+                },
+            ),
             (&["info", "--json"], Command::Info { json: true }),
             (&["pause"], Command::Pause { time: None }),
             (&["pause", "for", "30m"], pause(1800)),
@@ -573,10 +661,25 @@ mod tests {
     fn pause_until_takes_only_hours_and_minutes() {
         for time in [
             "", "17", "7:5", "017:00", "24:00", "2:60", "+1:00", "1:+5", "12:00:00", " 1:00",
-            "é:00", "noon",
+            "é:00", "noon", "pm", "5pm", "0:30am", "13:00pm", "1:30 pm", "1:30xm",
         ] {
             let error = parse(&["pause", "until", time]).unwrap_err();
-            assert!(error.contains("24-hour"), "{time}: {error}");
+            assert!(error.contains("time of day"), "{time}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_time_can_have_am_or_pm() {
+        for (text, clock) in [
+            ("17:00", "17:00"),
+            ("7:05", "7:05"),
+            ("1:30pm", "13:30"),
+            ("1:30AM", "1:30"),
+            ("12:30am", "0:30"),
+            ("12:30PM", "12:30"),
+            ("11:59pm", "23:59"),
+        ] {
+            assert_eq!(parse_clock(text).as_deref(), Ok(clock));
         }
     }
 
@@ -597,6 +700,9 @@ mod tests {
         }
         for args in [&["pause", "30m"] as &[&str], &["dance"], &["info", "x"]] {
             assert!(parse(args).unwrap_err().contains("unknown command"));
+        }
+        for args in [&["--config"] as &[&str], &["-c", ""], &["-c", "a", "info"]] {
+            assert!(parse(args).unwrap_err().contains("needs one file"));
         }
     }
 

@@ -3,17 +3,27 @@
 stasis \- an idle manager for Wayland
 .SH SYNOPSIS
 .B stasis
-.RI [ command ]
+.RB [ \-\-config
+.IR file ]
+.br
+.B stasis
+.I command
 .SH DESCRIPTION
 Stasis runs steps when you stop using the computer, such as dimming the screen,
 locking it and suspending. It can undo them when you come back.
 .PP
+.BR \-\-config ,
+or
+.BR \-c ,
+starts Stasis with another config than the usual one.
+.B stasis reload
+reads that one again. If it has a mistake or isn't there at the start, Stasis
+only locks the screen.
+.PP
 Without a command,
 .B stasis
 starts and keeps running. Every other command except
-.B check
-and
-.B help
+.BR check ", " help " and " \-\-version
 talks to the Stasis that is already running.
 .PP
 The steps are in
@@ -40,11 +50,11 @@ The screen still locks before sleep.
 .TP
 .BI "pause for " time
 Pause for a while, such as
-.BR 30m ", " 1h30m " or " 45s .
+.BR 30m ", " 1h30m " or " 1d .
 .TP
 .BI "pause until " clock
 Pause until the next time the clock shows this, such as
-.BR 7:05 " or " 17:00 .
+.BR 7:05 ", " 17:00 " or " 5:30pm .
 .TP
 .B resume
 End a pause.
@@ -55,6 +65,9 @@ Pause, or end a pause.
 .BI "run " step
 Run a step now, even one with
 .BR "enabled false" .
+.B all
+runs every other step, including
+.BR suspend .
 .TP
 .BR profile " [" \fIname\fR ]
 Show the profiles, or switch to one.
@@ -79,6 +92,9 @@ Show the last 500 log lines, oldest first.
 .TP
 .B stop
 Stop Stasis. A running lock screen stays.
+.TP
+.BR \-\-version ", " \-V
+Show the version.
 .PP
 .BR toggle\-inhibit ", " trigger " and " dump
 from 1.7 still work for

@@ -11,7 +11,7 @@ fn main() -> ExitCode {
         .collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let result = match cli::parse(&args) {
-        Ok(Command::Start) => daemon::start().map_err(|error| error.to_string()),
+        Ok(Command::Start { config }) => daemon::start(config).map_err(|error| error.to_string()),
         Ok(Command::Watch { waybar }) => cli::watch(waybar),
         Ok(Command::Check { file }) => cli::check(file.as_deref()).map(print),
         Ok(command) => cli::ask(&command).map(print),
