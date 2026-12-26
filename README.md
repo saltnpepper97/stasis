@@ -38,8 +38,8 @@ undoes it when you come back. It leaves you alone during a game, a film or a cal
   ATLauncher and umu. Using a controller counts as input.
 - **Media and calls.** Music, films and calls keep the computer awake, or only hold off suspend.
 - **Apps.** Listens when they ask to stay awake. You can also list your own, or ignore some.
-- **Safe locking.** Locks before sleep, whoever started it. A mistake in the config never
-  stops the lock.
+- **Safe locking.** Locks before sleep, whoever started it. With a mistake in the config,
+  Stasis goes back to the last one that worked.
 - **Laptops.** Other times on battery, and commands for the lid.
 - **Profiles.** Switch to other settings with one command.
 - **Bars.** Works with [Waybar and Quickshell](docs/bars.md).
@@ -101,8 +101,9 @@ Turn off other idle managers first, including the idle steps in Noctalia or
 DMS. Then choose one:
 
 - **Your compositor:** add `stasis` to its startup commands, such as `exec stasis` in sway.
-- **systemd:** if your session starts `graphical-session.target`, use the
-  [service](packaging/stasis.service). It restarts Stasis after a crash.
+- **systemd:** the [service](packaging/stasis.service) restarts Stasis after a crash.
+  Your session has to start `graphical-session.target` and pass `WAYLAND_DISPLAY`
+  to systemd. Without that, Stasis can't start and nothing locks.
 
   ```sh
   install -Dm644 packaging/stasis.service "$HOME/.config/systemd/user/stasis.service"
@@ -159,7 +160,7 @@ Run `stasis check` to look for mistakes, then `stasis reload` to use it.
 | `stasis blame` | Show what keeps the computer awake |
 | `stasis pause` | Pause. Add `for 30m` or `until 5:30pm` to end it by itself |
 | `stasis resume`, `stasis toggle` | End a pause, or switch it on and off |
-| `stasis run <step>` | Run a step now, such as `lock`, `suspend` or `dim`. `all` runs every step |
+| `stasis run <step>` | Run a step now, such as `lock`, `suspend` or `dim`. `all` runs every step, unless you have a step with that name |
 | `stasis profile [name]` | Show the profiles or switch to one. `none` switches back |
 | `stasis check [file]` | Look for mistakes without using the config |
 | `stasis reload` | Use the changed config |
