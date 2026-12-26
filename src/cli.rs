@@ -1,6 +1,7 @@
 //! The commands that talk to a running Stasis.
 
 use std::io::Write;
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::{self, Config, Mode, NO_PROFILE, Power, Settings};
@@ -335,9 +336,8 @@ fn settings_summary(settings: &Settings) -> String {
 }
 
 /// Runs every step that isn't switched off, the soonest first.
-fn run_all() -> Result<String, String> {
-    let folder = socket::folder()?;
-    let info = socket::ask(&folder, &Request::Info {})?.info;
+fn run_all(folder: &Path) -> Result<String, String> {
+    let info = socket::ask(folder, &Request::Info {})?.info;
     let info = info.ok_or("the answer from Stasis has no state")?;
     let names = info.steps.iter().map(|step| step.step.as_str());
     // Someone may have given a step of their own this name.
@@ -354,8 +354,17 @@ fn run_all() -> Result<String, String> {
         return Err("there is no step to run".into());
     }
     for step in &steps {
-        let step = (*step).into();
-        socket::ask(&folder, &Request::Run { step })?;
+        let request = Request::Run {
+            step: (*step).into(),
+        };
+        if let Err(error) = socket::ask(folder, &request) {
+            // Someone else may have locked it since, which is just as good.
+            let now = socket::ask(folder, &Request::Info {})?.info;
+            let is_locked = now.is_some_and(|info| info.state == State::Locked);
+            if *step != StepName::Lock.as_str() || !is_locked {
+                return Err(error);
+            }
+        }
     }
     Ok(format!("Running {}", steps.join(", ")))
 }
@@ -363,7 +372,7 @@ fn run_all() -> Result<String, String> {
 /// Asks the running Stasis, and returns what to print.
 pub fn ask(command: &Command) -> Result<String, String> {
     match command {
-        Command::RunAll => return run_all(),
+        Command::RunAll => return run_all(&socket::folder()?),
         Command::Version => return Ok(format!("stasis {}", env!("CARGO_PKG_VERSION"))),
         _ => {}
     }
@@ -665,6 +674,56 @@ mod tests {
         ] {
             let error = parse(&["pause", "until", time]).unwrap_err();
             assert!(error.contains("time of day"), "{time}: {error}");
+        }
+    }
+
+    /// Answers each request with the next of these, and returns the requests.
+    fn answering(
+        folder: &Path,
+        replies: Vec<String>,
+    ) -> std::thread::JoinHandle<Vec<serde_json::Value>> {
+        let listener = std::os::unix::net::UnixListener::bind(folder.join("stasis.sock")).unwrap();
+        std::thread::spawn(move || {
+            let answer = |reply: String| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                std::io::BufRead::read_line(&mut std::io::BufReader::new(&stream), &mut line)
+                    .unwrap();
+                writeln!(stream, "{reply}").unwrap();
+                serde_json::from_str(&line).unwrap()
+            };
+            replies.into_iter().map(answer).collect()
+        })
+    }
+
+    #[test]
+    fn running_every_step_goes_on_if_the_screen_locks_meanwhile() {
+        let info = |state: &str| {
+            format!(
+                r#"{{"ok":true,"v":1,"state":"{state}","profile":null,"power":null,"next":null,
+                "paused_until_ms":null,"holds":[],"config_error":null,"steps":[
+                {{"step":"dim","after_ms":1}},{{"step":"lock","after_ms":2}},
+                {{"step":"suspend","after_ms":3}}]}}"#
+            )
+            .replace('\n', "")
+        };
+        let done = || r#"{"ok":true}"#.to_owned();
+        let refused = || r#"{"ok":false,"error":"no"}"#.to_owned();
+        for (after, goes_on) in [("locked", true), ("awake", false)] {
+            let name = format!("stasis-{}-run-all-{after}", std::process::id());
+            let folder = std::env::temp_dir().join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            let mut replies = vec![info("awake"), done(), refused(), info(after)];
+            replies.extend(goes_on.then(done));
+            let requests = answering(&folder, replies);
+            let result = run_all(&folder);
+            assert_eq!(result.is_ok(), goes_on, "{result:?}");
+            let requests = requests.join().unwrap();
+            assert_eq!(requests.len(), if goes_on { 5 } else { 4 });
+            if goes_on {
+                assert_eq!(requests[4]["step"], "suspend");
+            }
+            std::fs::remove_dir_all(&folder).unwrap();
         }
     }
 
