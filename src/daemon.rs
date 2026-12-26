@@ -112,23 +112,27 @@ struct Problem {
 fn first_load(file: Option<&str>, notifier: &mut Notifier) -> (Config, Option<Problem>) {
     let mut error = match load(file, &Mode::default()) {
         Ok(config) => {
-            if file.is_none() {
-                saved::save(&config);
-            }
+            saved::save(&config, file);
             return (config, None);
         }
         Err(error) => error,
     };
-    // The copy is one of the usual config, not of a file given by hand.
-    if file.is_none()
-        && let Some(config) = saved::load()
-    {
+    let last = saved::load(file).map(|config| {
+        let title = "Your config can't be used, so Stasis uses the last one that worked";
+        (config, "the last one that worked", title)
+    });
+    // It has the user's own lock command, which Stasis may not find by itself.
+    let usual = || {
+        let config = file.and_then(|_| saved::load(None))?;
+        let title = "That config can't be used, so Stasis uses your usual one";
+        Some((config, "the usual one as it last worked", title))
+    };
+    if let Some((config, which, title)) = last.or_else(usual) {
         log::set(config.settings(&Mode::default()).log);
         log!(
             Error,
-            "config: using the last one that worked, as this one can't be used\n{error}"
+            "config: using {which}, as this one can't be used\n{error}"
         );
-        let title = "Your config can't be used, so Stasis uses the last one that worked";
         return (
             config,
             Some(Problem {
@@ -153,7 +157,7 @@ fn first_load(file: Option<&str>, notifier: &mut Notifier) -> (Config, Option<Pr
             );
             match load(None, &Mode::default()) {
                 Ok(config) => {
-                    saved::save(&config);
+                    saved::save(&config, None);
                     if let Some(notice) = first::migration(&path) {
                         notifier.show("stasis.rune".into(), notice);
                     }
@@ -413,9 +417,7 @@ impl Daemon {
             log!(Warn, "config: {warning}");
             warnings.push(warning);
         }
-        if self.file.is_none() {
-            saved::save(&new);
-        }
+        saved::save(&new, self.file.as_deref());
         self.config_error = None;
         self.notifier.close(MISTAKE);
         self.change_settings(Some(new), mode);

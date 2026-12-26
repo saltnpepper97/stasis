@@ -450,9 +450,23 @@ const SESSION: &str = "org.gnome.SessionManager";
 
 impl Session {
     pub fn start(bus: &Bus) -> Self {
+        Self::with(bus, false)
+    }
+
+    /// Answers for the screensaver too, with numbers that start over there.
+    pub fn with_screensaver(bus: &Bus) -> Self {
+        Self::with(bus, true)
+    }
+
+    fn with(bus: &Bus, has_screensaver: bool) -> Self {
         let (stops, mut stopped) = unbounded_channel::<()>();
-        bus.serve(SESSION, |bus, mut messages| async move {
-            let mut cookie = 0_u32;
+        let (ready, is_ready) = std::sync::mpsc::channel();
+        bus.serve(SESSION, move |bus, mut messages| async move {
+            if has_screensaver {
+                bus.request_name("org.freedesktop.ScreenSaver").await?;
+            }
+            let _ = ready.send(());
+            let mut last = HashMap::<String, u32>::new();
             loop {
                 let message = tokio::select! {
                     message = poll_fn(|cx| Pin::new(&mut messages).poll_next(cx)) => message,
@@ -464,14 +478,17 @@ impl Session {
                 let header = message.header();
                 match header.member().map(|member| member.as_str()) {
                     Some("Inhibit") => {
-                        cookie += 1;
-                        bus.reply(&header, &cookie).await?;
+                        let service = header.interface().unwrap().to_string();
+                        let cookie = last.entry(service).or_default();
+                        *cookie += 1;
+                        bus.reply(&header, &*cookie).await?;
                     }
-                    Some("Uninhibit") => bus.reply(&header, &()).await?,
+                    Some("Uninhibit" | "UnInhibit") => bus.reply(&header, &()).await?,
                     _ => {}
                 }
             }
         });
+        is_ready.recv().unwrap();
         Self { _stops: stops }
     }
 }

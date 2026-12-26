@@ -18,7 +18,8 @@ or
 starts Stasis with another config than the usual one.
 .B stasis reload
 reads that one again. If it has a mistake or isn't there at the start, Stasis
-only locks the screen.
+uses the last version of it that worked, or else of the usual config. Without
+either, it only locks the screen, if it finds hyprlock, swaylock or gtklock.
 .PP
 Without a command,
 .B stasis
@@ -66,8 +67,9 @@ Pause, or end a pause.
 Run a step now, even one with
 .BR "enabled false" .
 .B all
-runs every other step, including
-.BR suspend .
+runs every step that isn't off, including
+.BR suspend ,
+unless a step has that name.
 .TP
 .BR profile " [" \fIname\fR ]
 Show the profiles, or switch to one.
@@ -109,8 +111,9 @@ changes the
 part.
 .TP
 .I ~/.local/state/stasis/
-A copy of the last config that worked. Stasis uses it if the config has a
-mistake at startup.
+A copy of the last config that worked, and one for each file used with
+.BR \-\-config .
+Stasis uses it if the config has a mistake or is gone at startup.
 .B XDG_STATE_HOME
 changes the
 .I ~/.local/state
