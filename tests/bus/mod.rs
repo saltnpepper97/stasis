@@ -441,6 +441,41 @@ impl Desktop {
     }
 }
 
+/// A session manager like GNOME's. It stops once dropped.
+pub struct Session {
+    _stops: UnboundedSender<()>,
+}
+
+const SESSION: &str = "org.gnome.SessionManager";
+
+impl Session {
+    pub fn start(bus: &Bus) -> Self {
+        let (stops, mut stopped) = unbounded_channel::<()>();
+        bus.serve(SESSION, |bus, mut messages| async move {
+            let mut cookie = 0_u32;
+            loop {
+                let message = tokio::select! {
+                    message = poll_fn(|cx| Pin::new(&mut messages).poll_next(cx)) => message,
+                    _ = stopped.recv() => return Ok(()),
+                };
+                let Some(message) = message.transpose()? else {
+                    return Ok(());
+                };
+                let header = message.header();
+                match header.member().map(|member| member.as_str()) {
+                    Some("Inhibit") => {
+                        cookie += 1;
+                        bus.reply(&header, &cookie).await?;
+                    }
+                    Some("Uninhibit") => bus.reply(&header, &()).await?,
+                    _ => {}
+                }
+            }
+        });
+        Self { _stops: stops }
+    }
+}
+
 /// A desktop portal. It stops once dropped.
 pub struct Portal {
     _stops: UnboundedSender<()>,
@@ -550,6 +585,30 @@ impl App {
             .bus
             .call_method(bus, "/org/freedesktop/DBus", bus, "RequestName", replace);
         self.runtime.block_on(call).unwrap();
+    }
+
+    /// Returns the number to end it with.
+    pub fn inhibit_session(&self, name: &str, what: u32) -> u32 {
+        self.call_session("Inhibit", &(name, 0_u32, "busy", what))
+            .body()
+            .deserialize()
+            .unwrap()
+    }
+
+    pub fn uninhibit_session(&self, cookie: u32) {
+        self.call_session("Uninhibit", &(cookie,));
+    }
+
+    fn call_session<B: serde::Serialize + zbus::DynamicType>(
+        &self,
+        method: &str,
+        body: &B,
+    ) -> zbus::Message {
+        let path = "/org/gnome/SessionManager";
+        let call = self
+            .bus
+            .call_method(Some(SESSION), path, Some(SESSION), method, body);
+        self.runtime.block_on(call).unwrap()
     }
 
     /// Returns the path to end it with.

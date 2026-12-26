@@ -13,7 +13,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use bus::{App, Bus, Desktop, Logind, Notice, Notifications, Order, Portal, UPower};
+use bus::{App, Bus, Desktop, Logind, Notice, Notifications, Order, Portal, Session, UPower};
 use compositor::{Compositor, EXT_WINDOWS, Power::*, Screen::*, WLR_WINDOWS};
 
 /// How long to wait for something that should happen right away. Only a slow
@@ -1686,6 +1686,41 @@ fn stasis_keeps_what_the_desktop_keeps() {
     assert!(blame().contains("  last, for"), "{}", blame());
     late.uninhibit(last).unwrap();
     wait_for("the end", || blame().starts_with("Nothing"));
+}
+
+#[test]
+fn stasis_hears_what_apps_ask_a_session_manager() {
+    const LOGOUT: u32 = 1;
+    const SUSPEND: u32 = 4;
+    const IDLE: u32 = 8;
+    let folder = Folder::new("session");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let session = Session::start(&bus);
+    let stasis = Stasis::start_in(folder, r#"suspend { at 1h, run "true" }"#);
+    let app = App::start(&bus);
+    let blame = || stasis.tell(&["blame"]);
+    let mut asked = Vec::new();
+    wait_for("Stasis to listen", || {
+        asked.push(app.inhibit_session("film", IDLE));
+        blame().contains("  film (busy), for")
+    });
+    app.inhibit_session("editor", LOGOUT);
+    let copy = app.inhibit_session("copy", SUSPEND);
+    wait_for("the copy", || blame().contains("copy (busy)"));
+    assert!(blame().contains("suspend only"), "{}", blame());
+    assert!(!blame().contains("editor"), "{}", blame());
+
+    for cookie in asked {
+        app.uninhibit_session(cookie);
+    }
+    wait_for("the end of the film", || !blame().contains("film"));
+    app.uninhibit_session(copy);
+    wait_for("the end of the copy", || blame().starts_with("Nothing"));
+
+    app.inhibit_session("last", IDLE);
+    wait_for("the last one", || blame().contains("last"));
+    drop(session);
+    wait_for("the end of the session", || blame().starts_with("Nothing"));
 }
 
 #[test]

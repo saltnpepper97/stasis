@@ -10,6 +10,7 @@ Bad:  "Refactored SleepManager::prepare()." -->
 
 ### Added
 
+- Apps that ask a session manager like GNOME's to stay awake count, if one is running.
 - The Nix flake is back, with a package and modules for NixOS and Home Manager. The modules no longer have `extraArgs` or the tray. Only the Home Manager one still has `extraConfig`, which now takes Kugi.
 - `man stasis` describes the commands and `man 5 stasis` the config.
 - A systemd user service starts Stasis with your graphical session and restarts it after a crash.

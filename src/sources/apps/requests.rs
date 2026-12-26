@@ -95,10 +95,12 @@ impl Requests {
     }
 
     /// An app told another program that it is done.
-    pub fn end_elsewhere(&mut self, client: &str, id: &Id, told: &str) -> bool {
+    /// One program can offer several services, each with numbers of its own.
+    pub fn end_elsewhere(&mut self, client: &str, service: &str, id: &Id, told: &str) -> bool {
         let me = self.me.clone();
         self.end(|request| {
             request.answered_by != me
+                && request.service == service
                 && (told == request.service || told == request.answered_by)
                 && request.client == client
                 && request.id == *id
@@ -249,11 +251,11 @@ mod tests {
     #[test]
     fn an_app_ends_only_its_own_where_it_asked() {
         let mut requests = requests();
-        assert!(!requests.end_elsewhere(":1.5", &Id::Number(1), ":1.9"));
-        assert!(!requests.end_elsewhere(":1.6", &Id::Number(1), SERVICE));
-        assert!(!requests.end_elsewhere(":1.5", &Id::Number(2), SERVICE));
-        assert!(requests.end_elsewhere(":1.5", &Id::Number(1), "desktop"));
-        assert!(!requests.end_elsewhere(":1.5", &Id::Number(1), SERVICE));
+        assert!(!requests.end_elsewhere(":1.5", SERVICE, &Id::Number(1), ":1.9"));
+        assert!(!requests.end_elsewhere(":1.6", SERVICE, &Id::Number(1), SERVICE));
+        assert!(!requests.end_elsewhere(":1.5", SERVICE, &Id::Number(2), SERVICE));
+        assert!(requests.end_elsewhere(":1.5", SERVICE, &Id::Number(1), "desktop"));
+        assert!(!requests.end_elsewhere(":1.5", SERVICE, &Id::Number(1), SERVICE));
         assert_eq!(requests.list[0].answered_by, "me");
     }
 
@@ -261,7 +263,9 @@ mod tests {
     fn the_portal_and_the_screensaver_have_nothing_to_do_with_each_other() {
         let mut requests = requests();
         requests.list[1].service = "portal";
-        assert!(!requests.end_elsewhere(":1.5", &Id::Number(1), SERVICE));
+        assert!(!requests.end_elsewhere(":1.5", SERVICE, &Id::Number(1), SERVICE));
+        // Even if the same program offers both.
+        assert!(!requests.end_elsewhere(":1.5", SERVICE, &Id::Number(1), "desktop"));
         assert!(!requests.answered_only_by(SERVICE, "", 1));
         assert!(requests.answered_only_by("portal", "", 1));
     }
