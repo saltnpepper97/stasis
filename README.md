@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/status-active-brightgreen?style=for-the-badge" alt="Status: active"/>
+  <img src="https://img.shields.io/badge/status-beta-yellow?style=for-the-badge" alt="Status: beta"/>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blueviolet?style=for-the-badge" alt="License: MIT"/></a>
   <img src="https://img.shields.io/badge/display-Wayland-blue?style=for-the-badge&logo=wayland&logoColor=white" alt="Display: Wayland"/>
   <img src="https://img.shields.io/badge/Rust-1.89+-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.89 or newer"/>
@@ -28,7 +28,8 @@ Stasis dims, locks, turns off the screen and suspends when you walk away, and
 undoes it when you come back. It leaves you alone during a game, a film or a call.
 
 > [!WARNING]
-> **Stasis 2 is a rewrite in progress and isn't ready for daily use.**
+> **This is a beta of Stasis 2, a rewrite with a new config.** Most testing so far
+> was on Halley. Check that your screen locks before you rely on it.
 > If you use 1.7, read [Moving from 1.7](docs/moving-from-1.7.md) first.
 
 ## Features
@@ -47,10 +48,11 @@ undoes it when you come back. It leaves you alone during a game, a film or a cal
 
 ## Install
 
-The AUR packages `stasis` and `stasis-git` are still 1.7. For Stasis 2, build
-it from this folder with Rust 1.89 or newer:
+The AUR packages are still 1.7. Build the beta with Rust 1.89 or newer:
 
 ```sh
+git clone --branch v2.0.0-beta.1 https://github.com/saltnpepper97/stasis
+cd stasis
 cargo build --release --locked
 install -Dm755 target/release/stasis "$HOME/.local/bin/stasis"
 install -Dm644 assets/stasis.png "$HOME/.local/share/icons/hicolor/256x256/apps/stasis.png"
@@ -71,8 +73,9 @@ Put `~/.local/bin` on your `PATH`. These are optional, and Stasis works without 
 <details>
 <summary><strong>Nix, NixOS and Home Manager</strong></summary>
 
-`nix build` builds the package. For the service, add this repo to the `inputs`
-of your flake as `stasis`, and import `stasis.nixosModules.default` or
+`nix build` builds the package. For the service, add
+`github:saltnpepper97/stasis/v2.0.0-beta.1` to the `inputs` of your flake as
+`stasis`, and import `stasis.nixosModules.default` or
 `stasis.homeModules.default`:
 
 ```nix

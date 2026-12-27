@@ -1,6 +1,6 @@
 [package]
 name = "stasis"
-version = "2.0.0-dev"
+version = "2.0.0-beta.1"
 edition = "2024"
 rust-version = "1.89"
 description = "An idle manager for Wayland"

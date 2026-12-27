@@ -8,6 +8,10 @@ Bad:  "Refactored SleepManager::prepare()." -->
 
 ## [Unreleased]
 
+## [2.0.0-beta.1] - 2026-12-27
+
+The first beta of the rewrite. Read [Moving from 1.7](docs/moving-from-1.7.md) before you switch, as your config needs rewriting.
+
 ### Added
 
 - `stasis --config other.kugi` starts Stasis with another config, and `stasis reload` reads that one again. If it has a mistake at the start, Stasis uses the last version of it that worked, or else of your usual config.
