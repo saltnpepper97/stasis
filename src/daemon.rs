@@ -32,10 +32,10 @@ const PAUSE_END: Duration = Duration::from_secs(5);
 const MISTAKE: &str = "config";
 
 #[tokio::main(flavor = "current_thread")]
-pub async fn start() -> Result<(), Box<dyn Error>> {
+pub async fn start(file: Option<String>) -> Result<(), Box<dyn Error>> {
     let (claim, listener) = open_socket()?;
     let mut notifier = Notifier::default();
-    let (config, problem) = first_load(&mut notifier);
+    let (config, problem) = first_load(file.as_deref(), &mut notifier);
     // A profile that was forgotten shouldn't outlive a restart.
     let mode = Mode::default();
     let settings = config.settings(&mode);
@@ -54,6 +54,7 @@ pub async fn start() -> Result<(), Box<dyn Error>> {
     let (states, state) = watch::channel(String::new());
     let mut daemon = Daemon {
         shown: manager.status(),
+        file,
         config,
         config_error: None,
         mode,
@@ -108,21 +109,30 @@ struct Problem {
 }
 
 /// Finds a config to start with, whatever state the file is in.
-fn first_load(notifier: &mut Notifier) -> (Config, Option<Problem>) {
-    let mut error = match load(&Mode::default()) {
+fn first_load(file: Option<&str>, notifier: &mut Notifier) -> (Config, Option<Problem>) {
+    let mut error = match load(file, &Mode::default()) {
         Ok(config) => {
-            saved::save(&config);
+            saved::save(&config, file);
             return (config, None);
         }
         Err(error) => error,
     };
-    if let Some(config) = saved::load() {
+    let last = saved::load(file).map(|config| {
+        let title = "Your config can't be used, so Stasis uses the last one that worked";
+        (config, "the last one that worked", title)
+    });
+    // It has the user's own lock command, which Stasis may not find by itself.
+    let usual = || {
+        let config = file.and_then(|_| saved::load(None))?;
+        let title = "That config can't be used, so Stasis uses your usual one";
+        Some((config, "the usual one as it last worked", title))
+    };
+    if let Some((config, which, title)) = last.or_else(usual) {
         log::set(config.settings(&Mode::default()).log);
         log!(
             Error,
-            "config: using the last one that worked, as this one can't be used\n{error}"
+            "config: using {which}, as this one can't be used\n{error}"
         );
-        let title = "Your config can't be used, so Stasis uses the last one that worked";
         return (
             config,
             Some(Problem {
@@ -134,16 +144,20 @@ fn first_load(notifier: &mut Notifier) -> (Config, Option<Problem>) {
     }
 
     let locker = first::locker();
-    match first::write(locker) {
+    let written = match file {
+        Some(_) => Ok(None),
+        None => first::write(locker),
+    };
+    match written {
         Ok(Some(path)) => {
             log!(
                 Info,
                 "config: there was none, so Stasis wrote {}",
                 path.display()
             );
-            match load(&Mode::default()) {
+            match load(None, &Mode::default()) {
                 Ok(config) => {
-                    saved::save(&config);
+                    saved::save(&config, None);
                     if let Some(notice) = first::migration(&path) {
                         notifier.show("stasis.rune".into(), notice);
                     }
@@ -161,7 +175,7 @@ fn first_load(notifier: &mut Notifier) -> (Config, Option<Problem>) {
                 Err(problem) => error = problem,
             }
         }
-        // The file has a mistake, which is what to say.
+        // The file has a mistake or isn't there, which is what to say.
         Ok(None) => {}
         Err(problem) => error = format!("{error}\nStasis couldn't write a first one: {problem}"),
     }
@@ -192,8 +206,12 @@ fn first_load(notifier: &mut Notifier) -> (Config, Option<Problem>) {
     )
 }
 
-fn load(mode: &Mode) -> Result<Config, String> {
-    let config = config::load(&config::find()?).map_err(|error| error.to_string())?;
+fn load(file: Option<&str>, mode: &Mode) -> Result<Config, String> {
+    let path = match file {
+        Some(file) => file.to_owned(),
+        None => config::find()?,
+    };
+    let config = config::load(&path).map_err(|error| error.to_string())?;
     log::set(config.settings(mode).log);
     for warning in &config.warnings {
         log!(Warn, "config: {warning}");
@@ -278,6 +296,8 @@ fn open_socket() -> Result<(Option<File>, Option<UnixListener>), &'static str> {
 
 /// Everything that changes while Stasis runs.
 struct Daemon {
+    /// The config to read instead of the usual one.
+    file: Option<String>,
     config: Config,
     /// Why this isn't the config that the file has now, if so since the start.
     config_error: Option<String>,
@@ -376,7 +396,7 @@ impl Daemon {
     /// Starts to use the config as it is now. With a mistake in it, nothing
     /// changes.
     fn reload(&mut self) -> Reply {
-        let new = match load(&self.mode) {
+        let new = match load(self.file.as_deref(), &self.mode) {
             Ok(new) => new,
             Err(error) => {
                 if self.config_error.as_ref().is_some_and(|old| *old != error) {
@@ -397,7 +417,7 @@ impl Daemon {
             log!(Warn, "config: {warning}");
             warnings.push(warning);
         }
-        saved::save(&new);
+        saved::save(&new, self.file.as_deref());
         self.config_error = None;
         self.notifier.close(MISTAKE);
         self.change_settings(Some(new), mode);

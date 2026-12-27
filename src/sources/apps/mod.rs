@@ -1,7 +1,8 @@
 //! Lets apps ask Stasis itself to keep the computer awake, with
 //! `org.freedesktop.ScreenSaver`. If another program offers that already,
 //! Stasis stands in line for it, and listens to what apps ask there. It also
-//! listens to what they ask the desktop portal, as many Flatpak apps do.
+//! listens to what they ask the desktop portal, as many Flatpak apps do, and a
+//! session manager like GNOME's, if there is one.
 
 mod overheard;
 mod program;
@@ -14,7 +15,7 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use zbus::{Connection, MessageStream};
 
-use self::overheard::{Listener, Overheard, PORTAL};
+use self::overheard::{Listener, Overheard, PORTAL, SESSION};
 use self::requests::{MOST, Request, Requests, SERVICE};
 use super::bus::{self, BUS, BUS_PATH};
 use crate::manager::{Blocks, Event, Holder, Source};
@@ -72,6 +73,7 @@ async fn serve(send: &impl Fn(Vec<Holder>)) -> zbus::Result<()> {
 
     let mut owners = bus::owners(&bus, SERVICE).await?;
     let mut portals = bus::owners(&bus, PORTAL).await?;
+    let mut sessions = bus::owners(&bus, SESSION).await?;
 
     let (sender, mut later) = unbounded_channel();
     let me = bus.unique_name().map(ToString::to_string);
@@ -116,14 +118,17 @@ async fn serve(send: &impl Fn(Vec<Holder>)) -> zbus::Result<()> {
                     }
                     is_new
                 }
-                Ok(Overheard::Ended { client, id, told }) => {
-                    requests.end_elsewhere(&client, &id, &told)
+                Ok(Overheard::Ended { client, service, id, told }) => {
+                    requests.end_elsewhere(&client, service, &id, &told)
                 }
                 Err(error) => {
                     log!(Warn, "apps: no longer hears what apps ask of other programs: {}", error);
                     listener = None;
-                    let saver = requests.answered_only_by(SERVICE, "", u64::MAX);
-                    requests.answered_only_by(PORTAL, "", u64::MAX) || saver
+                    let mut changed = false;
+                    for service in [SERVICE, PORTAL, SESSION] {
+                        changed |= requests.answered_only_by(service, "", u64::MAX);
+                    }
+                    changed
                 }
             },
             // This may be old news, and the listener ahead of it.
@@ -135,6 +140,11 @@ async fn serve(send: &impl Fn(Vec<Holder>)) -> zbus::Result<()> {
             change = bus::next(&mut portals) => {
                 change?;
                 ask_owner(PORTAL, &requests);
+                false
+            }
+            change = bus::next(&mut sessions) => {
+                change?;
+                ask_owner(SESSION, &requests);
                 false
             }
             Some(news) = later.recv() => match news {

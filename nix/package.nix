@@ -53,6 +53,7 @@ rustPlatform.buildRustPackage {
   meta = {
     description = "An idle manager for Wayland";
     homepage = "https://github.com/saltnpepper97/stasis";
+    license = lib.licenses.mit;
     platforms = lib.platforms.linux;
     mainProgram = "stasis";
   };

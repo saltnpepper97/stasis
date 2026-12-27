@@ -39,7 +39,7 @@ If a section is blank, ask. Don't invent a look. Delete sections that don't appl
 
 <!-- Questions, things being tried, and anything an agent picked that the owner hasn't decided. Remove a line once it's settled below. -->
 
-- **Titles of notifications**, picked by an agent: "The pause is over", "Not reloaded, so nothing changed", "Your config can't be used, so Stasis uses the last one that worked", "… so Stasis only locks the screen", "Your config can't be used and there is no locker, so the screen won't lock", "The screen won't lock, as there is no locker".
+- **Titles of notifications**, picked by an agent: "The pause is over", "Not reloaded, so nothing changed", "Your config can't be used, so Stasis uses the last one that worked", "That config can't be used, so Stasis uses your usual one", "… so Stasis only locks the screen", "Your config can't be used and there is no locker, so the screen won't lock", "The screen won't lock, as there is no locker".
 - **Moving from 1.7**, picked by an agent: "Stasis no longer reads stasis.rune" with "Your old file is untouched. Your new config is at …" until closed. A missing locker gets its own warning.
 - **How long they show**, picked by an agent: a config mistake until you close it or a reload works, the end of a pause for 5 seconds.
 - **What `stasis blame` says**, picked by an agent: "Staying awake because of:" and a line such as "Blender (Rendering), for 5m, suspend only".

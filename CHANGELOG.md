@@ -10,6 +10,11 @@ Bad:  "Refactored SleepManager::prepare()." -->
 
 ### Added
 
+- `stasis --config other.kugi` starts Stasis with another config, and `stasis reload` reads that one again. If it has a mistake at the start, Stasis uses the last version of it that worked, or else of your usual config.
+- `stasis --version` shows the version.
+- `stasis run all` runs every step now, including `suspend`. If you have a step called `all`, only that one runs. `stasis trigger all` and `stasis trigger lock-screen` from 1.7 work too.
+- `stasis pause until 5:30pm` and `stasis pause for 1d` work.
+- Apps that ask a session manager like GNOME's to stay awake count, if one is running.
 - The Nix flake is back, with a package and modules for NixOS and Home Manager. The modules no longer have `extraArgs` or the tray. Only the Home Manager one still has `extraConfig`, which now takes Kugi.
 - `man stasis` describes the commands and `man 5 stasis` the config.
 - A systemd user service starts Stasis with your graphical session and restarts it after a crash.
@@ -58,6 +63,10 @@ Bad:  "Refactored SleepManager::prepare()." -->
 - `log "info"` sets how much Stasis says. Choose `error`, `warn`, `info` (the usual amount) or `debug`.
 - `stasis log` shows the last 500 log lines, oldest first. Stasis keeps them in memory only.
 - `run-on` runs a command at startup and one for the power source when UPower first answers and whenever it changes.
+
+### Changed
+
+- Stasis is now under the MIT license instead of GPL-3.0-only.
 
 ### Fixed
 

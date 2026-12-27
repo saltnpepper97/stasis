@@ -1,53 +1,79 @@
-# Stasis
+<p align="center">
+  <img src="assets/stasis.png" alt="Stasis logo" width="180"/>
+</p>
 
-Stasis is an idle manager for Wayland. It runs steps when you walk away
-and can undo them when you come back. It waits for events between steps.
+<h1 align="center">Stasis</h1>
 
-**Stasis 2 is a rewrite in progress and isn't ready for daily use.**
+<p align="center">
+  <strong>A Wayland idle manager that knows when to step back.</strong>
+</p>
 
-If you use 1.7, read [Moving from 1.7](docs/moving-from-1.7.md) first.
-Stasis 2 reads `stasis.kugi` and leaves `stasis.rune` alone.
+<p align="center">
+  <img src="https://img.shields.io/badge/status-active-brightgreen?style=for-the-badge" alt="Status: active"/>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blueviolet?style=for-the-badge" alt="License: MIT"/></a>
+  <img src="https://img.shields.io/badge/display-Wayland-blue?style=for-the-badge&logo=wayland&logoColor=white" alt="Display: Wayland"/>
+  <img src="https://img.shields.io/badge/Rust-1.89+-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.89 or newer"/>
+  <a href="https://ko-fi.com/dustinpilgrim"><img src="https://img.shields.io/badge/Ko--fi-support-FF5E5B?style=for-the-badge&logo=kofi&logoColor=white" alt="Support Stasis on Ko-fi"/></a>
+</p>
 
-## What it does
+<p align="center">
+  <a href="#install">Install</a> •
+  <a href="#config">Config</a> •
+  <a href="#commands">Commands</a> •
+  <a href="#compositors">Compositors</a> •
+  <a href="#support-stasis">Support</a>
+</p>
 
-- Dim the screen with your own command, run a [locker](docs/lockers.md),
-  turn screens off and suspend. Warn before a step.
-- Keep the computer awake for apps, calls, media and games. Game
-  controllers count as input. Let some programs
-  hold off suspend alone. Use `stasis blame` to see what's keeping it awake.
-- Change settings on battery or switch profiles by hand. Run commands at
-  startup, on power and lid changes, and around sleep.
-- Pause for a while or until you resume. Follow changes in
-  [Waybar or Quickshell](docs/bars.md).
+Stasis dims, locks, turns off the screen and suspends when you walk away, and
+undoes it when you come back. It leaves you alone during a game, a film or a call.
 
-## Build and install
+> [!WARNING]
+> **Stasis 2 is a rewrite in progress and isn't ready for daily use.**
+> If you use 1.7, read [Moving from 1.7](docs/moving-from-1.7.md) first.
 
-Use Rust 1.89 or newer. Your compositor needs `ext-idle-notify`. From
-this folder, build and install for your user.
+## Features
+
+- **Your own steps.** Run any command at any time, undo it on return, and warn before it.
+- **Games and controllers.** Finds running games from Steam, Lutris, Heroic, Itch, Prism,
+  ATLauncher and umu. Using a controller counts as input.
+- **Media and calls.** Music, films and calls keep the computer awake, or only hold off suspend.
+- **Apps.** Listens when they ask to stay awake. You can also list your own, or ignore some.
+- **Safe locking.** Locks before sleep, whoever started it. With a mistake in the config,
+  Stasis goes back to the last one that worked.
+- **Laptops.** Other times on battery, and commands for the lid.
+- **Profiles.** Switch to other settings with one command.
+- **Bars.** Works with [Waybar and Quickshell](docs/bars.md).
+- **Quiet.** Waits for events instead of checking again and again.
+
+## Install
+
+The AUR packages `stasis` and `stasis-git` are still 1.7. For Stasis 2, build
+it from this folder with Rust 1.89 or newer:
 
 ```sh
-cargo build --release
+cargo build --release --locked
 install -Dm755 target/release/stasis "$HOME/.local/bin/stasis"
+install -Dm644 assets/stasis.png "$HOME/.local/share/icons/hicolor/256x256/apps/stasis.png"
 install -Dm644 docs/man/stasis.1 "$HOME/.local/share/man/man1/stasis.1"
 install -Dm644 docs/man/stasis.5 "$HOME/.local/share/man/man5/stasis.5"
 ```
 
-Put `~/.local/bin` on your PATH. Start `stasis` in a terminal in your
-Wayland session to try it. Run `stasis info` in another terminal.
-Use `stasis stop` before setting up autostart.
+Put `~/.local/bin` on your `PATH`. These are optional, and Stasis works without them:
 
-Screen power and window matching need compositor support. You can supply
-your own screen commands. Stasis uses logind for sleep and lock signals,
-UPower for the battery and lid, and `pw-dump` or `pactl` for sound.
+| For | Needs |
+| --- | --- |
+| Sleep, `loginctl lock-session` | logind |
+| Battery and lid | UPower |
+| Media and calls | `pw-dump` with PipeWire, or `pactl` with PulseAudio |
+| Controllers | Permission to read them in `/dev/input` |
+| Games from Itch | `gzip` |
 
-### Nix
+<details>
+<summary><strong>Nix, NixOS and Home Manager</strong></summary>
 
-The flake has a package, an overlay, and modules for NixOS and Home Manager.
-To build it from this folder, run `nix build`.
-
-Add this repo to the `inputs` of your own flake as `stasis`, then import one
-module: `stasis.nixosModules.default` or `stasis.homeModules.default`. Both
-run Stasis as a user service.
+`nix build` builds the package. For the service, add this repo to the `inputs`
+of your flake as `stasis`, and import `stasis.nixosModules.default` or
+`stasis.homeModules.default`:
 
 ```nix
 services.stasis = {
@@ -61,93 +87,129 @@ services.stasis = {
 With Home Manager, `extraConfig` can hold the text of your `stasis.kugi`. Run
 `stasis reload` after changing it. The NixOS module leaves the config to you.
 
-On NixOS, swaylock never accepts your password without this line in your
-system configuration:
+On NixOS, swaylock never accepts your password without this:
 
 ```nix
 security.pam.services.swaylock = {};
 ```
 
+</details>
+
+### Start at login
+
+Turn off other idle managers first, including the idle steps in Noctalia or
+DMS. Then choose one:
+
+- **Your compositor:** add `stasis` to its startup commands, such as `exec stasis` in sway.
+- **systemd:** the [service](packaging/stasis.service) restarts Stasis after a crash.
+  Your session has to start `graphical-session.target` and pass `WAYLAND_DISPLAY`
+  to systemd. Without that, Stasis can't start and nothing locks.
+
+  ```sh
+  install -Dm644 packaging/stasis.service "$HOME/.config/systemd/user/stasis.service"
+  systemctl --user daemon-reload
+  systemctl --user enable --now stasis.service
+  ```
+
 ## Config
 
-On first start Stasis writes `~/.config/stasis/stasis.kugi` or
-`$XDG_CONFIG_HOME/stasis/stasis.kugi` if set. It looks for hyprlock, swaylock or gtklock and sets up
-a five-minute lock. If it finds none, locking is off. Check the command
-and your locker's own settings before relying on it.
+On the first start, Stasis writes `~/.config/stasis/stasis.kugi`. It locks the
+screen after five minutes with hyprlock, swaylock or gtklock. If you have none
+of them, it tells you that the screen won't lock.
 
-Here is a harmless way to try two steps. They only print messages in
-the terminal where you started Stasis.
+The config is written in [Kugi](https://github.com/saltnpepper97/kugi). Times
+count from your last input:
 
 ```kugi
 :: version 1
 
 step "dim" {
-  at 10s
-  run "echo dim"
-  resume "echo restore"
+  at 4m
+  run "brightnessctl -s set 20%"
+  resume "brightnessctl -r"
 }
 
-step "away" {
-  at 30s
-  run "echo away"
+lock {
+  at 5m
+  run "swaylock"
+  warn { before 10s, message "Locking in 10 seconds" }
+}
+
+screen-off { at 6m }
+suspend { at 30m }
+
+// The screen can still lock during music.
+no-suspend { media ["spotify"] }
+
+on-battery {
+  suspend { at 10m }
 }
 ```
 
-Both times count from your last input. The second message comes 20 seconds
-after the first. This example has no lock step. See
-[examples/stasis.kugi](examples/stasis.kugi) for a plan with a locker.
-By default Stasis also runs the lock step before sleep, even during a pause.
+Run `stasis check` to look for mistakes, then `stasis reload` to use it.
 
-Run `stasis check` after editing, then `stasis reload`. A failed reload
-leaves the old settings in use. At startup Stasis can fall back to the
-last working config. Check `stasis info` to see what it used.
-
-## Start at login
-
-Choose one method. Turn off other idle managers, including the idle steps
-in Noctalia or DMS.
-
-### systemd user service
-
-Use this if your session starts `graphical-session.target` and passes
-`WAYLAND_DISPLAY` to the user manager. The [service](packaging/stasis.service)
-uses the install path above.
-
-```sh
-install -Dm644 packaging/stasis.service "$HOME/.config/systemd/user/stasis.service"
-systemctl --user daemon-reload
-systemctl --user enable --now stasis.service
-```
-
-It restarts after a crash. A clean `stasis stop` leaves it stopped until
-the next session or `systemctl --user start stasis.service`. Stopping the
-service leaves the locker and any other running child commands alone.
-
-### Compositor autostart
-
-Otherwise, add `stasis` to your compositor's startup commands. For example,
-in sway use `exec stasis`. Use the full path if the compositor can't find it.
+- [The full example](examples/stasis.kugi) explains every setting, as does `man 5 stasis`.
+- [Lock screens](docs/lockers.md) shows how to set up your locker, also with Quickshell.
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `stasis` | Start the daemon. |
-| `stasis help` | List commands. |
-| `stasis info [--json]` | Show the state, profile and steps. |
-| `stasis blame [--json]` | Show what keeps the computer awake. |
-| `stasis pause [for 30m]` | Pause indefinitely or for a duration such as `1h30m`. |
-| `stasis pause until 17:00` | Pause until a time on the clock. |
-| `stasis resume` | End a pause. |
-| `stasis toggle` | Pause or resume. |
-| `stasis run <step>` | Run a step now, even one with `enabled false`. |
-| `stasis profile [name]` | List profiles, switch by name or use `none` to switch back. |
-| `stasis check [file]` | Check a file and show the order of steps without running them. |
-| `stasis reload` | Read the config again. |
-| `stasis watch [--waybar]` | Print the current state and changes as JSON, one line each. |
-| `stasis log` | Show the last 500 log lines, oldest first. |
-| `stasis stop` | Stop the daemon. |
+| `stasis` | Start. `--config <file>` uses another config |
+| `stasis info` | Show the state and the next step |
+| `stasis blame` | Show what keeps the computer awake |
+| `stasis pause` | Pause. Add `for 30m` or `until 5:30pm` to end it by itself |
+| `stasis resume`, `stasis toggle` | End a pause, or switch it on and off |
+| `stasis run <step>` | Run a step now, such as `lock`, `suspend` or `dim`. `all` runs every step, unless you have a step with that name |
+| `stasis profile [name]` | Show the profiles or switch to one. `none` switches back |
+| `stasis check [file]` | Look for mistakes without using the config |
+| `stasis reload` | Use the changed config |
+| `stasis watch` | Print a line of JSON on every change |
+| `stasis log` | Show the recent log |
+| `stasis stop` | Stop |
 
-The old names `toggle-inhibit` and `trigger` still work for `toggle` and
-`run`. See the [changelog](CHANGELOG.md) for changes and the
-[spec](docs/spec.pdf) for the full plan.
+`man stasis` has the details. `toggle-inhibit`, `trigger` and `dump` from 1.7 still work.
+
+## Compositors
+
+Stasis uses shared Wayland protocols, so it needs no code for each compositor.
+It needs `ext-idle-notify`. The rest decides which features work:
+
+| Compositor | Idle | Games and app lists | `screen-off` without commands |
+| --- | --- | --- | --- |
+| Halley | Yes | Yes | [Needs permission](https://github.com/saltnpepper97/halley/blob/main/docs/output-power.md) |
+| Hyprland | Yes | Yes | Yes |
+| labwc | Yes | Yes | Yes |
+| niri | Yes | Yes | No |
+| river | Yes | Yes | Yes |
+| sway | Yes | Yes | Yes |
+
+Only Halley is in daily use with Stasis 2 so far. The others come from reading
+their source code, so please report what you find.
+
+Where `screen-off` needs commands, give it both. On niri:
+
+```kugi
+screen-off {
+  at 6m
+  run "niri msg action power-off-monitors"
+  resume "niri msg action power-on-monitors"
+}
+```
+
+## Contributing
+
+Please open an issue before you start on a change. Fixes for packaging and
+compositors can come as a pull request right away.
+
+## Support Stasis
+
+If Stasis is useful to you, you can support it on
+[Ko-fi](https://ko-fi.com/dustinpilgrim) or
+[GitHub Sponsors](https://github.com/sponsors/saltnpepper97).
+
+## License
+
+Stasis 2 is under the [MIT license](LICENSE). Versions up to 1.7 are under
+GPL-3.0-only. `protocols/hyprland-lock-notify-v1.xml` comes from Hyprland and
+has its own BSD-3-Clause license at the top.

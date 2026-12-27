@@ -1,5 +1,6 @@
-//! Hears what apps ask of the desktop portal, and of another program that offers
-//! `org.freedesktop.ScreenSaver`, and what they answer. `dbus-broker` doesn't
+//! Hears what apps ask of the desktop portal, of a session manager like GNOME's,
+//! and of another program that offers `org.freedesktop.ScreenSaver`, and what
+//! they answer. `dbus-broker` doesn't
 //! tell a connection like this when a service stops, so that isn't known here.
 
 use std::collections::HashMap;
@@ -16,6 +17,7 @@ pub enum Overheard {
     Added(Request),
     Ended {
         client: String,
+        service: &'static str,
         id: Id,
         /// The program it told. `dbus-broker` also passes on what others are told.
         told: String,
@@ -30,7 +32,11 @@ const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 /// Each request to the portal has a path of its own in here.
 const PORTAL_REQUESTS: &str = "/org/freedesktop/portal/desktop/request/";
 
-/// What an app can ask the portal to hold off, as far as it matters here.
+pub const SESSION: &str = "org.gnome.SessionManager";
+const SESSION_PATH: &str = "/org/gnome/SessionManager";
+
+/// What an app can ask the portal or a session manager to hold off, as far as it
+/// matters here. Both use the same numbers.
 const SUSPEND: u32 = 4;
 const IDLE: u32 = 8;
 
@@ -65,7 +71,7 @@ enum Call {
         holder: Holder,
         path: Option<String>,
     },
-    Ends(Id),
+    Ends(&'static str, Id),
 }
 
 impl Listener {
@@ -79,6 +85,10 @@ impl Listener {
             format!("type='method_call',destination='{SERVICE}',member='UnInhibit'"),
             format!("type='method_return',sender='{SERVICE}'"),
             format!("type='error',sender='{SERVICE}'"),
+            format!("type='method_call',destination='{SESSION}',member='Inhibit'"),
+            format!("type='method_call',destination='{SESSION}',member='Uninhibit'"),
+            format!("type='method_return',sender='{SESSION}'"),
+            format!("type='error',sender='{SESSION}'"),
             format!("type='method_call',path='{PORTAL_PATH}',member='Inhibit'"),
             format!("type='method_call',path_namespace='{PORTAL_PATH}/request',member='Close'"),
             // The portal also answers private things, such as chosen files. This
@@ -142,7 +152,7 @@ impl Unanswered {
                     });
                     None
                 }
-                Call::Ends(id) => {
+                Call::Ends(service, id) => {
                     for asked in &mut self.0 {
                         let is_it =
                             matches!((&id, &asked.path), (Id::Path(id), Some(path)) if id == path);
@@ -150,6 +160,7 @@ impl Unanswered {
                     }
                     Some(Overheard::Ended {
                         client: sender,
+                        service,
                         id,
                         told: header.destination()?.to_string(),
                     })
@@ -186,6 +197,15 @@ impl Unanswered {
     }
 }
 
+fn blocks(what: u32) -> Option<Blocks> {
+    match what {
+        _ if what & IDLE != 0 => Some(Blocks::Everything),
+        _ if what & SUSPEND != 0 => Some(Blocks::Suspend),
+        // Such as logging out.
+        _ => None,
+    }
+}
+
 /// What a call means, if it is about keeping the computer awake.
 fn call(message: &Message) -> Option<Call> {
     let (header, body) = (message.header(), message.body());
@@ -197,6 +217,7 @@ fn call(message: &Message) -> Option<Call> {
         None => is_path,
     };
     let is_saver = is_for(SERVICE, PATHS.contains(&path));
+    let is_session = is_for(SESSION, path == SESSION_PATH);
     match header.member()?.as_str() {
         "Inhibit" if is_saver => {
             let (name, reason): (String, String) = body.deserialize().ok()?;
@@ -207,16 +228,23 @@ fn call(message: &Message) -> Option<Call> {
                 path: None,
             })
         }
-        "UnInhibit" if is_saver => Some(Call::Ends(Id::Number(body.deserialize().ok()?))),
+        "UnInhibit" if is_saver => Some(Call::Ends(SERVICE, Id::Number(body.deserialize().ok()?))),
+        "Inhibit" if is_session => {
+            let (name, _window, reason, what): (String, u32, String, u32) =
+                body.deserialize().ok()?;
+            Some(Call::Asks {
+                service: SESSION,
+                holder: Holder::new(&name, &reason, blocks(what)?),
+                path: None,
+            })
+        }
+        "Uninhibit" if is_session => {
+            Some(Call::Ends(SESSION, Id::Number(body.deserialize().ok()?)))
+        }
         "Inhibit" if is_for("org.freedesktop.portal.Inhibit", path == PORTAL_PATH) => {
             let (_window, what, options): (String, u32, HashMap<String, OwnedVariant>) =
                 body.deserialize().ok()?;
-            let blocks = match what {
-                _ if what & IDLE != 0 => Blocks::Everything,
-                _ if what & SUSPEND != 0 => Blocks::Suspend,
-                // Such as logging out.
-                _ => return None,
-            };
+            let blocks = blocks(what)?;
             let text = |name| options.get(name)?.downcast_ref::<&str>().ok();
             // The portal's rule for the path, which apps rely on too.
             let path = text("handle_token").and_then(|token| {
@@ -235,7 +263,7 @@ fn call(message: &Message) -> Option<Call> {
                 path.starts_with(PORTAL_REQUESTS),
             ) =>
         {
-            Some(Call::Ends(Id::Path(path.to_owned())))
+            Some(Call::Ends(PORTAL, Id::Path(path.to_owned())))
         }
         _ => None,
     }

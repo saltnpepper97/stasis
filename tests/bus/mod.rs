@@ -441,6 +441,58 @@ impl Desktop {
     }
 }
 
+/// A session manager like GNOME's. It stops once dropped.
+pub struct Session {
+    _stops: UnboundedSender<()>,
+}
+
+const SESSION: &str = "org.gnome.SessionManager";
+
+impl Session {
+    pub fn start(bus: &Bus) -> Self {
+        Self::with(bus, false)
+    }
+
+    /// Answers for the screensaver too, with numbers that start over there.
+    pub fn with_screensaver(bus: &Bus) -> Self {
+        Self::with(bus, true)
+    }
+
+    fn with(bus: &Bus, has_screensaver: bool) -> Self {
+        let (stops, mut stopped) = unbounded_channel::<()>();
+        let (ready, is_ready) = std::sync::mpsc::channel();
+        bus.serve(SESSION, move |bus, mut messages| async move {
+            if has_screensaver {
+                bus.request_name("org.freedesktop.ScreenSaver").await?;
+            }
+            let _ = ready.send(());
+            let mut last = HashMap::<String, u32>::new();
+            loop {
+                let message = tokio::select! {
+                    message = poll_fn(|cx| Pin::new(&mut messages).poll_next(cx)) => message,
+                    _ = stopped.recv() => return Ok(()),
+                };
+                let Some(message) = message.transpose()? else {
+                    return Ok(());
+                };
+                let header = message.header();
+                match header.member().map(|member| member.as_str()) {
+                    Some("Inhibit") => {
+                        let service = header.interface().unwrap().to_string();
+                        let cookie = last.entry(service).or_default();
+                        *cookie += 1;
+                        bus.reply(&header, &*cookie).await?;
+                    }
+                    Some("Uninhibit" | "UnInhibit") => bus.reply(&header, &()).await?,
+                    _ => {}
+                }
+            }
+        });
+        is_ready.recv().unwrap();
+        Self { _stops: stops }
+    }
+}
+
 /// A desktop portal. It stops once dropped.
 pub struct Portal {
     _stops: UnboundedSender<()>,
@@ -550,6 +602,30 @@ impl App {
             .bus
             .call_method(bus, "/org/freedesktop/DBus", bus, "RequestName", replace);
         self.runtime.block_on(call).unwrap();
+    }
+
+    /// Returns the number to end it with.
+    pub fn inhibit_session(&self, name: &str, what: u32) -> u32 {
+        self.call_session("Inhibit", &(name, 0_u32, "busy", what))
+            .body()
+            .deserialize()
+            .unwrap()
+    }
+
+    pub fn uninhibit_session(&self, cookie: u32) {
+        self.call_session("Uninhibit", &(cookie,));
+    }
+
+    fn call_session<B: serde::Serialize + zbus::DynamicType>(
+        &self,
+        method: &str,
+        body: &B,
+    ) -> zbus::Message {
+        let path = "/org/gnome/SessionManager";
+        let call = self
+            .bus
+            .call_method(Some(SESSION), path, Some(SESSION), method, body);
+        self.runtime.block_on(call).unwrap()
     }
 
     /// Returns the path to end it with.

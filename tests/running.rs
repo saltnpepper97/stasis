@@ -13,7 +13,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use bus::{App, Bus, Desktop, Logind, Notice, Notifications, Order, Portal, UPower};
+use bus::{App, Bus, Desktop, Logind, Notice, Notifications, Order, Portal, Session, UPower};
 use compositor::{Compositor, EXT_WINDOWS, Power::*, Screen::*, WLR_WINDOWS};
 
 /// How long to wait for something that should happen right away. Only a slow
@@ -846,6 +846,134 @@ fn hyprlock_comes_first_only_with_a_config_of_its_own() {
     let with = Stasis::launch_in(folder);
     let written = std::fs::read_to_string(with.folder.config()).unwrap();
     assert!(written.contains("run \"hyprlock\""), "{written}");
+}
+
+/// Starts with a config of its own, named as seen from the folder of the test.
+fn launch_given(folder: Folder, file: &str) -> Stasis {
+    let compositor = Compositor::start(&folder.0.join("wayland"));
+    let messages = std::fs::File::create(folder.0.join("messages")).unwrap();
+    let daemon = command(&folder, &["--config", file])
+        .current_dir(&folder.0)
+        .stderr(messages)
+        .spawn()
+        .unwrap();
+    let stasis = Stasis {
+        folder,
+        compositor,
+        daemon,
+    };
+    stasis.wait_until_ready();
+    stasis
+}
+
+fn restart_given(stasis: &mut Stasis, file: &str) {
+    stasis.tell(&["stop"]);
+    stasis.daemon.wait().unwrap();
+    let wayland = stasis.folder.0.join("wayland");
+    std::fs::remove_file(&wayland).unwrap();
+    stasis.compositor = Compositor::start(&wayland);
+    let messages = std::fs::File::create(stasis.folder.0.join("messages")).unwrap();
+    stasis.daemon = command(&stasis.folder, &["-c", file])
+        .current_dir(&stasis.folder.0)
+        .stderr(messages)
+        .spawn()
+        .unwrap();
+    stasis.wait_until_ready();
+}
+
+fn write_given(folder: &Folder, name: &str, config: &str) {
+    std::fs::write(folder.0.join(name), format!(":: version 1\n{config}")).unwrap();
+}
+
+#[test]
+fn another_config_has_a_copy_of_its_own() {
+    // None of the lockers that Stasis knows is there.
+    let folder = first_start("given", &[]);
+    folder.write_config("lock { at 7m, run \"true\" }");
+    write_given(&folder, "a.kugi", "lock { at 9m, run \"echo a >> $LOG\" }");
+    write_given(&folder, "b.kugi", "lock { at 6m, run \"true\" }");
+    let mut stasis = launch_given(folder, "a.kugi");
+    assert!(stasis.tell(&["info"]).contains("lock at 9m"));
+    write_given(
+        &stasis.folder,
+        "a.kugi",
+        "lock { at 8m, run \"echo a >> $LOG\" }",
+    );
+    assert!(stasis.tell(&["reload"]).contains("lock at 8m"));
+    restart_given(&mut stasis, "b.kugi");
+    assert!(stasis.tell(&["info"]).contains("lock at 6m"));
+    // The usual config never loaded, so it has no copy to mix up.
+    let state = stasis.folder.0.join(".local/state/stasis");
+    assert!(!state.join("last-config.json").exists());
+
+    write_given(&stasis.folder, "a.kugi", "lok { at 5m }");
+    // The usual config can be gone, too.
+    std::fs::remove_file(stasis.folder.config()).unwrap();
+    for _ in 0..2 {
+        restart_given(&mut stasis, "a.kugi");
+        let info = stasis.tell(&["info"]);
+        assert!(info.contains("lock at 8m"), "{info}");
+        assert!(info.contains("a.kugi"), "{info}");
+        // The second time, the file is gone.
+        let _ = std::fs::remove_file(stasis.folder.0.join("a.kugi"));
+    }
+    stasis.tell(&["run", "lock"]);
+    stasis.wait_for_log(&["a"]);
+    assert!(!stasis.folder.config().exists());
+}
+
+#[test]
+fn another_config_without_a_copy_falls_back_to_the_usual_one() {
+    let folder = first_start("given-usual", &[]);
+    let usual = "lock { at 7m, run \"echo usual >> $LOG\" }";
+    folder.write_config(usual);
+    let mut stasis = Stasis::launch_in(folder);
+    write_given(&stasis.folder, "new.kugi", "lok { at 5m }");
+    restart_given(&mut stasis, "new.kugi");
+    let info = stasis.tell(&["info"]);
+    assert!(
+        info.contains("lock at 7m") && info.contains("new.kugi"),
+        "{info}"
+    );
+    stasis.tell(&["run", "lock"]);
+    stasis.wait_for_log(&["usual"]);
+}
+
+#[test]
+fn another_config_with_nothing_to_go_back_to_uses_a_known_locker() {
+    let folder = first_start("given-none", &["swaylock"]);
+    let stasis = launch_given(folder, "missing.kugi");
+    let info = stasis.tell(&["info"]);
+    assert!(
+        info.contains("lock at 5m") && info.contains("missing.kugi"),
+        "{info}"
+    );
+    stasis.tell(&["run", "lock"]);
+    stasis.wait_for_log(&["swaylock"]);
+    // Stasis writes a first config only in the usual place, and wasn't asked to.
+    assert!(!stasis.folder.config().exists());
+}
+
+#[test]
+fn every_step_can_run_at_once() {
+    let stasis = Stasis::start(
+        "all",
+        r#"
+        suspend { at 3h, run "echo suspend >> $LOG" }
+        step "dim" { at 1h, run "echo dim >> $LOG" }
+        step "off" { at 2h, run "echo off >> $LOG", enabled false }
+        "#,
+    );
+    assert_eq!(stasis.tell(&["trigger", "all"]), "Running dim, suspend");
+    stasis.wait_for_log(&["dim", "suspend"]);
+
+    let own = r#"
+        step "dim" { at 1h, run "echo dim >> $LOG" }
+        step "all" { at 2h, run "echo own >> $LOG" }
+    "#;
+    let stasis = Stasis::start("own-all", own);
+    assert_eq!(stasis.tell(&["run", "all"]), "Running all");
+    stasis.wait_for_log(&["own"]);
 }
 
 #[test]
@@ -1685,6 +1813,72 @@ fn stasis_keeps_what_the_desktop_keeps() {
     sleep(ms(200));
     assert!(blame().contains("  last, for"), "{}", blame());
     late.uninhibit(last).unwrap();
+    wait_for("the end", || blame().starts_with("Nothing"));
+}
+
+#[test]
+fn stasis_hears_what_apps_ask_a_session_manager() {
+    const LOGOUT: u32 = 1;
+    const SUSPEND: u32 = 4;
+    const IDLE: u32 = 8;
+    let folder = Folder::new("session");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let session = Session::start(&bus);
+    let stasis = Stasis::start_in(folder, r#"suspend { at 1h, run "true" }"#);
+    let app = App::start(&bus);
+    let blame = || stasis.tell(&["blame"]);
+    let mut asked = Vec::new();
+    wait_for("Stasis to listen", || {
+        asked.push(app.inhibit_session("film", IDLE));
+        blame().contains("  film (busy), for")
+    });
+    app.inhibit_session("editor", LOGOUT);
+    let copy = app.inhibit_session("copy", SUSPEND);
+    wait_for("the copy", || blame().contains("copy (busy)"));
+    assert!(blame().contains("suspend only"), "{}", blame());
+    assert!(!blame().contains("editor"), "{}", blame());
+
+    for cookie in asked {
+        app.uninhibit_session(cookie);
+    }
+    wait_for("the end of the film", || !blame().contains("film"));
+    app.uninhibit_session(copy);
+    wait_for("the end of the copy", || blame().starts_with("Nothing"));
+
+    app.inhibit_session("last", IDLE);
+    wait_for("the last one", || blame().contains("last"));
+    drop(session);
+    wait_for("the end of the session", || blame().starts_with("Nothing"));
+}
+
+#[test]
+fn one_program_can_answer_for_two_services() {
+    let folder = Folder::new("two-services");
+    let bus = Bus::start(&folder.0.join("bus"));
+    let _session = Session::with_screensaver(&bus);
+    let stasis = Stasis::start_in(folder, r#"suspend { at 1h, run "true" }"#);
+    let app = App::start(&bus);
+    let blame = || stasis.tell(&["blame"]);
+    let mut asked = Vec::new();
+    wait_for("Stasis to listen", || {
+        asked.push(app.inhibit_session("session", 8));
+        blame().contains("session")
+    });
+    // Both services count from 1.
+    let films: Vec<_> = asked
+        .iter()
+        .map(|_| app.inhibit("saver", "").unwrap())
+        .collect();
+    assert_eq!(asked, films);
+    wait_for("both", || blame().contains("saver"));
+    for cookie in asked {
+        app.uninhibit_session(cookie);
+    }
+    wait_for("the end of one", || !blame().contains("session"));
+    assert!(blame().contains("saver"), "{}", blame());
+    for cookie in films {
+        app.uninhibit(cookie).unwrap();
+    }
     wait_for("the end", || blame().starts_with("Nothing"));
 }
 

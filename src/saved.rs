@@ -23,14 +23,15 @@ struct Copy<C> {
 }
 
 /// Keeps a copy of a config that loaded. The profiles and every included file
-/// are worked out already, so it needs nothing else.
-pub fn save(config: &Config) {
+/// are worked out already, so it needs nothing else. `file` is where it came
+/// from, if that isn't the usual place. Each has a copy of its own.
+pub fn save(config: &Config, file: Option<&str>) {
     // Going back to a config without steps would leave the screen unlocked,
     // where a first config could lock it.
     if config.is_empty() {
         return;
     }
-    let saved = path().and_then(|path| {
+    let saved = path(file).and_then(|path| {
         write(config, &path).map_err(|error| format!("{}: {error}", path.display()))
     });
     if let Err(error) = saved {
@@ -42,9 +43,9 @@ pub fn save(config: &Config) {
 }
 
 /// The copy, if there is one that this version can read.
-pub fn load() -> Option<Config> {
-    let read =
-        path().and_then(|path| read(&path).map_err(|error| format!("{}: {error}", path.display())));
+pub fn load(file: Option<&str>) -> Option<Config> {
+    let read = path(file)
+        .and_then(|path| read(&path).map_err(|error| format!("{}: {error}", path.display())));
     read.unwrap_or_else(|error| {
         log!(
             Warn,
@@ -54,9 +55,20 @@ pub fn load() -> Option<Config> {
     })
 }
 
-fn path() -> Result<PathBuf, String> {
+fn path(file: Option<&str>) -> Result<PathBuf, String> {
     let folder = config::folder("XDG_STATE_HOME", ".local/state")?;
-    Ok(folder.join("last-config.json"))
+    let Some(file) = file else {
+        return Ok(folder.join("last-config.json"));
+    };
+    let file = std::path::absolute(file).map_err(|error| format!("{file}: {error}"))?;
+    Ok(folder.join(name_for(&file)))
+}
+
+/// A different name for each path.
+fn name_for(file: &Path) -> String {
+    let file = file.to_string_lossy();
+    let file = file.replace('%', "%25").replace('/', "%2F");
+    format!("last-config-{file}.json")
 }
 
 fn read(path: &Path) -> Result<Option<Config>, Error> {
@@ -127,6 +139,13 @@ profile "tv" { inherit false, sleep { before "h" } }
 "#;
         fs::write(&file, text).unwrap();
         config::load(file.to_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn different_files_never_share_a_copy() {
+        let name = |file: &str| name_for(Path::new(file));
+        assert_eq!(name("/a/b.kugi"), "last-config-%2Fa%2Fb.kugi.json");
+        assert_ne!(name("/a/b"), name("/a%2Fb"));
     }
 
     #[test]
