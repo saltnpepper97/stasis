@@ -426,7 +426,7 @@ dependencies = [
 
 [[package]]
 name = "stasis"
-version = "2.0.0-dev"
+version = "2.0.0-beta.1"
 dependencies = [
  "evdev",
  "futures-core",
