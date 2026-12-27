@@ -4,6 +4,7 @@ mod controls;
 
 use std::collections::HashMap;
 use std::fs;
+use std::future::pending;
 use std::io::{self, ErrorKind};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
@@ -23,7 +24,10 @@ use tokio::task::{AbortHandle, JoinSet};
 use controls::{Controls, controller_capabilities};
 
 pub(crate) const MAX_REST: Duration = Duration::from_secs(2);
-const INPUT: &str = "/dev/input";
+
+/// A new controller belongs to the system until it hands it over. Only one that
+/// stays out of reach for longer is worth a word.
+const HANDOVER: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
 pub(crate) struct Input {
@@ -32,7 +36,8 @@ pub(crate) struct Input {
 }
 
 pub(crate) async fn watch(news: UnboundedSender<Option<Input>>, delay: Receiver<Duration>) {
-    if let Err(error) = listen(news, delay).await {
+    let (sys, input) = (Path::new("/sys/class/input"), Path::new("/dev/input"));
+    if let Err(error) = listen(sys, input, news, delay).await {
         explain(error);
     }
 }
@@ -58,25 +63,41 @@ struct Reader {
     until: Option<Instant>,
 }
 
-async fn listen(news: UnboundedSender<Option<Input>>, delay: Receiver<Duration>) -> io::Result<()> {
+async fn listen(
+    sys: &Path,
+    input: &Path,
+    news: UnboundedSender<Option<Input>>,
+    delay: Receiver<Duration>,
+) -> io::Result<()> {
     let mut readers = HashMap::<PathBuf, Reader>::new();
     let mut tasks = JoinSet::new();
-    let mut changes = watch_folder(Path::new(INPUT))?;
+    let mut changes = watch_folder(input)?;
     let mut scan = true;
+    // When to say that a controller can't be read, unless that changes.
+    let mut complain = None;
     loop {
         let mut used = None;
         if scan {
             scan = false;
-            used = discover(&mut readers, &mut tasks, &delay)?;
+            let found = discover((sys, input), &mut readers, &mut tasks, &delay)?;
+            used = found.used;
+            complain = found.denied.map(|error| match complain.take() {
+                Some((at, _)) => (at, error),
+                None => (Instant::now() + HANDOVER, error),
+            });
         } else {
             let result = tokio::select! {
                 change = changed(&changes) => {
                     change?;
-                    changes = watch_folder(Path::new(INPUT))?;
+                    changes = watch_folder(input)?;
                     scan = true;
                     continue;
                 }
                 Some(result) = tasks.join_next_with_id() => result,
+                error = overdue(&mut complain) => {
+                    explain(error);
+                    continue;
+                }
             };
             let (id, result) = match result {
                 Ok(done) => done,
@@ -113,13 +134,32 @@ async fn listen(news: UnboundedSender<Option<Input>>, delay: Receiver<Duration>)
     }
 }
 
+/// Waits until it is time to complain, for ever if there is nothing to say.
+async fn overdue(complain: &mut Option<(Instant, io::Error)>) -> io::Error {
+    if let Some((at, _)) = complain {
+        tokio::time::sleep_until((*at).into()).await;
+    }
+    match complain.take() {
+        Some((_, error)) => error,
+        None => pending().await,
+    }
+}
+
+#[derive(Default)]
+struct Found {
+    used: Option<Instant>,
+    /// Why a controller can't be read, if that may still change.
+    denied: Option<io::Error>,
+}
+
 /// Keep readers through permission changes, but never across a replacement.
 fn discover(
+    (sys, input): (&Path, &Path),
     readers: &mut HashMap<PathBuf, Reader>,
     tasks: &mut JoinSet<io::Result<(Pad, Instant)>>,
     delay: &Receiver<Duration>,
-) -> io::Result<Option<Instant>> {
-    let mut used = None;
+) -> io::Result<Found> {
+    let mut found = Found::default();
     let now = Instant::now();
     readers.retain(|path, reader| {
         if path.metadata().is_ok_and(|file| file.ino() == reader.inode) {
@@ -127,16 +167,20 @@ fn discover(
         }
         reader.task.abort();
         if reader.until > Some(now) {
-            used = Some(now);
+            found.used = Some(now);
         }
         false
     });
-    for path in controllers(Path::new("/sys/class/input"), Path::new(INPUT))? {
+    for path in controllers(sys, input)? {
         if readers.contains_key(&path) {
             continue;
         }
         let pad = match Pad::open(&path, now) {
             Ok(pad) => pad,
+            Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+                found.denied = Some(error);
+                continue;
+            }
             Err(error) => {
                 explain(error);
                 continue;
@@ -144,13 +188,13 @@ fn discover(
         };
         let until = pad.controls.until();
         if until.is_some() {
-            used = Some(now);
+            found.used = Some(now);
         }
         let inode = pad.inode;
         let task = tasks.spawn(pad.next(delay.clone(), false));
         readers.insert(path, Reader { inode, task, until });
     }
-    Ok(used)
+    Ok(found)
 }
 
 fn watch_folder(folder: &Path) -> io::Result<AsyncFd<OwnedFd>> {
@@ -299,7 +343,49 @@ fn read(device: &mut RawDevice, controls: &mut Controls) -> io::Result<Instant> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::time::timeout;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::time::{sleep, timeout};
+
+    /// The system lets us read a new controller only a moment after it appears.
+    #[tokio::test]
+    async fn only_a_controller_that_stays_closed_is_worth_a_warning() {
+        let root = std::env::temp_dir().join(format!("denied-{}", std::process::id()));
+        let (sys, input) = (root.join("sys"), root.join("dev"));
+        let keys = sys.join("event0/device/capabilities");
+        fs::create_dir_all(&keys).unwrap();
+        fs::write(keys.join("key"), "100000000 0 0 0 0").unwrap();
+        fs::create_dir(&input).unwrap();
+        let pad = input.join("event0");
+        let allow = |mode| fs::set_permissions(&pad, fs::Permissions::from_mode(mode)).unwrap();
+        fs::write(&pad, []).unwrap();
+        allow(0o000);
+
+        let (news, _heard) = tokio::sync::mpsc::unbounded_channel();
+        let (_wait, delay) = tokio::sync::watch::channel(MAX_REST);
+        let listening = {
+            let (sys, input) = (sys.clone(), input.clone());
+            tokio::spawn(async move { listen(&sys, &input, news, delay).await })
+        };
+        let warned = || {
+            let log = crate::log::recent();
+            log.iter().any(|line| line.contains("no permission"))
+        };
+        sleep(Duration::from_millis(200)).await;
+        allow(0o600);
+        sleep(Duration::from_millis(1100)).await;
+        assert!(!warned());
+
+        allow(0o000);
+        timeout(Duration::from_secs(5), async {
+            while !warned() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("nothing said why the controller doesn't count");
+        listening.abort();
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn a_device_can_appear_before_its_permissions_change() {
