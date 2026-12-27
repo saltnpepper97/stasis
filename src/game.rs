@@ -216,7 +216,10 @@ impl Process<'_> {
             .or_else(|| program.parent())?;
         let name = basename(parent);
         if let Some(id) = self.value("SteamAppId").filter(|id| steam(id)) {
-            Some(make("Steam", id, name))
+            // Proton's own programs run from its folder, not from the game's.
+            let folder = self.value("STEAM_COMPAT_INSTALL_PATH").map(Path::new);
+            let installed = folder.map(basename).filter(|name| !name.is_empty());
+            Some(make("Steam", id, installed.unwrap_or(name)))
         } else if let Some(id) = self.value("LUTRIS_GAME_UUID") {
             Some(make("Lutris", id, self.value("GAME_NAME").unwrap_or(name)))
         } else if let Some(id) = self.value("HEROIC_APP_NAME") {
@@ -274,6 +277,7 @@ fn helper(name: &str) -> bool {
             | "svchost"
             | "plugplay"
             | "wineconsole"
+            | "xalia"
             | "firefox"
             | "firefox-bin"
             | "firefox-esr"
@@ -325,6 +329,31 @@ mod tests {
             env: env.as_bytes(),
         }
         .game(&[], |_| None)
+    }
+
+    /// As Proton starts them, with a game on another drive.
+    #[test]
+    fn a_proton_game_has_its_own_name_and_not_that_of_a_helper() {
+        let common = "/home/me/.local/share/Steam/steamapps/common";
+        let exe = format!("{common}/Proton - Experimental/files/lib/wine/wine64-preloader");
+        let env = "SteamAppId=3341650\0STEAM_COMPAT_INSTALL_PATH=/mnt/steamapps/common/PIGFACE";
+        let find = |program: &str| {
+            Process {
+                exe: Path::new(&exe),
+                cwd: Path::new("/mnt/steamapps/common/PIGFACE"),
+                args: program.as_bytes(),
+                env: env.as_bytes(),
+            }
+            .game(&[], |_| None)
+        };
+        let proton = r"\\?\Z:\home\me\.local\share\Steam\steamapps\common\Proton - Experimental";
+        let xalia = format!(r"{proton}\files\share\wine/../xalia/xalia.exe");
+        assert!(find(&xalia).is_none());
+        // Proton may bring others that nobody knows of yet.
+        let other = find(&format!(r"{proton}\files\other.exe")).unwrap();
+        let game = find(r"S:\steamapps\common\PIGFACE\Pigface.exe").unwrap();
+        assert_eq!((&*other.name, &*game.name), ("PIGFACE", "PIGFACE"));
+        assert!(game.same(&other));
     }
 
     #[test]
