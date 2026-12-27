@@ -6,6 +6,13 @@ When a decision changes, add a new entry and mark the old one "Replaced by" with
 
 <!-- Copy this:
 
+## 2026-12-27: Join the history of 1.7 and test on `dev` first
+
+- **Why:** Stasis 2 keeps the GitHub repo, its issues and its stars, and `dev` can move there without a force push. `stasis-git` in the AUR and the 1.7 Nix command build from `main`, so that stays on 1.7 until the full release
+- **Instead of:** a repo of its own, as decided on 2026-12-22, or a `v2` branch
+- **Cost:** the log holds two projects. The merge keeps only the files of Stasis 2
+- **Decided by:** owner
+
 ## YYYY-MM-DD: What was decided
 
 - **Why:**
