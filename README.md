@@ -48,7 +48,9 @@ undoes it when you come back. It leaves you alone during a game, a film or a cal
 
 ## Install
 
-The AUR packages are still 1.7. Build the beta with Rust 1.89 or newer:
+On Arch, `stasis-git` in the AUR is the beta. The `stasis` package is still 1.7.
+
+Elsewhere, build the beta with Rust 1.89 or newer:
 
 ```sh
 git clone --branch v2.0.0-beta.1 https://github.com/saltnpepper97/stasis

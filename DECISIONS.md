@@ -15,6 +15,13 @@ When a decision changes, add a new entry and mark the old one "Replaced by" with
 
 -->
 
+## 2026-12-27: Put the beta on `main`
+
+- **Why:** `stasis-git` in the AUR is the rolling package, so its users should get the latest Stasis. This replaces the part of "Join the history of 1.7 and test on `dev` first" that keeps `main` on 1.7
+- **Instead of:** waiting for the full release, or a separate AUR package for the beta
+- **Cost:** people on `stasis-git` or the Nix command for `main` have to rewrite their config now. The PKGBUILD of `stasis-git` has to change too
+- **Decided by:** owner
+
 ## 2026-12-27: Join the history of 1.7 and test on `dev` first
 
 - **Why:** Stasis 2 keeps the GitHub repo, its issues and its stars, and `dev` can move there without a force push. `stasis-git` in the AUR and the 1.7 Nix command build from `main`, so that stays on 1.7 until the full release
